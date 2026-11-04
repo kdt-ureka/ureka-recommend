@@ -1,0 +1,56 @@
+{
+  "intent": "recommend",
+  "picks": [
+    {
+      "movieId": "m1",
+      "title": "예시 작품 1",
+      "year": 2019,
+      "posterUrl": null,
+      "runtime": 110,
+      "otts": [
+        "netflix"
+      ],
+      "slot": "relevance",
+      "reason": "잔잔한 분위기에서 마음을 다독여 주는 이야기라 지친 하루 끝에 보기 좋아요.",
+      "evidence": [
+        "overview",
+        "situations"
+      ]
+    },
+    {
+      "movieId": "m2",
+      "title": "예시 작품 2",
+      "year": 2019,
+      "posterUrl": null,
+      "runtime": 110,
+      "otts": [
+        "netflix"
+      ],
+      "slot": "relevance",
+      "reason": "잔잔한 분위기에서 마음을 다독여 주는 이야기라 지친 하루 끝에 보기 좋아요.",
+      "evidence": [
+        "overview",
+        "situations"
+      ]
+    },
+    {
+      "movieId": "m3",
+      "title": "예시 작품 3",
+      "year": 2019,
+      "posterUrl": null,
+      "runtime": 110,
+      "otts": [
+        "netflix"
+      ],
+      "slot": "famous",
+      "reason": "잔잔한 분위기에서 마음을 다독여 주는 이야기라 지친 하루 끝에 보기 좋아요.",
+      "evidence": [
+        "overview",
+        "situations"
+      ]
+    }
+  ],
+  "notice": null,
+  "suggestedGenres": [],
+  "fixedMessage": null
+}
