@@ -5,12 +5,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .config import Settings, get_settings
+from .internal_v2 import router as internal_v2_router
 from .pipeline import recommend_stream
 from .schemas import RecommendRequest
 
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 
 app = FastAPI(title="Ureka Recommend", version="0.1.0")
+app.include_router(internal_v2_router)
 
 _settings = get_settings()
 if _settings.cors_origins:

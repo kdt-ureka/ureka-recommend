@@ -24,6 +24,16 @@ class Settings(BaseSettings):
     # 로컬 개발에서 프론트(vite)가 직접 부를 때만 필요. 운영에서는 백엔드만 부르므로 비워 둔다.
     cors_origins: list[str] = []
 
+    # 채팅 서비스가 /internal/v1/* 호출에 싣는 X-Internal-Token. 비어 있으면 모두 거부한다.
+    internal_service_token: str = ""
+    # mock 모드의 /internal/v1/recommendations 가 돌려줄 작품 ID. 콘텐츠 서비스 임시 데이터(seed.sql)와 맞춘다.
+    mock_content_ids: list[str] = [
+        "00000000-0000-7000-8000-000000000301",
+        "00000000-0000-7000-8000-000000000302",
+        "00000000-0000-7000-8000-000000000303",
+        "00000000-0000-7000-8000-000000000304",
+    ]
+
 
 @lru_cache
 def get_settings() -> Settings:

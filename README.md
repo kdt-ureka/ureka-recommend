@@ -110,3 +110,17 @@ mock scenario: ok-3, ok-2, ok-1, zero, out-of-scope, not-movie, error. 실제 �
 원본: https://github.com/rayquaza410/todayone-ai · revision `5f75d3eb4ee765e6dd7ddb61a477499ff727a6a3`의 recommender/. 프런트와 응답 스키마는 공식 API 계약에 맞춰 함께 정리해야 합니다. 원본 docs에 언급된 프롬프트 파일은 현재 이관 대상에 존재하지 않아 포함하지 않습니다. 데이터 스키마·CSV·적재 코드는 복사하지 않습니다.
 
 작업 브랜치 → PR → main을 사용하고 develop은 두지 않습니다. dev/prod는 GitOps 환경별 설정으로 구분하며 main 병합은 prod 배포를 뜻하지 않습니다. /internal/recommend는 외부 Ingress에 노출하지 않습니다. CI/ECR·Kubernetes 배포는 후속 구성입니다.
+
+## 채팅 서비스 연동 (API 명세서 v2 internal)
+
+채팅 서비스(ureka-chat)가 부르는 경로는 명세 v2 internal 탭의 두 개입니다. `app/internal_v2.py`에 있고 지금은 mock 모드의 고정 응답입니다.
+
+| 경로 | 뜻 |
+|---|---|
+| `POST /internal/v1/persona-profiles` | INT-REC-002. 취향으로 페르소나 이름·소개·지침을 만든다 |
+| `POST /internal/v1/recommendations` | INT-REC-001. 대화와 취향으로 추천 작품 ID와 이유를 돌려준다 (JSON 1회) |
+
+- 두 경로는 `X-Internal-Token` 헤더가 `INTERNAL_SERVICE_TOKEN`과 같아야 합니다. 값이 비어 있으면 모두 401입니다(EKS NetworkPolicy 차단 확인 전까지 유지).
+- 요청·응답 모양은 ureka-chat의 `docs/recommendation-contract.md`와 같습니다. 제외 목록(`excludedContentIds`)에 있는 작품은 돌려주지 않습니다.
+- mock이 돌려주는 작품 ID는 `MOCK_CONTENT_IDS`이고 기본값은 콘텐츠 서비스 임시 데이터(seed.sql)의 4편입니다.
+- 기존 `POST /internal/recommend`(SSE mock)는 그대로 두었습니다. 실제 파이프라인이 생기면 두 경로를 함께 정리합니다.
