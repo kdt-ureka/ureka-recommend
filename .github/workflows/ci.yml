@@ -47,3 +47,33 @@ jobs:
         run: python -m ruff format --check .
       - name: Test mock API
         run: python -m pytest -q
+
+  image:
+    name: Docker image build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # 이 job은 이미지를 빌드해 runner의 Docker에만 둔다. 레지스트리 push는 하지 않는다.
+      # C6 이미지 스캔은 아래 표시한 위치에서 이 이름으로 이미지를 검사한다.
+      IMAGE_REF: ureka-recommend:ci-${{ github.sha }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image without pushing
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          provenance: false
+          tags: ${{ env.IMAGE_REF }}
+          cache-from: type=gha,scope=ureka-recommend
+          cache-to: type=gha,mode=max,scope=ureka-recommend
+      # C6: 이미지 스캔(Trivy) step을 여기에 추가한다. 대상: ${{ env.IMAGE_REF }}
+      - name: Show image size
+        run: docker image ls "$IMAGE_REF"
