@@ -17,7 +17,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PATH="/opt/venv/bin:$PATH"
 RUN groupadd --gid 10001 app && useradd --uid 10001 --gid app --no-create-home app
 WORKDIR /app
 COPY --from=test /opt/venv /opt/venv
-COPY --from=test /app/app ./app
+# 소스 권한이 600이면 10001 사용자가 못 읽는다. 스프링 서비스 Dockerfile과 같게 소유자를 넘긴다.
+COPY --from=test --chown=10001:10001 /app/app ./app
 USER 10001:10001
 EXPOSE 8000
 CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
