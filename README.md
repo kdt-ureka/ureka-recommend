@@ -1,5 +1,7 @@
 # ureka-recommend
 
+> 공통 기준 문서(요구사항·API 계약·ERD·아키텍처·개발 규칙)는 [kdt-ureka/ureka-docs](https://github.com/kdt-ureka/ureka-docs)에 있습니다. 이 저장소 문서와 다르면 ureka-docs가 기준입니다. Docker 등 공통 가이드는 [ureka-docs/guides](https://github.com/kdt-ureka/ureka-docs/tree/main/guides)를 봅니다.
+
 Ureka 추천 서비스의 FastAPI 초기 실행 환경입니다. 현재 추천은 fixtures 기반 mock SSE만 구현되어 있습니다. Gemini 호출·pgvector 검색·실제 추천 파이프라인은 미구현입니다.
 
 ## 실행 방식
