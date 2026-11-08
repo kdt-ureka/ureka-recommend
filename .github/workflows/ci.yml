@@ -22,7 +22,19 @@ jobs:
     name: Recommend lint and test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: ureka_recommend_test
+          POSTGRES_USER: recommend_test
+          POSTGRES_PASSWORD: local-test-only
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U recommend_test -d ureka_recommend_test"
+          --health-interval 2s --health-timeout 2s --health-retries 30
     env:
+      TEST_DATABASE_URL: postgresql://recommend_test:local-test-only@localhost:5432/ureka_recommend_test
       MOCK_MODE: 'true'
       CORS_ORIGINS: '[]'
       GEMINI_API_KEY: ''
@@ -48,7 +60,7 @@ jobs:
         run: python -m ruff check .
       - name: Check formatting
         run: python -m ruff format --check .
-      - name: Test mock API
+      - name: Test search API and database
         run: python -m pytest -q
 
   image:

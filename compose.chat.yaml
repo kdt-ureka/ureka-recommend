@@ -1,0 +1,26 @@
+# Apply after ../ureka-chat/compose.yaml; relative build paths use that first file.
+services:
+  recommend-search:
+    image: ureka-recommend:local
+    build:
+      context: ../ureka-recommend
+    environment:
+      MOCK_MODE: 'true'
+      INTERNAL_TOKEN: local-fixture-internal-only
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/readyz')"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  api:
+    environment:
+      RECOMMEND_BASE_URL: http://recommend-search:8000
+    depends_on:
+      recommend-search:
+        condition: service_healthy
+  worker:
+    environment:
+      RECOMMEND_BASE_URL: http://recommend-search:8000
+    depends_on:
+      recommend-search:
+        condition: service_healthy
