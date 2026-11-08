@@ -12,12 +12,13 @@ Ureka 추천 서비스의 FastAPI 초기 실행 환경입니다. 현재 추천�
 
 팀 공통 버전은 Python 3.12입니다. 로컬 가상 환경과 Docker를 3.12로 맞춥니다. `.python-version`은 버전 관리 도구용 안내 파일이며 Python을 자동 설치하지 않습니다.
 
-최초 의존성 고정 파일 생성 전에는 기존처럼 개발 의존성을 설치할 수 있습니다.
+의존성은 커밋된 해시 고정 파일로 설치합니다.
 
 ```sh
 python3.12 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e ".[dev]"
+python -m pip install --require-hashes -r requirements-dev.txt
+python -m pip install --no-deps -e .
 python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
@@ -33,7 +34,7 @@ python -m pytest -q
 
 ### B. Docker 검증·실행
 
-requirements.txt와 requirements-dev.txt를 생성해 커밋한 뒤에는 다음 명령으로 검사·테스트·서버 실행을 할 수 있습니다. 로컬 Python이나 .venv는 필요하지 않습니다.
+다음 명령으로 검사·테스트·서버 실행을 할 수 있습니다. 로컬 Python이나 .venv는 필요하지 않습니다.
 
 ```sh
 docker build -t ureka-recommend:local .
@@ -63,7 +64,7 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/workspace" ure
 
 도구 컨테이너는 Linux/Python 3.12에서 고정 파일을 생성합니다. 파일은 현재 저장소에 저장됩니다. 이 방식은 의존성 생성 도구이며 서버 실행 방식이 아닙니다. 이후 고정된 개발 의존성을 설치해 서식을 검사합니다. 최초 이관 서식 정리가 필요하면 위 ruff 수정 명령을 사용하고 diff를 확인합니다.
 
-고정 파일이 커밋된 후 로컬 개발자는 가상 환경에서 아래처럼 동일 버전 목록으로 설치합니다.
+A의 설치 명령이 이 고정 파일을 씁니다. 다시 설치할 때도 같은 명령입니다.
 
 ```sh
 python -m pip install --require-hashes -r requirements-dev.txt
@@ -111,4 +112,4 @@ mock scenario: ok-3, ok-2, ok-1, zero, out-of-scope, not-movie, error. 실제 �
 
 원본: https://github.com/rayquaza410/todayone-ai · revision `5f75d3eb4ee765e6dd7ddb61a477499ff727a6a3`의 recommender/. 프런트와 응답 스키마는 공식 API 계약에 맞춰 함께 정리해야 합니다. 원본 docs에 언급된 프롬프트 파일은 현재 이관 대상에 존재하지 않아 포함하지 않습니다. 데이터 스키마·CSV·적재 코드는 복사하지 않습니다.
 
-작업 브랜치 → PR → main을 사용하고 develop은 두지 않습니다. dev/prod는 GitOps 환경별 설정으로 구분하며 main 병합은 prod 배포를 뜻하지 않습니다. /internal/recommend는 외부 Ingress에 노출하지 않습니다. CI/ECR·Kubernetes 배포는 후속 구성입니다.
+작업 브랜치 → PR → main을 사용하고 develop은 두지 않습니다. dev/prod는 GitOps 환경별 설정으로 구분하며 main 병합은 prod 배포를 뜻하지 않습니다. /internal/recommend는 외부 Ingress에 노출하지 않습니다. main에 병합하면 CI가 이미지를 ECR에 게시합니다(태그 `sha-<커밋>`, digest는 실행 화면 요약과 `image-ref` artifact). Kubernetes 배포는 후속 구성입니다.
