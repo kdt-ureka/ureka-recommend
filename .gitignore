@@ -16,4 +16,5 @@ dist/
 .vscode/
 
 # Local agent test-design artifacts
+.agent/
 .claude/
