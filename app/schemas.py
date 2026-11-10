@@ -1,49 +1,104 @@
-"""요청 · 응답 모양. frontend/src/api/types.ts 와 같게 유지한다 (둘 다 가정 — API 재협의 후 함께 고친다)."""
-
+import unicodedata
+from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
-from pydantic.alias_generators import to_camel
-
-Evidence = Literal["overview", "tags", "situations", "genres", "runtime", "cast"]
-Intent = Literal["recommend", "refine", "clarify", "title_search", "out_of_scope"]
-Scenario = Literal["ok-3", "ok-2", "ok-1", "zero", "out-of-scope", "not-movie", "error"]
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 
-class CamelModel(BaseModel):
-    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+class Preferences(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    genreIds: list[str] = Field(default_factory=list, max_length=100)
+    ottProviderIds: list[str] = Field(default_factory=list, max_length=100)
+    eraIds: list[str] = Field(default_factory=list, max_length=100)
+
+    @field_validator("genreIds", "ottProviderIds", "eraIds")
+    @classmethod
+    def ids(cls, values: list[str]) -> list[str]:
+        values = [str(UUID(x)) for x in values]
+        if len(set(values)) != len(values):
+            raise ValueError("Duplicate IDs")
+        for value in values:
+            UUID(value)
+        return values
 
 
-# ---- 요청 (백엔드 → recommender) ----
-class Persona(CamelModel):
-    otts: list[str] = Field(default_factory=list)
-    genres: list[str] = Field(default_factory=list)
-    eras: list[str] = Field(default_factory=list)
+class Conditions(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    genreIds: list[str] = Field(default_factory=list, max_length=100)
+    situationIds: list[str] = Field(default_factory=list, max_length=100)
+    moodIds: list[str] = Field(default_factory=list, max_length=100)
+    minRuntimeMinutes: int | None = Field(default=None, ge=0, le=600)
+    maxRuntimeMinutes: int | None = Field(default=None, ge=0, le=600)
+    excludeWatched: bool = False
+
+    @field_validator("genreIds", "situationIds", "moodIds")
+    @classmethod
+    def ids(cls, values: list[str]) -> list[str]:
+        return Preferences.ids(values)
+
+    @model_validator(mode="after")
+    def valid_conditions(self) -> "Conditions":
+        if any(getattr(self, key) is None for key in self.model_fields_set):
+            raise ValueError("Explicit null is not a reset")
+        if (
+            self.minRuntimeMinutes is not None
+            and self.maxRuntimeMinutes is not None
+            and self.minRuntimeMinutes > self.maxRuntimeMinutes
+        ):
+            raise ValueError("Invalid range")
+        return self
 
 
-class RecommendRequest(CamelModel):
-    question: str = Field(min_length=1, max_length=500)
-    persona: Persona = Field(default_factory=Persona)
-    # 개발용: mock_mode 일 때 어떤 응답을 돌려줄지. 실제 모드에서는 무시한다.
-    scenario: Scenario | None = None
+class SearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    contractVersion: Literal["recommend-search-v2"]
+    requestId: str = Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")
+    deadlineAt: datetime
+    query: str = Field(min_length=1, max_length=2000)
+    preferences: Preferences
+    conditions: Conditions
+    excludedContentIds: list[str] = Field(max_length=1000)
+    targetCount: StrictInt = Field(ge=1, le=3)
+
+    @field_validator("query")
+    @classmethod
+    def normalized(cls, value: str) -> str:
+        value = unicodedata.normalize("NFC", value).strip()
+        if not value:
+            raise ValueError("Blank query")
+        return value
+
+    @field_validator("deadlineAt")
+    @classmethod
+    def timezone_required(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            raise ValueError("Timezone required")
+        return value
+
+    @field_validator("excludedContentIds")
+    @classmethod
+    def ids(cls, values: list[str]) -> list[str]:
+        return Preferences.ids(values)
 
 
-# ---- 응답 ----
-class Pick(CamelModel):
-    movie_id: str
-    title: str
-    year: int
-    poster_url: str | None
-    runtime: int | None
-    otts: list[str]
-    slot: Literal["relevance", "famous"]
-    reason: str
-    evidence: list[Evidence]
+class Candidate(BaseModel):
+    contentId: UUID
+    evidence: list[str]
 
 
-class RecommendResult(CamelModel):
-    intent: Intent
-    picks: list[Pick] = Field(max_length=3)
-    notice: str | None
-    suggested_genres: list[str]
-    fixed_message: str | None
+class SearchResponse(BaseModel):
+    contractVersion: Literal["recommend-search-v2"] = "recommend-search-v2"
+    candidates: list[Candidate] = Field(max_length=3)
+    metadata: dict
+
+
+class ErrorInfo(BaseModel):
+    code: str
+    message: str
+    details: list[dict[str, str]]
+
+
+class ErrorEnvelope(BaseModel):
+    error: ErrorInfo
+    meta: dict[str, str]

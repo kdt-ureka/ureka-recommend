@@ -1,0 +1,34 @@
+name: ureka-recommend-dev
+services:
+  api:
+    image: ureka-recommend:local
+    build: .
+    environment:
+      MOCK_MODE: 'true'
+      INTERNAL_TOKEN: local-fixture-internal-only
+    ports: ['127.0.0.1:8083:8000']
+  postgres:
+    image: postgres:18
+    profiles: [test]
+    environment:
+      POSTGRES_DB: ureka_recommend_test
+      POSTGRES_USER: recommend_test
+      POSTGRES_PASSWORD: local-test-only
+    tmpfs: [/var/lib/postgresql]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U recommend_test -d ureka_recommend_test]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  test:
+    profiles: [test]
+    image: ureka-recommend:test
+    build:
+      context: .
+      target: test
+    environment:
+      TEST_DATABASE_URL: postgresql://recommend_test:local-test-only@postgres:5432/ureka_recommend_test
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: [/opt/test-venv/bin/python, -m, pytest, -q]

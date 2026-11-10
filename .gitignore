@@ -14,5 +14,7 @@ dist/
 .DS_Store
 .idea/
 .vscode/
+
+# Local agent test-design artifacts
 .agent/
 .claude/

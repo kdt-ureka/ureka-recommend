@@ -1,54 +1,84 @@
-"""추천 파이프라인.
+import math
+from datetime import datetime
+from uuid import UUID
 
-지금은 mock 만 있다. 실제 구현 순서(자리):
-  1. interpret  — 질문 해석 (Gemini, prompts/interp-v3.1.txt) → intent · 조건
-  2. retrieve   — OTT · 장르 · 시기 필터 + pgvector 검색 (work_embeddings)
-  3. generate   — 추천 이유 생성 (Gemini, prompts/gen-v3.txt) → picks · notice
-"""
+from fastapi import FastAPI
 
-import asyncio
-import json
-from collections.abc import AsyncIterator
-from pathlib import Path
-
-from . import sse
-from .config import Settings
-from .schemas import RecommendRequest, RecommendResult
-
-FIXTURES = Path(__file__).parent / "fixtures"
-PERSONA_LINE = "오늘 같은 날엔 이런 작품 어때요?"
-ERROR_MESSAGE = "잠시 문제가 생겼어요. 다시 시도해 주세요."  # M6
+from app import database
+from app.config import Settings
+from app.embedding import embed, remaining
+from app.errors import SearchError
+from app.mapping import PROFILE, build_spec, load_rules
+from app.schemas import SearchRequest
 
 
-def load_fixture(name: str) -> dict:
-    return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
-
-
-async def mock_stream(req: RecommendRequest, delay: float = 0.03) -> AsyncIterator[str]:
-    scenario = req.scenario or "ok-3"
-    yield sse.accepted()
-    await asyncio.sleep(delay * 10)
-    if scenario == "error":
-        e = load_fixture("error")
-        yield sse.error(e["code"], e["message"])
-        return
-    for ch in PERSONA_LINE:
-        yield sse.delta(ch)
-        await asyncio.sleep(delay)
-    yield sse.result(RecommendResult.model_validate(load_fixture(scenario)))
-    yield sse.done()
-
-
-async def real_stream(req: RecommendRequest, settings: Settings) -> AsyncIterator[str]:
-    # TODO(파이프라인 담당): interpret → retrieve → generate
-    yield sse.accepted()
-    yield sse.error("NOT_IMPLEMENTED", ERROR_MESSAGE)
-
-
-async def recommend_stream(req: RecommendRequest, settings: Settings) -> AsyncIterator[str]:
-    stream = mock_stream(req) if settings.mock_mode else real_stream(req, settings)
+def project(result: dict, spec: dict, target: int) -> dict:
     try:
-        async for chunk in stream:
-            yield chunk
-    except Exception:
-        yield sse.error("INTERNAL", ERROR_MESSAGE)
+        meta = result["metadata"]
+        if result["contract_version"] != "rag-search-v1" or result["status"] != "OK":
+            raise ValueError()
+        for name in ("mapping_version", "policy_version", "embedding_profile"):
+            if meta[name] != spec[name]:
+                raise ValueError()
+        items = result["items"]
+        if not isinstance(items, list) or len(items) > spec["candidate_limit"] or meta["result_count"] != len(items):
+            raise ValueError()
+        candidates, seen, order = [], set(), []
+        for item in items:
+            identity = str(UUID(item["content_id"]))
+            score = item["final_score"]
+            if (
+                identity in seen
+                or identity in spec["excluded_content_ids"]
+                or type(score) not in {float, int}
+                or not math.isfinite(score)
+            ):
+                raise ValueError()
+            if item["media_type"] not in {"movie", "tv"}:
+                raise ValueError()
+            seen.add(identity)
+            order.append((-score, identity))
+            candidates.append({"contentId": identity, "evidence": ["검색 정책 순위에 따라 선정"]})
+        if order != sorted(order):
+            raise ValueError()
+        candidates = candidates[:target]
+        return {
+            "contractVersion": "recommend-search-v2",
+            "candidates": candidates,
+            "metadata": {
+                "resultCount": len(candidates),
+                "mappingVersion": meta["mapping_version"],
+                "policyVersion": meta["policy_version"],
+                "embeddingProfile": meta["embedding_profile"],
+            },
+        }
+    except (KeyError, TypeError, ValueError):
+        raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE") from None
+
+
+async def run(app: FastAPI, settings: Settings, request: SearchRequest, deadline: datetime) -> dict:
+    remaining(deadline)
+    if settings.mock_mode:
+        ids = [str(UUID(x)) for x in settings.mock_content_ids if x not in request.excludedContentIds]
+        if len(set(ids)) != len(ids):
+            raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+        picks = [{"contentId": x, "evidence": ["합성 검색 후보"]} for x in ids[: request.targetCount]]
+        return {
+            "contractVersion": "recommend-search-v2",
+            "candidates": picks,
+            "metadata": {
+                "resultCount": len(picks),
+                "mappingVersion": "synthetic-v1",
+                "policyVersion": "synthetic-v1",
+                "embeddingProfile": PROFILE,
+                "mock": True,
+            },
+        }
+    rules = load_rules(settings)
+    spec = build_spec(request, rules, settings.candidate_limit)
+    vector, attempts = await embed(app, settings, request.query, deadline, request.requestId)
+    result = await database.search(settings, vector, spec, deadline)
+    remaining(deadline)
+    response = project(result, spec, request.targetCount)
+    response["metadata"]["embeddingAttempts"] = attempts
+    return response
