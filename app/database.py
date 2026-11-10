@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import math
 from datetime import datetime
 
@@ -9,6 +10,37 @@ from psycopg import sql
 from app.config import Settings
 from app.embedding import remaining
 from app.errors import SearchError
+
+logger = logging.getLogger(__name__)
+
+INPUT_DOMAIN_CODES = frozenset({"INVALID_SEARCH_INPUT", "UNKNOWN_OR_INACTIVE_OPTION", "NO_ACTIVE_SELECTED_PROVIDER"})
+CONFIGURATION_DOMAIN_CODES = frozenset(
+    {
+        "MAPPING_VERSION_MISMATCH",
+        "POLICY_VERSION_UNAVAILABLE",
+        "EMBEDDING_PROFILE_MISMATCH",
+        "CONTENT_MAPPING_INCONSISTENT",
+    }
+)
+
+
+def database_error(exc: psycopg.Error) -> SearchError:
+    """Only allowlisted domain codes may cross the database boundary; never copy raw diagnostics."""
+    if exc.sqlstate == "22023":
+        detail = exc.diag.message_detail
+        try:
+            parsed = json.loads(detail) if isinstance(detail, str) and len(detail) <= 4096 else None
+        except (ValueError, RecursionError):
+            parsed = None
+        code = parsed.get("domain_code") if isinstance(parsed, dict) else None
+        if isinstance(code, str):
+            if code in INPUT_DOMAIN_CODES:
+                return SearchError(400, code)
+            if code in CONFIGURATION_DOMAIN_CODES:
+                return SearchError(503, code)
+    if exc.sqlstate == "42501":
+        logger.error("Search database failure: SEARCH_PERMISSION_DENIED")
+    return SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
 
 
 async def search(settings: Settings, vector: list[float], spec: dict, deadline: datetime) -> dict:
@@ -32,8 +64,8 @@ async def search(settings: Settings, vector: list[float], spec: dict, deadline: 
                 return row[0]
     except (TimeoutError, psycopg.errors.QueryCanceled):
         raise SearchError(504, "AI_TIMEOUT") from None
-    except psycopg.Error:
-        raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE") from None
+    except psycopg.Error as exc:
+        raise database_error(exc) from None
 
 
 async def ready(settings: Settings) -> bool:

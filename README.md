@@ -6,6 +6,7 @@
 
 - `POST /internal/v1/recommendations`: `recommend-search-v2` JSON 요청 → candidates/evidence/metadata. 일반 대화·사용자 답변·추천 이유는 생성하지 않습니다.
 - 요청 ID·X-Internal-Token 검증, 공통 오류 envelope, 요청의 남은 기한과 서버 최대15초 적용.
+- 검색 함수의 SQLSTATE `22023`은 JSON DETAIL의 `domain_code`를 허용 목록으로 분류합니다. `INVALID_SEARCH_INPUT`, `UNKNOWN_OR_INACTIVE_OPTION`, `NO_ACTIVE_SELECTED_PROVIDER`는 HTTP400으로 반환하고, 매핑·정책·임베딩 프로파일·데이터 귀속 오류는 해당 고정 코드와 HTTP503으로 반환합니다. 알 수 없는 코드/상세·연결 오류는 기존503, 취소·시간 초과는 기존504 `AI_TIMEOUT`을 유지합니다. 권한42501은 원문 없이 고정 진단 코드로 기록하며 SQL·DSN·원본 DETAIL은 응답/일반 로그에 복사하지 않습니다.
 - Gemini 질의 임베딩 어댑터: `gemini-embedding-001`, RETRIEVAL_QUERY, 1024차원·finite·L2 정규화. 외부 실패만 기본 최대3회, 설정상 최대4회(최초 포함), 성공 즉시 종료. SDK 자동 재시도 없음.
 - 버전 있는 매핑 파일 → 분류별 OR/그룹 내부 조건·시대 구간·활성 OTT·제외 목록 변환.
 - content_db의 전용 역할로 `rag.search_contents_v1` 호출. 함수 밖에서 원본 테이블을 직접 조회하거나 DDL을 실행하지 않습니다. 남은 기한에 맞춰 연결·statement timeout을 적용합니다.
