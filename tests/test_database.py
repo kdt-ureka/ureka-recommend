@@ -151,7 +151,7 @@ def test_db_input_error_http_envelope(database_settings, monkeypatch, caplog):
         )
 
     monkeypatch.setattr(main, "run", query)
-    monkeypatch.setenv("INTERNAL_TOKEN", "synthetic-test")
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "synthetic-test")
     get_settings.cache_clear()
     try:
         response = TestClient(main.app).post(
