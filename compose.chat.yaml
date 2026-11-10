@@ -6,7 +6,7 @@ services:
       context: ../ureka-recommend
     environment:
       MOCK_MODE: 'true'
-      INTERNAL_TOKEN: local-fixture-internal-only
+      INTERNAL_SERVICE_TOKEN: local-fixture-internal-only
     healthcheck:
       test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/readyz')"]
       interval: 2s

@@ -57,7 +57,7 @@ chat의 모의 AI/content는 유지하고 검색 요청만 **실제 recommend �
 | 설정 | 의미 |
 |---|---|
 | MOCK_MODE | 기본 true, 실제 검색은 false |
-| INTERNAL_TOKEN | 내부 요청 토큰. 미설정/불일치이면 검색 요청401 |
+| INTERNAL_SERVICE_TOKEN | 내부 요청 토큰. 미설정/불일치이면 검색 요청401 |
 | GEMINI_API_KEY | 임베딩 제공자 키, SecretStr 처리 |
 | PG_DSN | content_db 검색 전용 역할의 DSN, SecretStr 처리 |
 | MAPPING_FILE | 아래 형식의 실제 검증된 매핑 JSON 경로 |
@@ -94,3 +94,5 @@ python -m pip install --no-deps -e .
 ```
 
 main 병합 시 CI가 이미지를 ECR에 게시합니다(태그 `sha-<커밋>`, digest는 실행 요약과 image-ref artifact). 이 작업은 기존 이미지 게시·검사 설정을 유지하며 Kubernetes 배포는 후속입니다.
+
+내부 인증 환경변수는 `INTERNAL_SERVICE_TOKEN`을 사용합니다. 기존 `INTERNAL_TOKEN`은 전환 기간에만 대체값으로 허용하며 사용 시 값 없이 폐기 예정 경고를 기록합니다. 두 변수가 함께 있으면 새 변수가 우선하며, 새 변수가 빈 값이어도 이전 값으로 대체하지 않습니다. HTTP 헤더 `X-Internal-Token`은 유지합니다.

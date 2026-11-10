@@ -66,7 +66,7 @@ async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
 
 
 def internal(settings: SettingsDep, x_internal_token: Annotated[str | None, Header()] = None) -> None:
-    expected = settings.internal_token.get_secret_value()
+    expected = settings.internal_service_token.get_secret_value()
     if not expected or not secrets.compare_digest(expected, x_internal_token or ""):
         raise SearchError(401, "AUTH_UNAUTHORIZED")
 

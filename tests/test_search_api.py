@@ -23,7 +23,7 @@ def body(**changes):
 def test_search_json_contract(monkeypatch):
     from app.config import get_settings
 
-    monkeypatch.setenv("INTERNAL_TOKEN", "synthetic-test")
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "synthetic-test")
     get_settings.cache_clear()
     with TestClient(app) as client:
         response = client.post(
@@ -43,7 +43,7 @@ def test_search_json_contract(monkeypatch):
 def test_search_requires_internal_token(monkeypatch):
     from app.config import get_settings
 
-    monkeypatch.setenv("INTERNAL_TOKEN", "synthetic-test")
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "synthetic-test")
     get_settings.cache_clear()
     response = TestClient(app).post("/internal/v1/recommendations", json=body())
     assert response.status_code == 401
@@ -65,7 +65,7 @@ def test_search_requires_internal_token(monkeypatch):
 def test_bad_input_rejected(monkeypatch, changes):
     from app.config import get_settings
 
-    monkeypatch.setenv("INTERNAL_TOKEN", "synthetic-test")
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "synthetic-test")
     get_settings.cache_clear()
     r = TestClient(app).post(
         "/internal/v1/recommendations", json=body(**changes), headers={"X-Internal-Token": "synthetic-test"}
@@ -78,7 +78,7 @@ def test_bad_input_rejected(monkeypatch, changes):
 def test_expired_deadline(monkeypatch):
     from app.config import get_settings
 
-    monkeypatch.setenv("INTERNAL_TOKEN", "synthetic-test")
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "synthetic-test")
     get_settings.cache_clear()
     r = TestClient(app).post(
         "/internal/v1/recommendations",
@@ -92,7 +92,7 @@ def test_expired_deadline(monkeypatch):
 def test_zero_and_excluded_results(monkeypatch):
     from app.config import get_settings
 
-    monkeypatch.setenv("INTERNAL_TOKEN", "synthetic-test")
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "synthetic-test")
     get_settings.cache_clear()
     r = TestClient(app).post(
         "/internal/v1/recommendations",
