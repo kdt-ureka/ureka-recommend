@@ -36,7 +36,7 @@ async def embed(
     async with httpx.AsyncClient(
         base_url="https://generativelanguage.googleapis.com",
         transport=getattr(app.state, "embedding_transport", None),
-        headers={"x-goog-api-key": settings.gemini_api_key.get_secret_value(), "X-Request-Id": trace},
+        headers={"x-goog-api-key": settings.gemini_api_key.get_secret_value()},
     ) as client:
         for attempt in range(1, settings.max_attempts + 1):
             try:
