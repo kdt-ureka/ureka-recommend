@@ -60,6 +60,19 @@ def test_embedding_success_stops_and_auth_failure_not_retried():
         assert len(calls) == 1
 
 
+def test_embedding_does_not_forward_internal_request_id():
+    app = FastAPI()
+    calls = []
+    app.state.embedding_transport = httpx.MockTransport(
+        lambda r: calls.append(r) or httpx.Response(200, json={"embedding": {"values": [1] + [0] * 1023}})
+    )
+    settings = Settings(_env_file=None, gemini_api_key="synthetic")
+    asyncio.run(embed(app, settings, "test", datetime.now(UTC) + timedelta(seconds=15), "trace"))
+    assert len(calls) == 1
+    assert "X-Request-Id" not in calls[0].headers
+    assert calls[0].headers["x-goog-api-key"] == "synthetic"
+
+
 def test_expired_embedding_never_calls_provider():
     app = FastAPI()
     calls = []

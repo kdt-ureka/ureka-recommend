@@ -27,7 +27,7 @@ docker compose --profile test build test
 docker compose --profile test run --rm test
 ```
 
-단독 모의 API는 127.0.0.1:8083입니다. Compose의 내부 토큰은 합성 환경 전용 고정값이며 실제 비밀값이 아닙니다. 테스트는 전용 `ureka_recommend_test` DB만 초기화합니다. PostgreSQL 컨테이너는 tmpfs이므로 삭제 시 테스트 데이터가 사라집니다.
+단독 모의 API는 127.0.0.1:8000입니다. Compose의 내부 토큰은 합성 환경 전용 고정값이며 실제 비밀값이 아닙니다. 테스트는 전용 `ureka_recommend_test` DB만 초기화합니다. PostgreSQL 컨테이너는 tmpfs이므로 삭제 시 테스트 데이터가 사라집니다.
 
 ```sh
 docker build -t ureka-recommend:local .
@@ -59,7 +59,7 @@ chat의 모의 AI/content는 유지하고 검색 요청만 **실제 recommend �
 | MOCK_MODE | 기본 true, 실제 검색은 false |
 | INTERNAL_SERVICE_TOKEN | 내부 요청 토큰. 미설정/불일치이면 검색 요청401 |
 | GEMINI_API_KEY | 임베딩 제공자 키, SecretStr 처리 |
-| PG_DSN | content_db 검색 전용 역할의 DSN, SecretStr 처리 |
+| PG_DSN | content_db 검색 전용 계정의 DSN, SecretStr 처리. 검색 함수 `rag.search_contents_v1` 실행 권한만 가진 전용 계정만 넣고, 앱 공용 계정이나 표 조회·쓰기 권한이 있는 계정은 쓰지 않습니다 |
 | MAPPING_FILE | 아래 형식의 실제 검증된 매핑 JSON 경로 |
 | EMBEDDING_MODEL | 현재 gemini-embedding-001만 지원 |
 | VECTOR_SCHEMA | pgvector 타입 설치 위치, 기본 catalog |

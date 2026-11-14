@@ -6,7 +6,7 @@ services:
     environment:
       MOCK_MODE: 'true'
       INTERNAL_SERVICE_TOKEN: local-fixture-internal-only
-    ports: ['127.0.0.1:8083:8000']
+    ports: ['127.0.0.1:8000:8000']
   postgres:
     image: postgres:18
     profiles: [test]
