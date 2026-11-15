@@ -64,6 +64,7 @@ chat의 모의 AI/content는 유지하고 검색 요청만 **실제 recommend �
 | EMBEDDING_MODEL | 현재 gemini-embedding-001만 지원 |
 | VECTOR_SCHEMA | pgvector 타입 설치 위치, 기본 catalog |
 | MAX_ATTEMPTS | 외부 임베딩 호출 최초 포함1~4회, 기본3 |
+| RETRY_BASE_DELAY | 임베딩 재시도 전 첫 대기(초) 0~1, 기본0.25. 이후 두 배씩 늘고 최대1초. 제공자가 `Retry-After`(초)를 주면 그 값을 쓰되 역시 최대1초. 대기 후 남은 기한이 없으면 기다리지 않고 실패 |
 | CANDIDATE_LIMIT | DB 후보 상한3~100, 기본20; 최종 카드 수와 별개 |
 
 매핑 파일은 `mappingVersion`, `policyVersion`, `embeddingProfile`, `genres`, `eras`, `activeOttProviderIds`를 갖습니다. genres는 사용자 장르 UUID → `{groupOptionId,selectedOptionId,mediaTypes,mustGenreIds,anyGenreIds}`, eras는 UUID → `{from,to}`(ISO 날짜)입니다. embeddingProfile은 docs의 model/dimension/document_format/query_task/document_task를 그대로 사용합니다. 임의의 production UUID나 재정렬 정책을 생성하지 않습니다. 미확보/불일치 매핑은503으로 실패합니다.

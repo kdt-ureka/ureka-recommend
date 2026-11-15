@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     embedding_model: str = "gemini-embedding-001"
     vector_schema: str = "catalog"
     max_attempts: int = Field(default=3, ge=1, le=4)
+    retry_base_delay: float = Field(default=0.25, ge=0, le=1.0)
     candidate_limit: int = Field(default=20, ge=3, le=100)
     mock_content_ids: list[str] = ["00000000-0000-7000-8000-000000000020"]
 
