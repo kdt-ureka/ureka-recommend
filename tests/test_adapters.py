@@ -28,15 +28,92 @@ def test_vector_is_normalized():
     assert math.isclose(sum(x * x for x in v), 1)
 
 
+def recording_sleep(app: FastAPI) -> list[float]:
+    """실제로 잠들지 않고 요청된 대기 시간만 기록한다."""
+    delays: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    app.state.embedding_sleep = fake_sleep
+    return delays
+
+
+def vector_response(status: int = 200, headers: dict[str, str] | None = None) -> httpx.Response:
+    return httpx.Response(status, headers=headers, json={"embedding": {"values": [1] + [0] * 1023}})
+
+
 @pytest.mark.parametrize("attempts", [3, 4])
 def test_embedding_attempt_bound(attempts):
     app = FastAPI()
     calls = []
     app.state.embedding_transport = httpx.MockTransport(lambda r: calls.append(r) or httpx.Response(503))
+    delays = recording_sleep(app)
     settings = Settings(_env_file=None, gemini_api_key="synthetic", max_attempts=attempts)
     with pytest.raises(SearchError):
         asyncio.run(embed(app, settings, "test", datetime.now(UTC) + timedelta(seconds=15), "trace"))
     assert len(calls) == attempts
+    # 시도 사이에만 기다린다. 두 배씩 늘고 1초를 넘지 않는다.
+    assert delays == [0.25, 0.5, 1.0][: attempts - 1]
+
+
+def test_embedding_waits_after_rate_limit_then_succeeds():
+    app = FastAPI()
+    responses = iter([httpx.Response(429), vector_response()])
+    app.state.embedding_transport = httpx.MockTransport(lambda r: next(responses))
+    delays = recording_sleep(app)
+    settings = Settings(_env_file=None, gemini_api_key="synthetic")
+    vector, attempts = asyncio.run(embed(app, settings, "test", datetime.now(UTC) + timedelta(seconds=15), "trace"))
+    assert attempts == 2 and len(vector) == 1024
+    assert delays == [0.25]
+
+
+def test_embedding_follows_retry_after_seconds():
+    app = FastAPI()
+    responses = iter([httpx.Response(429, headers={"Retry-After": "2"}), vector_response()])
+    app.state.embedding_transport = httpx.MockTransport(lambda r: next(responses))
+    delays = recording_sleep(app)
+    settings = Settings(_env_file=None, gemini_api_key="synthetic")
+    _, attempts = asyncio.run(embed(app, settings, "test", datetime.now(UTC) + timedelta(seconds=15), "trace"))
+    assert attempts == 2
+    assert delays == [2.0]
+
+
+def test_embedding_does_not_wait_past_deadline():
+    app = FastAPI()
+    calls = []
+    app.state.embedding_transport = httpx.MockTransport(
+        lambda r: calls.append(r) or httpx.Response(429, headers={"Retry-After": "30"})
+    )
+    delays = recording_sleep(app)
+    settings = Settings(_env_file=None, gemini_api_key="synthetic")
+    with pytest.raises(SearchError) as error:
+        asyncio.run(embed(app, settings, "test", datetime.now(UTC) + timedelta(seconds=5), "trace"))
+    # 기다려도 기한 안에 다시 부를 수 없으므로 대기 없이 바로 실패한다.
+    assert len(calls) == 1 and delays == []
+    assert error.value.code == "AI_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("header", ["soon", "-1", "nan", "Wed, 21 Oct 2026 07:28:00 GMT"])
+def test_embedding_ignores_unusable_retry_after(header):
+    app = FastAPI()
+    responses = iter([httpx.Response(503, headers={"Retry-After": header}), vector_response()])
+    app.state.embedding_transport = httpx.MockTransport(lambda r: next(responses))
+    delays = recording_sleep(app)
+    settings = Settings(_env_file=None, gemini_api_key="synthetic")
+    asyncio.run(embed(app, settings, "test", datetime.now(UTC) + timedelta(seconds=15), "trace"))
+    assert delays == [0.25]
+
+
+def test_embedding_auth_failure_does_not_wait():
+    app = FastAPI()
+    calls = []
+    app.state.embedding_transport = httpx.MockTransport(lambda r: calls.append(r) or httpx.Response(401))
+    delays = recording_sleep(app)
+    settings = Settings(_env_file=None, gemini_api_key="synthetic")
+    with pytest.raises(SearchError):
+        asyncio.run(embed(app, settings, "test", datetime.now(UTC) + timedelta(seconds=15), "trace"))
+    assert len(calls) == 1 and delays == []
 
 
 def test_embedding_success_stops_and_auth_failure_not_retried():

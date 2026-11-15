@@ -8,6 +8,21 @@ from fastapi import FastAPI
 from app.config import Settings
 from app.errors import SearchError
 
+RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+MAX_RETRY_DELAY = 1.0
+
+
+def retry_delay(attempt: int, base: float, retry_after: str | None) -> float:
+    """재시도 전 대기 시간. 제공자가 Retry-After(초)를 주면 따르고, 없으면 두 배씩 늘리되 1초를 넘기지 않는다."""
+    if retry_after is not None:
+        try:
+            seconds = float(retry_after)
+        except ValueError:
+            seconds = -1.0
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+    return min(base * 2 ** (attempt - 1), MAX_RETRY_DELAY)
+
 
 def remaining(deadline: datetime) -> float:
     seconds = (deadline - datetime.now(UTC)).total_seconds()
@@ -33,12 +48,14 @@ async def embed(
     if settings.embedding_model != "gemini-embedding-001" or not settings.gemini_api_key.get_secret_value():
         raise SearchError(503, "AI_UNAVAILABLE")
     last = SearchError(503, "AI_UNAVAILABLE")
+    sleep = getattr(app.state, "embedding_sleep", asyncio.sleep)
     async with httpx.AsyncClient(
         base_url="https://generativelanguage.googleapis.com",
         transport=getattr(app.state, "embedding_transport", None),
         headers={"x-goog-api-key": settings.gemini_api_key.get_secret_value()},
     ) as client:
         for attempt in range(1, settings.max_attempts + 1):
+            retry_after = None
             try:
                 async with asyncio.timeout(remaining(deadline)):
                     response = await client.post(
@@ -51,16 +68,24 @@ async def embed(
                         },
                         timeout=remaining(deadline),
                     )
-                if response.status_code in {429, 500, 502, 503, 504}:
-                    continue
-                if response.status_code != 200:
+                if response.status_code in RETRYABLE_STATUS:
+                    retry_after = response.headers.get("Retry-After")
+                elif response.status_code != 200:
                     raise SearchError(502, "AI_UPSTREAM_ERROR")
-                return validate_vector(response.json()["embedding"]["values"]), attempt
+                else:
+                    return validate_vector(response.json()["embedding"]["values"]), attempt
             except (httpx.TimeoutException, TimeoutError):
                 last = SearchError(504, "AI_TIMEOUT")
             except httpx.TransportError:
                 last = SearchError(503, "AI_UNAVAILABLE")
             except (KeyError, TypeError, ValueError):
                 last = SearchError(502, "AI_UPSTREAM_ERROR")
+            if attempt == settings.max_attempts:
+                break
+            # 기다린 뒤 남는 기한이 없으면 시간만 쓰므로 기다리지 않고 끝낸다.
+            delay = retry_delay(attempt, settings.retry_base_delay, retry_after)
+            if delay >= remaining(deadline):
+                break
+            await sleep(delay)
         remaining(deadline)
         raise last
