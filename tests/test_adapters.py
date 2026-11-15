@@ -68,27 +68,27 @@ def test_embedding_waits_after_rate_limit_then_succeeds():
     assert delays == [0.25]
 
 
-def test_embedding_follows_retry_after_seconds():
+@pytest.mark.parametrize(("header", "expected"), [("0.5", 0.5), ("2", 1.0), ("3600", 1.0)])
+def test_embedding_follows_retry_after_within_cap(header, expected):
     app = FastAPI()
-    responses = iter([httpx.Response(429, headers={"Retry-After": "2"}), vector_response()])
+    responses = iter([httpx.Response(429, headers={"Retry-After": header}), vector_response()])
     app.state.embedding_transport = httpx.MockTransport(lambda r: next(responses))
     delays = recording_sleep(app)
     settings = Settings(_env_file=None, gemini_api_key="synthetic")
     _, attempts = asyncio.run(embed(app, settings, "test", datetime.now(UTC) + timedelta(seconds=15), "trace"))
     assert attempts == 2
-    assert delays == [2.0]
+    # 외부 응답 값이 커도 1초를 넘겨 기다리지 않는다.
+    assert delays == [expected]
 
 
 def test_embedding_does_not_wait_past_deadline():
     app = FastAPI()
     calls = []
-    app.state.embedding_transport = httpx.MockTransport(
-        lambda r: calls.append(r) or httpx.Response(429, headers={"Retry-After": "30"})
-    )
+    app.state.embedding_transport = httpx.MockTransport(lambda r: calls.append(r) or httpx.Response(429))
     delays = recording_sleep(app)
     settings = Settings(_env_file=None, gemini_api_key="synthetic")
     with pytest.raises(SearchError) as error:
-        asyncio.run(embed(app, settings, "test", datetime.now(UTC) + timedelta(seconds=5), "trace"))
+        asyncio.run(embed(app, settings, "test", datetime.now(UTC) + timedelta(milliseconds=200), "trace"))
     # 기다려도 기한 안에 다시 부를 수 없으므로 대기 없이 바로 실패한다.
     assert len(calls) == 1 and delays == []
     assert error.value.code == "AI_UNAVAILABLE"
