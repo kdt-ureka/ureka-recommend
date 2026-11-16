@@ -56,7 +56,7 @@ _NULLABLE_INT = {"type": "INTEGER", "nullable": True}
 FILTER_SCHEMA = {
     "type": "OBJECT",
     "properties": {
-        "media": {"type": "STRING", "enum": list(MEDIA)},
+        "media": {"type": "STRING", "description": '"", "movie", "series", "variety", "tv" 중 하나'},
         "genres_any": _strings(),
         "genres_all": _strings(),
         "genres_none": _strings(),
@@ -78,7 +78,7 @@ RESPONSE_SCHEMA = {
         "exclude_titles": _strings(),
         "people": _strings(),
         "clarify_question": {"type": "STRING"},
-        "scope_note": {"type": "STRING", "enum": ["", "episode"]},
+        "scope_note": {"type": "STRING", "description": '"" 또는 "episode"'},
     },
 }
 RESPONSE_SCHEMA["required"] = list(RESPONSE_SCHEMA["properties"])

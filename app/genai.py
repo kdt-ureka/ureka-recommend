@@ -1,6 +1,7 @@
 """Gemini 생성(generateContent) 호출 어댑터.
 
-설계(프롬프트 전략 2절·GenAI-CN 3-5): temperature 0, JSON 스키마 고정 출력, thinking 끔.
+설계(프롬프트 전략 2절·GenAI-CN 3-5): temperature 0, JSON 스키마 고정 출력, thinking 최소.
+Gemini 3 계열은 thinking을 완전히 끌 수 없어 thinkingLevel minimal을 쓴다(2026-11-16 실제 호출로 수용 확인).
 재시도는 일시적인 통신 오류(429·5xx·시간 초과·연결 오류)만. 형식 오류·안전 차단은 다시 부르지 않는다.
 시도 횟수·대기·마감 규칙은 임베딩과 같다(docs#48 5절: 실패만 기본 3회·최대 4회, 남은 마감 안에서).
 """
@@ -31,7 +32,7 @@ async def generate_json(
             "temperature": 0,
             "responseMimeType": "application/json",
             "responseSchema": schema,
-            "thinkingConfig": {"thinkingBudget": 0},
+            "thinkingConfig": {"thinkingLevel": "minimal"},
         },
     }
     started = time.monotonic()

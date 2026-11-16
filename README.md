@@ -9,7 +9,7 @@
 - `deadlineAt`은 chat 예약시간을 뺀 **recommend 전용 마감**입니다. 지난 마감은 504 `AI_TIMEOUT`이며 서버 상한 15초도 함께 적용합니다.
 - 요청 ID·`X-Internal-Token` 검증, 공통 오류 envelope은 그대로입니다.
 - 응답은 chat과 같은 규칙(분기별 필수/null, M1·M3·M5 조합, evidence 6종)으로 검증한 뒤 반환합니다. 설정하지 않은 필드는 null이 아니라 생략합니다.
-- **해석 단계(실제 모드, interp-v3.2.1)**: 채팅 문장·화면 선택값·이전 해석을 설계 입력 형식(`<사용자 요청>`·`<선택 조건>`·`<이전 조건>`)으로 조립해 Gemini를 한 번 부릅니다. 설정은 temperature 0·JSON 스키마 고정·thinking 끔이고, 재시도는 일시 오류(429·5xx·시간 초과·연결)만 합니다. 형식 오류·안전 차단은 다시 부르지 않고 502입니다.
+- **해석 단계(실제 모드, interp-v3.2.1)**: 채팅 문장·화면 선택값·이전 해석을 설계 입력 형식(`<사용자 요청>`·`<선택 조건>`·`<이전 조건>`)으로 조립해 Gemini를 한 번 부릅니다. 설정은 temperature 0·JSON 스키마 고정·thinking 최소(`thinkingLevel: minimal`, Gemini 3 계열은 완전히 끌 수 없음)이고, 재시도는 일시 오류(429·5xx·시간 초과·연결)만 합니다. 형식 오류·안전 차단은 다시 부르지 않고 502입니다.
   - 화면 선택지 이름은 content 공개 API(API-CONTENT-001 `GET /api/content/v1/catalogs`)에서 받아 10분 동안 메모리에 보관합니다. 받지 못하면 503, 모르는 선택지는 400입니다.
   - 결과는 허용 범위 밖 값만 버리고(설계 RAG 6-1) 계약 형식(camelCase, 장르 이름 → TMDB 번호)으로 바꿉니다. 조건은 최종 수정 > 현재 문장 > 화면 > 이전 해석 순이며 출처를 남깁니다. series·variety의 러닝타임은 지우고 `ignoredConditions`에 기록합니다.
   - 되묻기는 CLARIFY, 서비스 밖은 OUT_OF_SCOPE·M3, 제목 찾기는 OUT_OF_SCOPE·TITLE_SEARCH_UNAVAILABLE로 응답합니다. 추천·이어서 고치기와 장르 추천은 후보 검색·생성이 붙을 때까지 503입니다.
