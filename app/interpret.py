@@ -117,14 +117,26 @@ def screen_text(selected: dict, labels: dict[str, dict[str, str]]) -> str:
     return " | ".join(parts)
 
 
+def representative_id(name: str) -> int:
+    return genres.MOVIE_IDS.get(name, genres.TV_EXTRA_IDS.get(name, [0])[0])
+
+
 def genre_names(ids: list[int]) -> list[str]:
-    """계약의 장르 번호를 프롬프트의 공통 장르 이름으로 되돌린다(<이전 조건>용). 대표 번호가 있으면 그 장르로 본다."""
+    """계약의 장르 번호를 프롬프트의 공통 장르 이름으로 되돌린다(<이전 조건>용).
+
+    영화 대표 번호가 있으면 그 장르로 본다. TV 번호(SF·판타지 10765, 액션·모험 10759)는 한 번호가 두 이름에
+    해당하므로 목록에서 먼저 나오는 이름 하나로 되돌린다(같은 번호로 다시 변환되므로 조건은 보존된다).
+    """
     present = set(ids)
-    return [
-        name
-        for name in genres.COMMON_GENRES
-        if genres.MOVIE_IDS.get(name, genres.TV_EXTRA_IDS.get(name, [0])[0]) in present
-    ]
+    by_movie = {n for n in genres.COMMON_GENRES if representative_id(n) in present}
+    claimed = {genres.TV_REPLACEMENT_IDS[n] for n in by_movie if n in genres.TV_REPLACEMENT_IDS}
+    names = set(by_movie)
+    for name in genres.TV_REPLACEMENT_IDS:  # 영화 번호로 설명되지 않은 TV 번호만, 번호마다 먼저 적힌 이름(SF·액션) 하나
+        tv_id = genres.TV_REPLACEMENT_IDS.get(name)
+        if name not in by_movie and tv_id in present and tv_id not in claimed:
+            claimed.add(tv_id)
+            names.add(name)
+    return [n for n in genres.COMMON_GENRES if n in names]
 
 
 def previous_text(previous: Interpretation) -> str:
@@ -171,11 +183,37 @@ def _names(values: object) -> list[str]:
     return list(dict.fromkeys(x for x in out if x))[:100]
 
 
+def _is_int(value: object) -> bool:
+    return type(value) is int
+
+
+def _shape_ok(raw: dict, source: dict) -> bool:
+    """응답 스키마(RESPONSE_SCHEMA)의 필수 필드가 모두 있고 자료형이 맞는지. 값의 범위는 여기서 보지 않는다."""
+    lists = ("reference_titles", "exclude_titles", "people")
+    strings = ("semantic_query", "clarify_question", "scope_note")
+    filter_lists = ("genres_any", "genres_all", "genres_none", "country", "lang")
+    return (
+        all(isinstance(raw.get(key), list) for key in lists)
+        and all(isinstance(raw.get(key), str) for key in strings)
+        and isinstance(source.get("media"), str)
+        and all(isinstance(source.get(key), list) for key in filter_lists)
+        and all(source.get(key) is None or _is_int(source.get(key)) for key in INT_FIELDS)
+        and all(key in source for key in INT_FIELDS)
+        and isinstance(source.get("kids_safe"), bool)
+        and (source.get("rating_max") is None or isinstance(source.get("rating_max"), str))
+        and "rating_max" in source
+    )
+
+
 def clean(raw: dict) -> tuple[str, dict, str, str]:
-    """(intent, 계약 Filters, semanticQuery, clarify_question). intent가 틀리면 형식 오류(502)."""
+    """(intent, 계약 Filters, semanticQuery, clarify_question).
+
+    intent가 목록 밖이거나 필수 필드가 없거나 자료형이 다르면 형식 오류(502).
+    형식이 맞는 값이 허용 범위 밖이면 그 조건만 버린다.
+    """
     intent = raw.get("intent")
     source = raw.get("filters")
-    if intent not in INTENTS or not isinstance(source, dict):
+    if intent not in INTENTS or not isinstance(source, dict) or not _shape_ok(raw, source):
         raise SearchError(502, "AI_UPSTREAM_ERROR")
     filters: dict = {}
     media = source.get("media")
@@ -188,7 +226,7 @@ def clean(raw: dict) -> tuple[str, dict, str, str]:
     ):
         names = [x for x in _names(source.get(key)) if x in genres.COMMON_GENRES]
         if names:
-            filters[camel] = convert(names)
+            filters[camel] = convert(names, tv=media in TV_MEDIA or media == "tv")
     this_year = datetime.now(UTC).year
     for key in INT_FIELDS:
         value = source.get(key)

@@ -253,12 +253,80 @@ def test_clean_drops_only_invalid_values():
     }
 
 
-@pytest.mark.parametrize("bad", [[{}], [None, 3], ["코미디", ["코미디"]], 5, {"코미디": 1}, "코미디"])
-def test_clean_ignores_malformed_genre_lists(bad):
-    """장르 목록 안이나 목록 자체가 문자열 배열이 아니어도 500이 아니라 해당 값만 버린다."""
+@pytest.mark.parametrize("bad", [[{}], [None, 3], ["코미디", ["코미디"]]])
+def test_clean_drops_non_string_genre_items(bad):
+    """장르 목록 안의 문자열이 아닌 항목은 500이 아니라 그 항목만 버린다."""
     _, filters, _, _ = clean(model_output(filters={"genres_any": bad, "genres_all": bad, "genres_none": bad}))
     expected = {"genresAny": [35], "genresAll": [35], "genresNone": [35]} if bad == ["코미디", ["코미디"]] else {}
     assert {k: v for k, v in filters.items() if k.startswith("genres")} == expected
+
+
+def broken(**path):
+    """model_output에서 한 곳을 바꾸거나(`filters__x`) 지운 응답."""
+    out = model_output()
+    for key, value in path.items():
+        target = out["filters"] if key.startswith("filters__") else out
+        name = key.removeprefix("filters__")
+        if value is MISSING:
+            target.pop(name)
+        else:
+            target[name] = value
+    return out
+
+
+MISSING = object()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        broken(clarify_question=MISSING),
+        broken(clarify_question=123),
+        broken(semantic_query=None),
+        broken(people="봉준호"),
+        broken(reference_titles=MISSING),
+        broken(scope_note=1),
+        broken(filters__media=MISSING),
+        broken(filters__genres_any=5),
+        broken(filters__genres_all="코미디"),
+        broken(filters__genres_none={"코미디": 1}),
+        broken(filters__runtime_max="90"),
+        broken(filters__runtime_max=True),
+        broken(filters__release_year_min=MISSING),
+        broken(filters__kids_safe="true"),
+        broken(filters__rating_max=12),
+        broken(filters__country=MISSING),
+        {"intent": "clarify", "filters": {}},
+    ],
+)
+def test_missing_or_mistyped_fields_are_502_over_http(real, raw):
+    """필수 필드가 없거나 자료형이 다르면 기본 질문으로 덮지 않고 재시도 없이 502."""
+    fakes, client = real([raw, model_output(intent="clarify")])
+    response = post(client, body())
+    assert response.status_code == 502 and response.json()["error"]["code"] == "AI_UPSTREAM_ERROR"
+    assert len(fakes.gemini_calls) == 1
+
+
+def test_empty_clarify_question_uses_default(real):
+    fakes, client = real([model_output(intent="clarify", semantic_query="", clarify_question="  ")])
+    data = post(client, body()).json()
+    assert data["responseType"] == "CLARIFY" and data["notice"] == "어떤 분위기나 상황에서 볼 작품을 찾으세요?"
+
+
+def test_tv_genres_all_use_tv_ids():
+    tv = clean(model_output(filters={"media": "series", "genres_all": ["SF", "액션", "코미디", "전쟁"]}))[1]
+    assert tv["genresAll"] == [35, 10759, 10765, 10768]
+    movie = clean(model_output(filters={"media": "movie", "genres_all": ["SF", "액션"]}))[1]
+    assert movie["genresAll"] == [28, 878]
+    both = clean(model_output(filters={"media": "", "genres_all": ["SF", "액션"]}))[1]
+    assert both["genresAll"] == [28, 878]  # 영화·TV 복합 조건은 아직 영화 번호(별도 계약 대상)
+    variety = clean(model_output(filters={"media": "variety", "genres_all": ["드라마", "리얼리티"]}))[1]
+    assert variety["genresAll"] == [18, 10764]
+
+
+def test_tv_genre_ids_round_trip_to_names():
+    assert genre_names([10765, 10759, 35]) == ["SF", "액션", "코미디"]
+    assert genre_names(genres.any_ids(["판타지"])) == ["판타지"]
 
 
 @pytest.mark.parametrize("raw", [{"intent": "chat", "filters": {}}, {"intent": "recommend", "filters": []}])
