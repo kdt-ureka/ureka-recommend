@@ -421,6 +421,19 @@ def test_malformed_upstream_body_is_502_over_http(real, text):
     assert len(fakes.gemini_calls) == 1
 
 
+def test_deeply_nested_json_is_502_not_500(real):
+    """깊이 한도를 넘는 중첩 JSON(생성 본문·Gemini 본문 각각)도 재시도 없이 502."""
+    deep = "[" * 12000 + "0" + "]" * 12000
+    generated = '{"intent":"clarify","filters":{},"extra":' + deep + "}"
+    inner = httpx.Response(200, text=json.dumps({"candidates": [{"content": {"parts": [{"text": generated}]}}]}))
+    outer = httpx.Response(200, text='{"candidates":[],"extra":' + deep + "}")
+    for reply in (inner, outer):
+        fakes, client = real([reply, model_output(intent="clarify")])
+        response = post(client, body())
+        assert response.status_code == 502 and response.json()["error"]["code"] == "AI_UPSTREAM_ERROR"
+        assert len(fakes.gemini_calls) == 1
+
+
 def test_all_attempts_fail_with_server_errors():
     fakes = Fakes([httpx.Response(503)] * 3)
     with pytest.raises(SearchError) as error:

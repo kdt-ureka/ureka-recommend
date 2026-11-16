@@ -92,5 +92,5 @@ def parse_reply(response: httpx.Response, metrics: dict) -> dict:
         if not isinstance(data, dict):
             raise ValueError("Generated JSON is not an object")
         return data
-    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError):
         raise SearchError(502, "AI_UPSTREAM_ERROR") from None
