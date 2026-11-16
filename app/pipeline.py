@@ -20,4 +20,6 @@ async def run(settings: Settings, request: RagRequest, deadline: datetime) -> di
     except (ValidationError, ValueError):
         # 모의 설정(예: MOCK_CONTENT_IDS)이 계약을 어기면 잘못된 응답 대신 503으로 알린다.
         raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE") from None
+    # 응답을 만들고 검증하는 동안 마감이 지났으면 늦은 성공 대신 504로 끝낸다.
+    remaining(deadline)
     return response

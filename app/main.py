@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 from starlette.responses import Response
 
+from app import mock
 from app.config import Settings, get_settings
 from app.errors import MESSAGES, SearchError
 from app.pipeline import run
@@ -77,7 +78,8 @@ async def healthz() -> dict:
 @app.get("/readyz")
 async def readyz(settings: SettingsDep) -> JSONResponse:
     # rag-v1 실제 모드(해석·생성·확장 검색)는 아직 없으므로 real은 준비되지 않은 상태로 보고한다.
-    ready = settings.mock_mode
+    # mock 모드도 모의 작품 ID 설정이 계약에 맞을 때만 준비됨으로 본다(추천 응답이 503이 되는 설정을 미리 드러냄).
+    ready = settings.mock_mode and mock.config_valid(settings)
     return JSONResponse(
         {"status": "ok" if ready else "not_ready", "mode": "mock" if settings.mock_mode else "real"},
         status_code=200 if ready else 503,

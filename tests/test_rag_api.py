@@ -248,6 +248,36 @@ def test_invalid_mock_configuration_fails_closed(client):
     assert post(client, body()).status_code == 503
 
 
+def test_invalid_mock_configuration_is_not_ready(client):
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        _env_file=None, internal_service_token=TOKEN, mock_content_ids=[UPPER]
+    )
+    assert client.get("/readyz").status_code == 503
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        _env_file=None, internal_service_token=TOKEN, mock_content_ids=[IDS[0], IDS[0]]
+    )
+    assert client.get("/readyz").status_code == 503
+    app.dependency_overrides.clear()
+    assert client.get("/readyz").json() == {"status": "ok", "mode": "mock"}
+
+
+def test_deadline_passed_during_processing_returns_504(client, monkeypatch):
+    import time
+
+    from app import mock
+
+    original = mock.respond
+
+    def slow(settings, request):
+        time.sleep(0.2)
+        return original(settings, request)
+
+    monkeypatch.setattr(mock, "respond", slow)
+    soon = (datetime.now(UTC) + timedelta(milliseconds=50)).isoformat()
+    response = post(client, body(deadlineAt=soon))
+    assert response.status_code == 504 and response.json()["error"]["code"] == "AI_TIMEOUT"
+
+
 def test_trace_header_and_openapi(client):
     response = post(client, body(), **{"X-Request-Id": "contract-trace"})
     assert response.headers["X-Request-Id"] == "contract-trace"

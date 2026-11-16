@@ -5,7 +5,7 @@ chat 연동 시험용이다. 채팅 문장에 아래 표시어가 있으면 해�
 
 from app.config import Settings
 from app.mapping import PROFILE
-from app.schemas import PublicConditions, RagRequest
+from app.schemas import PublicConditions, RagRequest, canonical_ids
 
 MARKERS = {
     "[mock:one]": "one",
@@ -22,6 +22,15 @@ CLARIFY_NOTICE = "어떤 분위기나 상황에서 볼 작품을 찾으세요?"
 # notice는 M1을 되풀이하지 않고 다음 행동을 안내한다.
 ZERO_NOTICE = "조건을 조금 넓혀서 다시 찾아볼까요?"
 RUNTIME_KEYS = ("minRuntimeMinutes", "maxRuntimeMinutes")
+
+
+def config_valid(settings: Settings) -> bool:
+    """MOCK_CONTENT_IDS가 계약(소문자 canonical UUID, 중복 없음)에 맞는지. 준비 상태 확인에 쓴다."""
+    try:
+        canonical_ids(list(settings.mock_content_ids))
+    except ValueError:
+        return False
+    return True
 
 
 def scenario(request: RagRequest) -> str:
