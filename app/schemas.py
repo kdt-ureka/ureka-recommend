@@ -1,30 +1,56 @@
+"""recommend-rag-v1 HTTP 계약 (ureka-docs api/recommend-rag-v1_공통스키마.md).
+
+chat도 같은 규칙으로 응답을 검증하므로, 여기서 만든 응답이 이 모델을 통과해야 한다.
+"""
+
+import json
+import re
 import unicodedata
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, field_validator, model_validator
+
+Nonblank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+PositiveInts = Annotated[list[Annotated[int, Field(gt=0)]], Field(max_length=100)]
+Names = Annotated[list[Nonblank], Field(max_length=100)]
+Source = Literal["FINAL_OVERRIDE", "CURRENT_TEXT", "SCREEN_SELECTION", "PREVIOUS_INTERPRETATION", "POLICY"]
+Evidence = Literal["overview", "tags", "situations", "genres", "runtime", "cast"]
+Stage = Literal["interpret", "embedding", "search", "generate", "backfill"]
+INTERPRETATION_MAX_BYTES = 32768
+# timezone 있는 ISO8601 날짜·시각 문자열(예: 2026-11-16T12:00:12.5+09:00, 2026-11-16T03:00:12Z)
+ISO_DATETIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})")
 
 
-class Preferences(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    genreIds: list[str] = Field(default_factory=list, max_length=100)
-    ottProviderIds: list[str] = Field(default_factory=list, max_length=100)
-    eraIds: list[str] = Field(default_factory=list, max_length=100)
+def canonical_ids(values: list[str]) -> list[str]:
+    """하이픈 있는 소문자 UUID만, 중복 없이 받는다. 바꿔서 받지 않는다."""
+    if len(values) != len(set(values)):
+        raise ValueError("Duplicate IDs")
+    for value in values:
+        if str(UUID(value)) != value:
+            raise ValueError("Noncanonical UUID")
+    return values
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
+class Preferences(StrictModel):
+    genreIds: list[str] = Field(max_length=100)
+    ottProviderIds: list[str] = Field(max_length=100)
+    eraIds: list[str] = Field(max_length=100)
 
     @field_validator("genreIds", "ottProviderIds", "eraIds")
     @classmethod
     def ids(cls, values: list[str]) -> list[str]:
-        values = [str(UUID(x)) for x in values]
-        if len(set(values)) != len(values):
-            raise ValueError("Duplicate IDs")
-        for value in values:
-            UUID(value)
-        return values
+        return canonical_ids(values)
 
 
-class Conditions(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class PublicConditions(StrictModel):
+    """화면 조건·finalOverrides·effectiveConditions가 함께 쓰는 공개 조건. 누락은 유지, 빈 배열은 해제."""
+
     genreIds: list[str] = Field(default_factory=list, max_length=100)
     situationIds: list[str] = Field(default_factory=list, max_length=100)
     moodIds: list[str] = Field(default_factory=list, max_length=100)
@@ -35,10 +61,10 @@ class Conditions(BaseModel):
     @field_validator("genreIds", "situationIds", "moodIds")
     @classmethod
     def ids(cls, values: list[str]) -> list[str]:
-        return Preferences.ids(values)
+        return canonical_ids(values)
 
     @model_validator(mode="after")
-    def valid_conditions(self) -> "Conditions":
+    def valid_conditions(self) -> Self:
         if any(getattr(self, key) is None for key in self.model_fields_set):
             raise ValueError("Explicit null is not a reset")
         if (
@@ -50,23 +76,103 @@ class Conditions(BaseModel):
         return self
 
 
-class SearchRequest(BaseModel):
+class Filters(StrictModel):
+    media: Literal["movie", "series", "variety", "tv"] | None = None
+    genresAny: PositiveInts | None = None
+    genresAll: PositiveInts | None = None
+    genresNone: PositiveInts | None = None
+    runtimeMin: int | None = Field(default=None, ge=0, le=600)
+    runtimeMax: int | None = Field(default=None, ge=0, le=600)
+    kidsSafe: bool | None = None
+    ratingMax: Literal["ALL", "12", "15", "19"] | None = None
+    countries: (
+        Annotated[list[Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]], Field(max_length=100)] | None
+    ) = None
+    languages: (
+        Annotated[list[Annotated[str, StringConstraints(pattern=r"^[a-z]{2}$")]], Field(max_length=100)] | None
+    ) = None
+    releaseYearMin: int | None = Field(default=None, ge=1, le=9999)
+    releaseYearMax: int | None = Field(default=None, ge=1, le=9999)
+    seasonsMin: int | None = Field(default=None, ge=0)
+    seasonsMax: int | None = Field(default=None, ge=0)
+    episodesMin: int | None = Field(default=None, ge=0)
+    episodesMax: int | None = Field(default=None, ge=0)
+    people: Names | None = None
+    referenceTitles: Names | None = None
+    excludeTitles: Names | None = None
+    scopeNote: Literal["episode"] | None = None
+
+    @model_validator(mode="after")
+    def fields_and_ranges(self) -> Self:
+        for name in self.model_fields_set:
+            value = getattr(self, name)
+            if value is None or (isinstance(value, list) and len(value) != len(set(value))):
+                raise ValueError("Null or duplicate filter")
+        for stem in ("runtime", "releaseYear", "seasons", "episodes"):
+            low, high = getattr(self, stem + "Min"), getattr(self, stem + "Max")
+            if low is not None and high is not None and low > high:
+                raise ValueError("Invalid filter range")
+        return self
+
+
+class Interpretation(StrictModel):
+    schemaVersion: Literal["interpretation-v1"]
+    intent: Literal["recommend", "refine", "clarify", "title_search", "out_of_scope"]
+    filters: Filters
+    semanticQuery: str = Field(max_length=2000)
+    effectiveConditions: PublicConditions
+    conditionSources: dict[str, Source]
+
+    @model_validator(mode="after")
+    def state(self) -> Self:
+        if unicodedata.normalize("NFC", self.semanticQuery) != self.semanticQuery:
+            raise ValueError("Noncanonical query")
+        if self.intent in {"recommend", "refine"} and not self.semanticQuery.strip():
+            raise ValueError("Missing semantic query")
+        present = {
+            "filters": self.filters.model_dump(exclude_unset=True),
+            "effectiveConditions": self.effectiveConditions.model_dump(exclude_unset=True),
+        }
+        for key in self.conditionSources:
+            group, _, field = key.partition(".")
+            if group not in present or field not in present[group]:
+                raise ValueError("Unknown condition source")
+        if self.filters.media in {"series", "variety"} and any(
+            name in present[group]
+            for group, name in (
+                ("filters", "runtimeMin"),
+                ("filters", "runtimeMax"),
+                ("effectiveConditions", "minRuntimeMinutes"),
+                ("effectiveConditions", "maxRuntimeMinutes"),
+            )
+        ):
+            raise ValueError("TV runtime must be removed")
+        size = len(json.dumps(self.model_dump(exclude_unset=True), ensure_ascii=False, separators=(",", ":")).encode())
+        if size > INTERPRETATION_MAX_BYTES:
+            raise ValueError("Interpretation too large")
+        return self
+
+
+class RagRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    contractVersion: Literal["recommend-search-v2"]
+    contractVersion: Literal["recommend-rag-v1"]
     requestId: str = Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")
     deadlineAt: datetime
-    query: str = Field(min_length=1, max_length=2000)
+    requestKind: Literal["CHAT", "GENRE"]
+    query: str | None = Field(max_length=2000)
     preferences: Preferences
-    conditions: Conditions
+    conditions: PublicConditions
+    finalOverrides: PublicConditions
+    previousInterpretation: Interpretation | None
     excludedContentIds: list[str] = Field(max_length=1000)
-    targetCount: StrictInt = Field(ge=1, le=3)
+    targetCount: StrictInt
 
-    @field_validator("query")
+    @field_validator("deadlineAt", mode="before")
     @classmethod
-    def normalized(cls, value: str) -> str:
-        value = unicodedata.normalize("NFC", value).strip()
-        if not value:
-            raise ValueError("Blank query")
+    def iso_string_required(cls, value: object) -> object:
+        # 변환 전에 막는다. 숫자나 숫자 문자열은 datetime이 유닉스 시간으로 바꿔 받아 버린다.
+        if not isinstance(value, str) or not ISO_DATETIME.fullmatch(value):
+            raise ValueError("deadlineAt must be an ISO8601 string with timezone")
         return value
 
     @field_validator("deadlineAt")
@@ -78,19 +184,126 @@ class SearchRequest(BaseModel):
 
     @field_validator("excludedContentIds")
     @classmethod
-    def ids(cls, values: list[str]) -> list[str]:
-        return Preferences.ids(values)
+    def excluded_ids(cls, values: list[str]) -> list[str]:
+        return canonical_ids(values)
+
+    @model_validator(mode="after")
+    def kind_rules(self) -> Self:
+        if self.targetCount != 3:
+            raise ValueError("targetCount is fixed to 3")
+        if self.requestKind == "GENRE":
+            if self.query is not None:
+                raise ValueError("GENRE has no query")
+            if len(self.conditions.genreIds) < 3:
+                raise ValueError("GENRE needs at least 3 genres")
+        else:
+            if self.query is None or not self.query.strip():
+                raise ValueError("CHAT needs a query")
+            self.query = unicodedata.normalize("NFC", self.query).strip()
+        return self
 
 
-class Candidate(BaseModel):
-    contentId: UUID
-    evidence: list[str]
+class RecommendationItem(StrictModel):
+    contentId: str
+    reason: Nonblank
+    evidence: list[Evidence] = Field(min_length=1, max_length=6)
+
+    @model_validator(mode="after")
+    def identity(self) -> Self:
+        canonical_ids([self.contentId])
+        if len(set(self.evidence)) != len(self.evidence):
+            raise ValueError("Duplicate evidence")
+        return self
 
 
-class SearchResponse(BaseModel):
-    contractVersion: Literal["recommend-search-v2"] = "recommend-search-v2"
-    candidates: list[Candidate] = Field(max_length=3)
-    metadata: dict
+class PromptVersions(StrictModel):
+    interpret: Nonblank | None
+    generate: Nonblank | None
+    backfill: Nonblank | None
+
+
+class StageMetrics(StrictModel):
+    attempts: int = Field(ge=0, le=4)
+    latencyMs: float | None = Field(default=None, ge=0)
+    inputTokens: float | None = Field(default=None, ge=0)
+    outputTokens: float | None = Field(default=None, ge=0)
+    estimatedCostUsd: float | None = Field(default=None, ge=0)
+
+
+class IgnoredCondition(StrictModel):
+    field: Nonblank
+    reason: Literal["TV_RUNTIME_UNAVAILABLE"]
+
+
+class Metadata(StrictModel):
+    resultCount: int = Field(ge=0, le=3)
+    promptVersions: PromptVersions
+    modelVersion: Nonblank
+    mappingVersion: Nonblank | None
+    policyVersion: Nonblank | None
+    embeddingProfile: dict | None
+    mock: bool
+    execution: dict[Stage, StageMetrics]
+    ignoredConditions: list[IgnoredCondition]
+
+
+class RagResponse(StrictModel):
+    contractVersion: Literal["recommend-rag-v1"]
+    responseType: Literal["RECOMMEND", "CLARIFY", "OUT_OF_SCOPE"]
+    recommendations: list[RecommendationItem] | None = Field(max_length=3)
+    notice: Nonblank | None
+    messageCode: Literal["M1", "M3", "M5", "TITLE_SEARCH_UNAVAILABLE"] | None
+    aiGenerated: bool
+    shortage: bool
+    suggestedGenres: list[str] = Field(max_length=100)
+    interpretation: Interpretation
+    metadata: Metadata
+
+    @model_validator(mode="after")
+    def branch(self) -> Self:
+        canonical_ids(self.suggestedGenres)
+        if self.metadata.ignoredConditions and not self.notice:
+            raise ValueError("Ignored runtime requires a policy notice")
+        kind, intent = self.responseType, self.interpretation.intent
+        if kind == "RECOMMEND":
+            if self.recommendations is None or intent not in {"recommend", "refine"}:
+                raise ValueError("Invalid recommendation branch")
+            count = len(self.recommendations)
+            canonical_ids([item.contentId for item in self.recommendations])
+            if self.shortage != (count < 3) or self.metadata.resultCount != count:
+                raise ValueError("Result count mismatch")
+            if count < 3 and self.notice is None:
+                raise ValueError("Shortage notice required")
+            if (
+                (count == 0 and self.messageCode != "M1")
+                or (count > 0 and self.messageCode not in {None, "M5"})
+                or (self.messageCode == "M5" and self.aiGenerated)
+            ):
+                raise ValueError("Invalid recommendation message")
+            return self
+        if self.recommendations is not None or self.shortage or self.suggestedGenres or self.metadata.resultCount:
+            raise ValueError("Nonrecommendation carries cards")
+        if any(
+            value is not None
+            for value in (
+                self.metadata.mappingVersion,
+                self.metadata.policyVersion,
+                self.metadata.embeddingProfile,
+                self.metadata.promptVersions.generate,
+                self.metadata.promptVersions.backfill,
+            )
+        ):
+            raise ValueError("Nonsearch response carries search versions")
+        if kind == "CLARIFY":
+            if intent != "clarify" or not self.notice or self.messageCode is not None or not self.aiGenerated:
+                raise ValueError("Invalid clarification")
+        elif (
+            self.notice is not None
+            or self.aiGenerated
+            or (intent, self.messageCode) not in {("out_of_scope", "M3"), ("title_search", "TITLE_SEARCH_UNAVAILABLE")}
+        ):
+            raise ValueError("Invalid out-of-scope response")
+        return self
 
 
 class ErrorInfo(BaseModel):
