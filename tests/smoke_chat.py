@@ -15,14 +15,15 @@ def main():
     now = datetime.now(UTC)
     token = jwt.encode(
         {
-            "sub": actor,
-            "actorId": actor,
-            "userId": user,
-            "kind": "MEMBER",
+            # chat tests/local_fixtures.py token()과 같은 클레임(chat#12 이후 인증 계약)
+            "sub": user,
+            "actor_id": actor,
+            "fid": str(uuid4()),
+            "typ": "access",
+            "roles": ["USER"],
             "iat": now,
             "exp": now + timedelta(minutes=15),
-            "iss": "ureka-local",
-            "aud": "ureka-chat",
+            "iss": "ureka-auth",
         },
         Path("/fixtures/private.pem").read_text(),
         algorithm="RS256",
@@ -74,7 +75,7 @@ def main():
         finally:
             cleanup = client.put(
                 "/internal/v1/subject-cleanups/" + str(uuid4()),
-                json={"subjectKind": "MEMBER", "subjectId": user},
+                json={"subjectKind": "MEMBER", "subjectId": user, "actorId": actor},
                 headers={"X-Internal-Token": "local-fixture-internal-only"},
             )
             assert cleanup.status_code == 204
