@@ -297,8 +297,49 @@ def test_combine_removes_tv_runtime_and_records_it():
     )
     assert "runtimeMax" not in filters and "maxRuntimeMinutes" not in effective
     assert not any("Runtime" in key for key in sources)
-    assert {x["field"] for x in ignored} == {"filters.runtimeMax", "effectiveConditions.maxRuntimeMinutes"}
+    assert {x["field"] for x in ignored} == {"effectiveConditions.maxRuntimeMinutes"}
     assert {x["reason"] for x in ignored} == {"TV_RUNTIME_UNAVAILABLE"}
+    # 모델이 규칙을 어기고 TV에 러닝타임을 내놓아도 지우고 기록한다
+    filters, effective, _, ignored = combine(request(), "recommend", {"media": "variety", "runtimeMin": 40})
+    assert filters == {"media": "variety"} and effective == {}
+    assert {x["field"] for x in ignored} == {"filters.runtimeMin", "effectiveConditions.minRuntimeMinutes"}
+
+
+def previous_runtime(low=None, high=None):
+    effective, sources, filters = {}, {}, {}
+    for camel, public, value in (("runtimeMin", "minRuntimeMinutes", low), ("runtimeMax", "maxRuntimeMinutes", high)):
+        if value is not None:
+            effective[public] = filters[camel] = value
+            sources[f"effectiveConditions.{public}"] = sources[f"filters.{camel}"] = "CURRENT_TEXT"
+    return interpretation(filters=filters, effectiveConditions=effective, conditionSources=sources)
+
+
+def test_runtime_removed_by_sentence_is_not_restored():
+    # "시간 제한은 없애줘": 모델이 전체 조건을 다시 쓰며 러닝타임을 비움
+    filters, effective, sources, _ = combine(request(previousInterpretation=previous_runtime(high=90)), "refine", {})
+    assert "runtimeMax" not in filters and "maxRuntimeMinutes" not in effective
+    assert not any("Runtime" in key for key in sources)
+
+
+def test_runtime_kept_or_changed_on_refine():
+    previous = previous_runtime(low=60, high=120)
+    filters, effective, sources, _ = combine(
+        request(previousInterpretation=previous), "refine", {"runtimeMin": 60, "runtimeMax": 90}
+    )
+    assert effective == {"minRuntimeMinutes": 60, "maxRuntimeMinutes": 90}
+    assert sources["effectiveConditions.minRuntimeMinutes"] == "PREVIOUS_INTERPRETATION"
+    assert sources["effectiveConditions.maxRuntimeMinutes"] == "CURRENT_TEXT"
+    assert filters == {"runtimeMin": 60, "runtimeMax": 90}
+
+
+def test_final_override_reapplied_after_sentence_removal():
+    filters, effective, sources, _ = combine(
+        request(previousInterpretation=previous_runtime(high=90), finalOverrides={"maxRuntimeMinutes": 45}),
+        "refine",
+        {},
+    )
+    assert effective == {"maxRuntimeMinutes": 45} and filters == {"runtimeMax": 45}
+    assert sources["effectiveConditions.maxRuntimeMinutes"] == "FINAL_OVERRIDE"
 
 
 def test_refine_keeps_previous_source_for_unchanged_filters():
@@ -350,6 +391,9 @@ def test_rate_limit_waits_then_succeeds():
         httpx.Response(401),
         httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "not json"}]}}]}),
         httpx.Response(200, json={"candidates": []}),
+        httpx.Response(200, text="not json"),
+        httpx.Response(200, content=b""),
+        httpx.Response(200, text='{"candidates": [{"content": '),
         gemini_reply({"ok": True}, finish="SAFETY"),
     ],
 )
@@ -359,6 +403,14 @@ def test_permanent_or_format_errors_are_not_retried(reply):
         run(fakes)
     assert error.value.code == "AI_UPSTREAM_ERROR"
     assert len(fakes.gemini_calls) == 1 and fakes.sleeps == []
+
+
+@pytest.mark.parametrize("text", ["not json", "", '{"candidates": ['])
+def test_malformed_upstream_body_is_502_over_http(real, text):
+    fakes, client = real([httpx.Response(200, text=text), model_output(intent="clarify")])
+    response = post(client, body())
+    assert response.status_code == 502 and response.json()["error"]["code"] == "AI_UPSTREAM_ERROR"
+    assert len(fakes.gemini_calls) == 1
 
 
 def test_all_attempts_fail_with_server_errors():

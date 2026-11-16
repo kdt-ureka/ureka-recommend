@@ -236,23 +236,36 @@ def clean(raw: dict) -> tuple[str, dict, str, str]:
 def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict, dict, list[dict]]:
     """(filters, effectiveConditions, conditionSources, ignoredConditions)
 
-    우선순위: finalOverrides > 현재 문장 > 화면 선택 > 이전 해석. 문장의 러닝타임은 화면에서 이미 고른 값과 같으면
-    화면 선택으로 본다. 최종 러닝타임은 filters에도 같은 값으로 맞춘다. series·variety는 러닝타임을 없앤다.
+    우선순위: finalOverrides > 현재 문장 > 화면 선택 > 이전 해석.
+    러닝타임은 모델이 화면 선택(<선택 조건>)과 이전 조건(<이전 조건>)을 받아 전체 상태를 다시 쓴 결과를 그대로 따른다
+    (프롬프트 규칙 9·10). 그래서 모델이 비운 경계는 해제로 보고 이전·화면 값을 되살리지 않는다.
+    값이 화면과 같으면 화면 선택, 이전 상태와 같으면 이전 해석, 아니면 현재 문장을 출처로 남긴다.
+    최종 러닝타임은 filters에도 같은 값으로 맞춘다. series·variety는 러닝타임을 없앤다.
     """
     previous = request.previousInterpretation
+    previous_effective = (previous.effectiveConditions if previous else PublicConditions()).model_dump(
+        exclude_unset=True
+    )
     screen = request.conditions.model_dump(exclude_unset=True)
-    text = {}
+    runtime_layers: dict[str, dict] = {"SCREEN_SELECTION": {}, "PREVIOUS_INTERPRETATION": {}, "CURRENT_TEXT": {}}
     for camel, public in (("runtimeMin", "minRuntimeMinutes"), ("runtimeMax", "maxRuntimeMinutes")):
-        if camel in filters and filters[camel] != screen.get(public):
-            text[public] = filters[camel]
+        if camel not in filters:
+            continue
+        value = filters[camel]
+        if value == screen.get(public):
+            runtime_layers["SCREEN_SELECTION"][public] = value
+        elif value == previous_effective.get(public):
+            runtime_layers["PREVIOUS_INTERPRETATION"][public] = value
+        else:
+            runtime_layers["CURRENT_TEXT"][public] = value
+    without_runtime = [
+        ({k: v for k, v in layer.items() if k not in conditions.RUNTIME_KEYS}, source)
+        for layer, source in ((previous_effective, "PREVIOUS_INTERPRETATION"), (screen, "SCREEN_SELECTION"))
+    ]
     effective, sources = conditions.merge(
         [
-            (
-                (previous.effectiveConditions if previous else PublicConditions()).model_dump(exclude_unset=True),
-                "PREVIOUS_INTERPRETATION",
-            ),
-            (screen, "SCREEN_SELECTION"),
-            (text, "CURRENT_TEXT"),
+            *without_runtime,
+            *((layer, source) for source, layer in runtime_layers.items()),
             (request.finalOverrides.model_dump(exclude_unset=True), "FINAL_OVERRIDE"),
         ]
     )
@@ -268,17 +281,18 @@ def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict
             sources[f"filters.{camel}"] = sources[f"effectiveConditions.{public}"]
     ignored = []
     if filters.get("media") in TV_MEDIA:
-        for group, key in (
-            ("filters", "runtimeMin"),
-            ("filters", "runtimeMax"),
-            ("effectiveConditions", "minRuntimeMinutes"),
-            ("effectiveConditions", "maxRuntimeMinutes"),
-        ):
-            target = filters if group == "filters" else effective
-            if key in target:
-                target.pop(key)
-                sources.pop(f"{group}.{key}", None)
-                ignored.append({"field": f"{group}.{key}", "reason": "TV_RUNTIME_UNAVAILABLE"})
+        # 모델은 규칙 13에 따라 TV의 러닝타임을 비운다. 사용자가 화면·최종 수정으로 고른 러닝타임도
+        # "적용하지 못한 조건"으로 기록해 안내할 수 있게 한다(docs#48 4절).
+        chosen = {**screen, **request.finalOverrides.model_dump(exclude_unset=True)}
+        for camel, public in (("runtimeMin", "minRuntimeMinutes"), ("runtimeMax", "maxRuntimeMinutes")):
+            if camel in filters:
+                filters.pop(camel)
+                sources.pop(f"filters.{camel}", None)
+                ignored.append({"field": f"filters.{camel}", "reason": "TV_RUNTIME_UNAVAILABLE"})
+            if public in effective or public in chosen:
+                effective.pop(public, None)
+                sources.pop(f"effectiveConditions.{public}", None)
+                ignored.append({"field": f"effectiveConditions.{public}", "reason": "TV_RUNTIME_UNAVAILABLE"})
     return filters, effective, sources, ignored
 
 

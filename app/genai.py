@@ -60,7 +60,7 @@ async def generate_json(
                     raise SearchError(502, "AI_UPSTREAM_ERROR")
                 else:
                     metrics["latencyMs"] = round((time.monotonic() - started) * 1000, 1)
-                    return parse_reply(response.json(), metrics), metrics
+                    return parse_reply(response, metrics), metrics
             except (httpx.TimeoutException, TimeoutError):
                 last = SearchError(504, "AI_TIMEOUT")
             except httpx.TransportError:
@@ -75,9 +75,10 @@ async def generate_json(
         raise last
 
 
-def parse_reply(payload: object, metrics: dict) -> dict:
-    """응답에서 JSON 객체를 꺼낸다. 안전 차단·빈 응답·형식 오류는 재시도하지 않는 502다."""
+def parse_reply(response: httpx.Response, metrics: dict) -> dict:
+    """응답에서 JSON 객체를 꺼낸다. 본문이 JSON이 아님·안전 차단·빈 응답·형식 오류는 재시도하지 않는 502다."""
     try:
+        payload = response.json()
         usage = payload.get("usageMetadata") or {}
         for key, field in (("inputTokens", "promptTokenCount"), ("outputTokens", "candidatesTokenCount")):
             value = usage.get(field)
