@@ -4,6 +4,7 @@ chat도 같은 규칙으로 응답을 검증하므로, 여기서 만든 응답�
 """
 
 import json
+import re
 import unicodedata
 from datetime import datetime
 from typing import Annotated, Literal, Self
@@ -18,6 +19,8 @@ Source = Literal["FINAL_OVERRIDE", "CURRENT_TEXT", "SCREEN_SELECTION", "PREVIOUS
 Evidence = Literal["overview", "tags", "situations", "genres", "runtime", "cast"]
 Stage = Literal["interpret", "embedding", "search", "generate", "backfill"]
 INTERPRETATION_MAX_BYTES = 32768
+# timezone 있는 ISO8601 날짜·시각 문자열(예: 2026-11-16T12:00:12.5+09:00, 2026-11-16T03:00:12Z)
+ISO_DATETIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})")
 
 
 def canonical_ids(values: list[str]) -> list[str]:
@@ -163,6 +166,14 @@ class RagRequest(BaseModel):
     previousInterpretation: Interpretation | None
     excludedContentIds: list[str] = Field(max_length=1000)
     targetCount: StrictInt
+
+    @field_validator("deadlineAt", mode="before")
+    @classmethod
+    def iso_string_required(cls, value: object) -> object:
+        # 변환 전에 막는다. 숫자나 숫자 문자열은 datetime이 유닉스 시간으로 바꿔 받아 버린다.
+        if not isinstance(value, str) or not ISO_DATETIME.fullmatch(value):
+            raise ValueError("deadlineAt must be an ISO8601 string with timezone")
+        return value
 
     @field_validator("deadlineAt")
     @classmethod

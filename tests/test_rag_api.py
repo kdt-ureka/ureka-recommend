@@ -3,7 +3,7 @@
 기준: ureka-docs api/recommend-rag-v1_공통스키마.md, chat#36 tests/rag_fixtures.py와 같은 경우.
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -206,6 +206,20 @@ def test_request_id_must_match_header(client):
 
 def test_requires_internal_token(client):
     assert client.post("/internal/v1/recommendations", json=body()).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "deadline", [1794808650.5, 1794808650, "1794808650", "2026-11-16", "2026-11-16 12:00:00+09:00"]
+)
+def test_deadline_must_be_iso_string_with_timezone(client, deadline):
+    response = post(client, body(deadlineAt=deadline))
+    assert response.status_code == 400, deadline
+
+
+def test_deadline_accepts_z_and_offset(client):
+    soon = datetime.now(UTC) + timedelta(seconds=12)
+    for value in (soon.strftime("%Y-%m-%dT%H:%M:%SZ"), soon.astimezone(timezone(timedelta(hours=9))).isoformat()):
+        assert post(client, body(deadlineAt=value)).status_code == 200, value
 
 
 def test_expired_deadline(client):
