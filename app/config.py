@@ -20,7 +20,12 @@ class Settings(BaseSettings):
     max_attempts: int = Field(default=3, ge=1, le=4)
     retry_base_delay: float = Field(default=0.25, ge=0, le=1.0)
     candidate_limit: int = Field(default=20, ge=3, le=100)
-    mock_content_ids: list[str] = ["00000000-0000-7000-8000-000000000020"]
+    # 모의 추천 작품 ID(지어낸 값). 3편 응답을 만들 수 있게 3개를 둔다.
+    mock_content_ids: list[str] = [
+        "00000000-0000-7000-8000-000000000020",
+        "00000000-0000-7000-8000-000000000021",
+        "00000000-0000-7000-8000-000000000022",
+    ]
 
     legacy_internal_token: SecretStr = Field(
         default=SecretStr(""), validation_alias="INTERNAL_TOKEN", exclude=True, repr=False

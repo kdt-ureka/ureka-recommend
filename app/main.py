@@ -13,14 +13,12 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 from starlette.responses import Response
 
-from app import database
 from app.config import Settings, get_settings
 from app.errors import MESSAGES, SearchError
-from app.mapping import load_rules
 from app.pipeline import run
-from app.schemas import ErrorEnvelope, SearchRequest, SearchResponse
+from app.schemas import ErrorEnvelope, RagRequest, RagResponse
 
-app = FastAPI(title="Ureka Recommend search", version="0.2.0")
+app = FastAPI(title="Ureka Recommend", version="0.3.0")
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 
 
@@ -78,13 +76,8 @@ async def healthz() -> dict:
 
 @app.get("/readyz")
 async def readyz(settings: SettingsDep) -> JSONResponse:
+    # rag-v1 실제 모드(해석·생성·확장 검색)는 아직 없으므로 real은 준비되지 않은 상태로 보고한다.
     ready = settings.mock_mode
-    if not ready and settings.gemini_api_key.get_secret_value() and settings.pg_dsn.get_secret_value():
-        try:
-            load_rules(settings)
-            ready = await database.ready(settings)
-        except SearchError:
-            ready = False
     return JSONResponse(
         {"status": "ok" if ready else "not_ready", "mode": "mock" if settings.mock_mode else "real"},
         status_code=200 if ready else 503,
@@ -93,18 +86,20 @@ async def readyz(settings: SettingsDep) -> JSONResponse:
 
 @app.post(
     "/internal/v1/recommendations",
-    response_model=SearchResponse,
+    response_model=RagResponse,
+    response_model_exclude_unset=True,
     dependencies=[Depends(internal)],
     responses={status: {"model": ErrorEnvelope} for status in (400, 401, 500, 502, 503, 504)},
 )
-async def recommendations(request: Request, body: SearchRequest, settings: SettingsDep) -> dict:
+async def recommendations(request: Request, body: RagRequest, settings: SettingsDep) -> dict:
     if request.headers.get("X-Request-Id", body.requestId) != body.requestId:
         raise SearchError(400, "COMMON_INVALID_INPUT")
     request.state.trace = body.requestId
+    # deadlineAt은 chat 예약시간을 뺀 recommend 전용 마감이다. 서버 상한 15초도 함께 지킨다.
     deadline = min(body.deadlineAt, datetime.now(UTC) + timedelta(seconds=15))
     try:
         async with asyncio.timeout(max(0, (deadline - datetime.now(UTC)).total_seconds())):
-            return await run(app, settings, body, deadline)
+            return await run(settings, body, deadline)
     except TimeoutError:
         raise SearchError(504, "AI_TIMEOUT") from None
 

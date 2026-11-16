@@ -11,9 +11,7 @@ from app.config import Settings
 from app.embedding import embed, validate_vector
 from app.errors import SearchError
 from app.mapping import PROFILE, build_spec
-from app.pipeline import project
-from app.schemas import SearchRequest
-from tests.test_search_api import body
+from app.schemas import Preferences, PublicConditions
 
 
 @pytest.mark.parametrize("values", [[], [0] * 1024, [math.nan] * 1024, [math.inf] * 1024, [True] * 1024])
@@ -185,34 +183,12 @@ def test_mapping_groups_and_missing_condition_are_not_silently_dropped():
             }
         },
     }
-    req = SearchRequest.model_validate(body(preferences={"genreIds": [genre]}))
-    spec = build_spec(req, rules, 20)
+    preferences = Preferences(genreIds=[genre], ottProviderIds=[], eraIds=[])
+    spec = build_spec(preferences, PublicConditions(), [], rules, 20)
     assert spec["filter_groups"][0]["any_genre_ids"] == [35]
     assert spec["mapping_version"] == "fixture"
-    req = SearchRequest.model_validate(body(preferences={"genreIds": [genre]}, conditions={"maxRuntimeMinutes": 30}))
     with pytest.raises(SearchError):
-        build_spec(req, rules, 20)
-
-
-def test_db_versions_rank_duplicates_and_zero():
-    spec = {
-        "mapping_version": "fixture",
-        "policy_version": "fixture",
-        "embedding_profile": PROFILE,
-        "candidate_limit": 20,
-        "excluded_content_ids": [],
-    }
-    result = {"contract_version": "rag-search-v1", "status": "OK", "items": [], "metadata": {**spec, "result_count": 0}}
-    assert project(result, spec, 3)["candidates"] == []
-    result["metadata"]["policy_version"] = "wrong"
-    with pytest.raises(SearchError):
-        project(result, spec, 3)
-    result["metadata"]["policy_version"] = "fixture"
-    identity = str(uuid4())
-    result["items"] = [{"content_id": identity, "media_type": "movie", "final_score": 1}] * 2
-    result["metadata"]["result_count"] = 2
-    with pytest.raises(SearchError):
-        project(result, spec, 3)
+        build_spec(preferences, PublicConditions(maxRuntimeMinutes=30), [], rules, 20)
 
 
 def test_embedding_cancels_at_deadline():

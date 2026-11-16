@@ -130,9 +130,9 @@ def test_db_input_error_http_envelope(database_settings, monkeypatch, caplog):
 
     import app.main as main
     from app.config import get_settings
-    from tests.test_search_api import body
+    from tests.test_rag_api import body
 
-    async def query(app, settings, request, deadline):
+    async def query(settings, request, deadline):
         return await search(
             database_settings,
             [1.0],

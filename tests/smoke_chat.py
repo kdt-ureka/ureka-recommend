@@ -32,7 +32,7 @@ def main():
             persona = client.post(
                 "/api/chat/v1/personas", json={"genreIds": GENRES}, headers={"Idempotency-Key": str(uuid4())}
             ).json()["data"]["persona"]["personaId"]
-            for text, expects_result in [("안녕", False), ("추천해줘", True)]:
+            for text, expects_result in [("[mock:out] 안녕", False), ("추천해줘", True)]:
                 r = client.post(
                     f"/api/chat/v1/personas/{persona}/chat-requests",
                     json={"text": text},
@@ -46,7 +46,7 @@ def main():
                         for x in r.text.splitlines()
                         if x.startswith("data: ") and '"recommendation"' in x
                     ][0]
-                    assert len(data["recommendation"]["items"]) == 1
+                    assert len(data["recommendation"]["items"]) >= 1
             r = client.post(
                 "/api/chat/v1/recommendations",
                 json={"personaId": SYSTEM, "genreIds": GENRES},
@@ -57,12 +57,15 @@ def main():
                 base_url="http://recommend-search:8000", headers={"X-Internal-Token": "local-fixture-internal-only"}
             ) as rec:
                 body = {
-                    "contractVersion": "recommend-search-v2",
+                    "contractVersion": "recommend-rag-v1",
                     "requestId": "integration",
-                    "deadlineAt": (now + timedelta(seconds=15)).isoformat(),
+                    "deadlineAt": (now + timedelta(seconds=12)).isoformat(),
+                    "requestKind": "CHAT",
                     "query": "movie",
-                    "preferences": {},
+                    "preferences": {"genreIds": [], "ottProviderIds": [], "eraIds": []},
                     "conditions": {},
+                    "finalOverrides": {},
+                    "previousInterpretation": None,
                     "excludedContentIds": [],
                     "targetCount": 3,
                 }
@@ -75,7 +78,9 @@ def main():
                 headers={"X-Internal-Token": "local-fixture-internal-only"},
             )
             assert cleanup.status_code == 204
-    print("PASS actual chat -> recommend HTTP: ordinary chat, RAG chat, genre recommendation, explicit mock metadata")
+    print(
+        "PASS actual chat -> recommend HTTP (rag-v1): out-of-scope chat, RAG chat, genre recommendation, mock metadata"
+    )
 
 
 if __name__ == "__main__":

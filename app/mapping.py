@@ -5,7 +5,7 @@ from uuid import UUID
 
 from app.config import Settings
 from app.errors import SearchError
-from app.schemas import SearchRequest
+from app.schemas import Preferences, PublicConditions
 
 PROFILE = {
     "model": "gemini-embedding-001",
@@ -35,9 +35,11 @@ def load_rules(settings: Settings) -> dict:
         raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE") from None
 
 
-def build_spec(request: SearchRequest, rules: dict, limit: int) -> dict:
+def build_spec(
+    preferences: Preferences, conditions: PublicConditions, excluded: list[str], rules: dict, limit: int
+) -> dict:
+    """rag-search-v1 검색 함수 입력을 만든다. 실제 검색 어댑터가 연결될 때 쓴다(지금은 호출하는 곳 없음)."""
     # These conditions have no agreed fields in rag-search-v1. Never silently drop them.
-    conditions = request.conditions
     if (
         conditions.situationIds
         or conditions.moodIds
@@ -45,7 +47,7 @@ def build_spec(request: SearchRequest, rules: dict, limit: int) -> dict:
         or conditions.maxRuntimeMinutes is not None
     ):
         raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
-    selected = conditions.genreIds or request.preferences.genreIds
+    selected = conditions.genreIds or preferences.genreIds
     if not selected:
         raise SearchError(400, "COMMON_INVALID_INPUT")
     groups = {}
@@ -76,12 +78,12 @@ def build_spec(request: SearchRequest, rules: dict, limit: int) -> dict:
                 dict.fromkeys([*current["selected_option_ids"], str(UUID(entry["selectedOptionId"]))])
             )
             current["any_genre_ids"] = sorted(set(current["any_genre_ids"] + any_genres))
-        eras = [rules["eras"][identity] for identity in request.preferences.eraIds]
+        eras = [rules["eras"][identity] for identity in preferences.eraIds]
         for era in eras:
             if set(era) != {"from", "to"} or date.fromisoformat(era["from"]) > date.fromisoformat(era["to"]):
                 raise ValueError()
-        providers = [x for x in request.preferences.ottProviderIds if x in rules["activeOttProviderIds"]]
-        if request.preferences.ottProviderIds and not providers:
+        providers = [x for x in preferences.ottProviderIds if x in rules["activeOttProviderIds"]]
+        if preferences.ottProviderIds and not providers:
             raise SearchError(400, "COMMON_INVALID_INPUT")
         return {
             "contract_version": "rag-search-v1",
@@ -91,7 +93,7 @@ def build_spec(request: SearchRequest, rules: dict, limit: int) -> dict:
             "filter_groups": list(groups.values()),
             "release_date_ranges": eras,
             "ott_provider_ids": providers,
-            "excluded_content_ids": request.excludedContentIds,
+            "excluded_content_ids": excluded,
             "region": "KR",
             "offer_type": "flatrate",
             "candidate_limit": limit,
