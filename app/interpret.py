@@ -186,7 +186,7 @@ def clean(raw: dict) -> tuple[str, dict, str, str]:
         ("genres_all", "genresAll", genres.all_ids),
         ("genres_none", "genresNone", genres.any_ids),
     ):
-        names = [x for x in dict.fromkeys(source.get(key) or []) if x in genres.COMMON_GENRES]
+        names = [x for x in _names(source.get(key)) if x in genres.COMMON_GENRES]
         if names:
             filters[camel] = convert(names)
     this_year = datetime.now(UTC).year

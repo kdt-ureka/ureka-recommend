@@ -253,6 +253,14 @@ def test_clean_drops_only_invalid_values():
     }
 
 
+@pytest.mark.parametrize("bad", [[{}], [None, 3], ["코미디", ["코미디"]], 5, {"코미디": 1}, "코미디"])
+def test_clean_ignores_malformed_genre_lists(bad):
+    """장르 목록 안이나 목록 자체가 문자열 배열이 아니어도 500이 아니라 해당 값만 버린다."""
+    _, filters, _, _ = clean(model_output(filters={"genres_any": bad, "genres_all": bad, "genres_none": bad}))
+    expected = {"genresAny": [35], "genresAll": [35], "genresNone": [35]} if bad == ["코미디", ["코미디"]] else {}
+    assert {k: v for k, v in filters.items() if k.startswith("genres")} == expected
+
+
 @pytest.mark.parametrize("raw", [{"intent": "chat", "filters": {}}, {"intent": "recommend", "filters": []}])
 def test_clean_rejects_broken_shape(raw):
     with pytest.raises(SearchError) as error:
