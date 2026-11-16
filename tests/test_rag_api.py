@@ -106,6 +106,11 @@ def test_fallback_reason_is_fixed_text(client):
     assert {item["reason"] for item in data["recommendations"]} == {"요청 조건에 가까운 작품이에요."}
 
 
+def test_zero_notice_does_not_repeat_m1(client):
+    data = ok(client, body(query="[mock:zero] 영화"))
+    assert data["notice"] and "찾지 못했어요" not in data["notice"]
+
+
 def test_unset_fields_are_omitted_not_null(client):
     data = ok(client, body())
     assert data["interpretation"]["filters"] == {}

@@ -18,6 +18,9 @@ MARKERS = {
 SYNTHETIC_VERSION = "synthetic-v1"
 FALLBACK_REASON = "요청 조건에 가까운 작품이에요."
 CLARIFY_NOTICE = "어떤 분위기나 상황에서 볼 작품을 찾으세요?"
+# chat이 0편이면 M1("조건에 맞는 작품을 찾지 못했어요.")을 먼저 붙인다.
+# notice는 M1을 되풀이하지 않고 다음 행동을 안내한다.
+ZERO_NOTICE = "조건을 조금 넓혀서 다시 찾아볼까요?"
 RUNTIME_KEYS = ("minRuntimeMinutes", "maxRuntimeMinutes")
 
 
@@ -132,9 +135,7 @@ def respond(settings: Settings, request: RagRequest) -> dict:
         **base,
         "responseType": "RECOMMEND",
         "recommendations": items,
-        "notice": None
-        if count == 3
-        else ("조건에 맞는 작품을 찾지 못했어요." if count == 0 else f"조건에 맞는 작품이 {count}편뿐이에요."),
+        "notice": None if count == 3 else (ZERO_NOTICE if count == 0 else f"조건에 맞는 작품이 {count}편뿐이에요."),
         "messageCode": "M1" if count == 0 else ("M5" if fallback else None),
         "aiGenerated": bool(items) and not fallback,
         "shortage": count < 3,
