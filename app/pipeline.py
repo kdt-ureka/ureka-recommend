@@ -13,7 +13,7 @@ from app.schemas import RagRequest, RagResponse
 CLARIFY_DEFAULT = "어떤 분위기나 상황에서 볼 작품을 찾으세요?"
 
 
-def checked(response: dict) -> dict:
+def checked(response: dict, deadline: datetime) -> dict:
     """반환 전에 계약 모델로 검증한다. 어긋나면 잘못된 응답을 내보내지 않고 503."""
     try:
         RagResponse.model_validate(response)
@@ -71,7 +71,7 @@ def non_search_response(settings: Settings, result: Interpreted) -> dict:
 async def run(app: FastAPI, settings: Settings, request: RagRequest, deadline: datetime) -> dict:
     remaining(deadline)
     if settings.mock_mode:
-        return checked(mock.respond(settings, request))
+        return checked(mock.respond(settings, request), deadline)
     if request.requestKind == "GENRE":
         # 장르 추천은 해석을 건너뛰고 바로 검색한다. 검색·생성 단계가 붙기 전까지는 열지 않는다.
         raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
@@ -80,5 +80,4 @@ async def run(app: FastAPI, settings: Settings, request: RagRequest, deadline: d
     if result.interpretation["intent"] in ("recommend", "refine"):
         # 후보 검색·선택·이유 생성(gen-v4.1)과 확장 검색이 준비되기 전에는 실제 추천을 열지 않는다(docs#48 6절).
         raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
-    remaining(deadline)
-    return checked(non_search_response(settings, result))
+    return checked(non_search_response(settings, result), deadline)
