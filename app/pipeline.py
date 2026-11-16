@@ -1,25 +1,84 @@
 from datetime import datetime
 
+from fastapi import FastAPI
 from pydantic import ValidationError
 
-from app import mock
+from app import catalog, mock
 from app.config import Settings
 from app.embedding import remaining
 from app.errors import SearchError
+from app.interpret import PROMPT_VERSION, Interpreted, interpret
 from app.schemas import RagRequest, RagResponse
 
+CLARIFY_DEFAULT = "어떤 분위기나 상황에서 볼 작품을 찾으세요?"
 
-async def run(settings: Settings, request: RagRequest, deadline: datetime) -> dict:
-    remaining(deadline)
-    if not settings.mock_mode:
-        # 해석·생성·검색(확장 검색 함수)이 준비되기 전에는 실제 모드를 열지 않는다(docs#48 6절, 05 인계).
-        raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
-    response = mock.respond(settings, request)
+
+def checked(response: dict) -> dict:
+    """반환 전에 계약 모델로 검증한다. 어긋나면 잘못된 응답을 내보내지 않고 503."""
     try:
         RagResponse.model_validate(response)
     except (ValidationError, ValueError):
-        # 모의 설정(예: MOCK_CONTENT_IDS)이 계약을 어기면 잘못된 응답 대신 503으로 알린다.
         raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE") from None
     # 응답을 만들고 검증하는 동안 마감이 지났으면 늦은 성공 대신 504로 끝낸다.
     remaining(deadline)
     return response
+
+
+def non_search_response(settings: Settings, result: Interpreted) -> dict:
+    """검색 없이 끝나는 분기: 되묻기(CLARIFY), 서비스 밖·제목 찾기(OUT_OF_SCOPE)."""
+    state = result.interpretation
+    metadata = {
+        "resultCount": 0,
+        "promptVersions": {"interpret": PROMPT_VERSION, "generate": None, "backfill": None},
+        "modelVersion": settings.generation_model,
+        "mappingVersion": None,
+        "policyVersion": None,
+        "embeddingProfile": None,
+        "mock": False,
+        "execution": {"interpret": result.metrics},
+        "ignoredConditions": [],
+    }
+    base = {"contractVersion": "recommend-rag-v1", "recommendations": None, "shortage": False, "suggestedGenres": []}
+    if state["intent"] == "clarify":
+        # 이전 상태로 이어지므로 해석 결과를 그대로 남긴다. 제거한 러닝타임은 안내 문구와 함께 기록한다.
+        return {
+            **base,
+            "responseType": "CLARIFY",
+            "notice": result.clarify_question or CLARIFY_DEFAULT,
+            "messageCode": None,
+            "aiGenerated": True,
+            "interpretation": state,
+            "metadata": {**metadata, "ignoredConditions": result.ignored},
+        }
+    # 서비스 밖 응답은 성공 상태를 덮지 않으므로(docs#48 2절) 조건을 싣지 않는다.
+    return {
+        **base,
+        "responseType": "OUT_OF_SCOPE",
+        "notice": None,
+        "messageCode": "M3" if state["intent"] == "out_of_scope" else "TITLE_SEARCH_UNAVAILABLE",
+        "aiGenerated": False,
+        "interpretation": {
+            **state,
+            "filters": {},
+            "semanticQuery": "",
+            "effectiveConditions": {},
+            "conditionSources": {},
+        },
+        "metadata": metadata,
+    }
+
+
+async def run(app: FastAPI, settings: Settings, request: RagRequest, deadline: datetime) -> dict:
+    remaining(deadline)
+    if settings.mock_mode:
+        return checked(mock.respond(settings, request))
+    if request.requestKind == "GENRE":
+        # 장르 추천은 해석을 건너뛰고 바로 검색한다. 검색·생성 단계가 붙기 전까지는 열지 않는다.
+        raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+    labels = await catalog.labels(app, settings, deadline)
+    result = await interpret(app, settings, request, labels, deadline)
+    if result.interpretation["intent"] in ("recommend", "refine"):
+        # 후보 검색·선택·이유 생성(gen-v4.1)과 확장 검색이 준비되기 전에는 실제 추천을 열지 않는다(docs#48 6절).
+        raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+    remaining(deadline)
+    return checked(non_search_response(settings, result))

@@ -1,0 +1,305 @@
+"""해석 단계 (채택 프롬프트 interp-v3.2.1).
+
+사용자 문장·화면 선택값·이전 해석을 프롬프트 입력 형식(프롬프트 전략 3-1)으로 조립하고,
+결과를 검증해 계약의 Interpretation(공통 스키마 3절)으로 바꾼다.
+값 검증은 채택 설계(RAG 설계 6-1, catalog_v4.clean_filters)를 따라 "허용 범위 밖 값은 그 조건만 버린다".
+"""
+
+import json
+import unicodedata
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from fastapi import FastAPI
+
+from app import conditions, genres
+from app.config import Settings
+from app.errors import SearchError
+from app.genai import generate_json
+from app.schemas import Interpretation, PublicConditions, RagRequest
+
+PROMPT_VERSION = "interp-v3.2.1"
+PROMPT = (Path(__file__).parent / "prompts" / f"{PROMPT_VERSION}.txt").read_text(encoding="utf-8")
+SYSTEM = PROMPT.replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
+INTENTS = ("recommend", "refine", "clarify", "title_search", "out_of_scope")
+MEDIA = ("", "movie", "series", "variety", "tv")
+RATINGS = ("ALL", "12", "15", "19")
+INT_FIELDS = (
+    "runtime_min",
+    "runtime_max",
+    "seasons_min",
+    "seasons_max",
+    "episodes_min",
+    "episodes_max",
+    "release_year_min",
+    "release_year_max",
+)
+CAMEL = {
+    "runtime_min": "runtimeMin",
+    "runtime_max": "runtimeMax",
+    "seasons_min": "seasonsMin",
+    "seasons_max": "seasonsMax",
+    "episodes_min": "episodesMin",
+    "episodes_max": "episodesMax",
+    "release_year_min": "releaseYearMin",
+    "release_year_max": "releaseYearMax",
+}
+TV_MEDIA = ("series", "variety")
+
+
+def _strings() -> dict:
+    return {"type": "ARRAY", "items": {"type": "STRING"}}
+
+
+_NULLABLE_INT = {"type": "INTEGER", "nullable": True}
+FILTER_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "media": {"type": "STRING", "enum": list(MEDIA)},
+        "genres_any": _strings(),
+        "genres_all": _strings(),
+        "genres_none": _strings(),
+        **{name: _NULLABLE_INT for name in INT_FIELDS},
+        "kids_safe": {"type": "BOOLEAN"},
+        "rating_max": {"type": "STRING", "nullable": True, "enum": list(RATINGS)},
+        "country": _strings(),
+        "lang": _strings(),
+    },
+}
+FILTER_SCHEMA["required"] = list(FILTER_SCHEMA["properties"])
+RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "intent": {"type": "STRING", "enum": list(INTENTS)},
+        "filters": FILTER_SCHEMA,
+        "semantic_query": {"type": "STRING"},
+        "reference_titles": _strings(),
+        "exclude_titles": _strings(),
+        "people": _strings(),
+        "clarify_question": {"type": "STRING"},
+        "scope_note": {"type": "STRING", "enum": ["", "episode"]},
+    },
+}
+RESPONSE_SCHEMA["required"] = list(RESPONSE_SCHEMA["properties"])
+
+
+@dataclass
+class Interpreted:
+    interpretation: dict
+    clarify_question: str
+    ignored: list[dict]
+    metrics: dict
+
+
+def screen_text(selected: dict, labels: dict[str, dict[str, str]]) -> str:
+    """화면 선택값을 `상황: 자기 전 | 기분: 우울 | 시간: 1시간 이상` 형식으로. 모르는 선택지는 400."""
+    parts = []
+    for key, kind, title in (
+        ("genreIds", "genres", "장르"),
+        ("situationIds", "situations", "상황"),
+        ("moodIds", "moods", "기분"),
+    ):
+        if selected.get(key):
+            try:
+                parts.append(f"{title}: " + ", ".join(labels[kind][identity] for identity in selected[key]))
+            except KeyError:
+                raise SearchError(400, "COMMON_INVALID_INPUT") from None
+    low, high = selected.get("minRuntimeMinutes"), selected.get("maxRuntimeMinutes")
+    if low is not None and high is not None:
+        parts.append(f"시간: {low}~{high}분")
+    elif low is not None:
+        parts.append(f"시간: {low}분 이상")
+    elif high is not None:
+        parts.append(f"시간: {high}분 이내")
+    if selected.get("excludeWatched"):
+        parts.append("이미 본 작품 제외: 예")
+    return " | ".join(parts)
+
+
+def genre_names(ids: list[int]) -> list[str]:
+    """계약의 장르 번호를 프롬프트의 공통 장르 이름으로 되돌린다(<이전 조건>용). 대표 번호가 있으면 그 장르로 본다."""
+    present = set(ids)
+    return [
+        name
+        for name in genres.COMMON_GENRES
+        if genres.MOVIE_IDS.get(name, genres.TV_EXTRA_IDS.get(name, [0])[0]) in present
+    ]
+
+
+def previous_text(previous: Interpretation) -> str:
+    """이전 해석을 프롬프트 출력과 같은 snake_case JSON으로(프롬프트 전략 3-1 `<이전 조건>`)."""
+    data = previous.filters.model_dump(exclude_unset=True)
+    filters = {"media": data.get("media", "")}
+    for key, name in (("genresAny", "genres_any"), ("genresAll", "genres_all"), ("genresNone", "genres_none")):
+        filters[name] = genre_names(data.get(key, []))
+    for snake, camel in CAMEL.items():
+        filters[snake] = data.get(camel)
+    filters["kids_safe"] = data.get("kidsSafe", False)
+    filters["rating_max"] = data.get("ratingMax")
+    filters["country"] = data.get("countries", [])
+    filters["lang"] = data.get("languages", [])
+    state = {
+        "intent": previous.intent,
+        "filters": filters,
+        "semantic_query": previous.semanticQuery,
+        "reference_titles": data.get("referenceTitles", []),
+        "exclude_titles": data.get("excludeTitles", []),
+        "people": data.get("people", []),
+    }
+    return json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+
+
+def user_input(request: RagRequest, labels: dict[str, dict[str, str]]) -> str:
+    selected = {
+        **request.conditions.model_dump(exclude_unset=True),
+        **request.finalOverrides.model_dump(exclude_unset=True),
+    }
+    lines = [f"<사용자 요청>{request.query}</사용자 요청>"]
+    screen = screen_text(selected, labels)
+    if screen:
+        lines.append(f"<선택 조건>{screen}</선택 조건>")
+    if request.previousInterpretation is not None:
+        lines.append(f"<이전 조건>{previous_text(request.previousInterpretation)}</이전 조건>")
+    return "\n".join(lines)
+
+
+def _names(values: object) -> list[str]:
+    if not isinstance(values, list):
+        return []
+    out = [unicodedata.normalize("NFC", value).strip() for value in values if isinstance(value, str)]
+    return list(dict.fromkeys(x for x in out if x))[:100]
+
+
+def clean(raw: dict) -> tuple[str, dict, str, str]:
+    """(intent, 계약 Filters, semanticQuery, clarify_question). intent가 틀리면 형식 오류(502)."""
+    intent = raw.get("intent")
+    source = raw.get("filters")
+    if intent not in INTENTS or not isinstance(source, dict):
+        raise SearchError(502, "AI_UPSTREAM_ERROR")
+    filters: dict = {}
+    media = source.get("media")
+    if media in MEDIA and media:
+        filters["media"] = media
+    for key, camel, convert in (
+        ("genres_any", "genresAny", genres.any_ids),
+        ("genres_all", "genresAll", genres.all_ids),
+        ("genres_none", "genresNone", genres.any_ids),
+    ):
+        names = [x for x in dict.fromkeys(source.get(key) or []) if x in genres.COMMON_GENRES]
+        if names:
+            filters[camel] = convert(names)
+    this_year = datetime.now(UTC).year
+    for key in INT_FIELDS:
+        value = source.get(key)
+        if type(value) is not int or value <= 0:
+            continue
+        if key.startswith("runtime") and value > 600:
+            continue
+        if key == "release_year_max" and value > this_year:  # "2020년대"(~2029) = 상한 없음(catalog_v4 규칙)
+            continue
+        if key.startswith("release_year") and value > 9999:
+            continue
+        filters[CAMEL[key]] = value
+    for stem in ("runtime", "releaseYear", "seasons", "episodes"):
+        low, high = filters.get(stem + "Min"), filters.get(stem + "Max")
+        if low is not None and high is not None and low > high:  # 뒤집힌 범위는 그 조건만 버린다
+            filters.pop(stem + "Min")
+            filters.pop(stem + "Max")
+    if source.get("kids_safe") is True:
+        filters["kidsSafe"] = True
+    if source.get("rating_max") in RATINGS:
+        filters["ratingMax"] = source["rating_max"]
+    countries = [x.upper() for x in _names(source.get("country")) if len(x) == 2 and x.isascii() and x.isalpha()]
+    languages = [x.lower() for x in _names(source.get("lang")) if len(x) == 2 and x.isascii() and x.isalpha()]
+    if countries:
+        filters["countries"] = list(dict.fromkeys(countries))
+    if languages:
+        filters["languages"] = list(dict.fromkeys(languages))
+    for key, camel in (
+        ("people", "people"),
+        ("reference_titles", "referenceTitles"),
+        ("exclude_titles", "excludeTitles"),
+    ):
+        values = _names(raw.get(key))
+        if values:
+            filters[camel] = values
+    if raw.get("scope_note") == "episode":
+        filters["scopeNote"] = "episode"
+    query = raw.get("semantic_query")
+    semantic = unicodedata.normalize("NFC", query).strip()[:2000] if isinstance(query, str) else ""
+    question = raw.get("clarify_question")
+    question = question.strip() if isinstance(question, str) else ""
+    return intent, filters, semantic, question
+
+
+def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict, dict, list[dict]]:
+    """(filters, effectiveConditions, conditionSources, ignoredConditions)
+
+    우선순위: finalOverrides > 현재 문장 > 화면 선택 > 이전 해석. 문장의 러닝타임은 화면에서 이미 고른 값과 같으면
+    화면 선택으로 본다. 최종 러닝타임은 filters에도 같은 값으로 맞춘다. series·variety는 러닝타임을 없앤다.
+    """
+    previous = request.previousInterpretation
+    screen = request.conditions.model_dump(exclude_unset=True)
+    text = {}
+    for camel, public in (("runtimeMin", "minRuntimeMinutes"), ("runtimeMax", "maxRuntimeMinutes")):
+        if camel in filters and filters[camel] != screen.get(public):
+            text[public] = filters[camel]
+    effective, sources = conditions.merge(
+        [
+            (
+                (previous.effectiveConditions if previous else PublicConditions()).model_dump(exclude_unset=True),
+                "PREVIOUS_INTERPRETATION",
+            ),
+            (screen, "SCREEN_SELECTION"),
+            (text, "CURRENT_TEXT"),
+            (request.finalOverrides.model_dump(exclude_unset=True), "FINAL_OVERRIDE"),
+        ]
+    )
+    previous_filters = previous.filters.model_dump(exclude_unset=True) if previous else {}
+    for key, value in filters.items():
+        same = intent == "refine" and previous_filters.get(key) == value
+        sources[f"filters.{key}"] = "PREVIOUS_INTERPRETATION" if same else "CURRENT_TEXT"
+    for camel, public in (("runtimeMin", "minRuntimeMinutes"), ("runtimeMax", "maxRuntimeMinutes")):
+        filters.pop(camel, None)
+        sources.pop(f"filters.{camel}", None)
+        if public in effective:
+            filters[camel] = effective[public]
+            sources[f"filters.{camel}"] = sources[f"effectiveConditions.{public}"]
+    ignored = []
+    if filters.get("media") in TV_MEDIA:
+        for group, key in (
+            ("filters", "runtimeMin"),
+            ("filters", "runtimeMax"),
+            ("effectiveConditions", "minRuntimeMinutes"),
+            ("effectiveConditions", "maxRuntimeMinutes"),
+        ):
+            target = filters if group == "filters" else effective
+            if key in target:
+                target.pop(key)
+                sources.pop(f"{group}.{key}", None)
+                ignored.append({"field": f"{group}.{key}", "reason": "TV_RUNTIME_UNAVAILABLE"})
+    return filters, effective, sources, ignored
+
+
+async def interpret(
+    app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime
+) -> Interpreted:
+    raw, metrics = await generate_json(app, settings, SYSTEM, user_input(request, labels), RESPONSE_SCHEMA, deadline)
+    intent, filters, semantic, question = clean(raw)
+    if intent in ("recommend", "refine") and not semantic:
+        semantic = request.query or ""
+    filters, effective, sources, ignored = combine(request, intent, filters)
+    interpretation = {
+        "schemaVersion": "interpretation-v1",
+        "intent": intent,
+        "filters": filters,
+        "semanticQuery": semantic,
+        "effectiveConditions": effective,
+        "conditionSources": sources,
+    }
+    try:
+        Interpretation.model_validate(interpretation)
+    except ValueError:
+        raise SearchError(502, "AI_UPSTREAM_ERROR") from None
+    return Interpreted(interpretation, question, ignored, metrics)

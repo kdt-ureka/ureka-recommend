@@ -9,11 +9,16 @@
 - `deadlineAt`은 chat 예약시간을 뺀 **recommend 전용 마감**입니다. 지난 마감은 504 `AI_TIMEOUT`이며 서버 상한 15초도 함께 적용합니다.
 - 요청 ID·`X-Internal-Token` 검증, 공통 오류 envelope은 그대로입니다.
 - 응답은 chat과 같은 규칙(분기별 필수/null, M1·M3·M5 조합, evidence 6종)으로 검증한 뒤 반환합니다. 설정하지 않은 필드는 null이 아니라 생략합니다.
+- **해석 단계(실제 모드, interp-v3.2.1)**: 채팅 문장·화면 선택값·이전 해석을 설계 입력 형식(`<사용자 요청>`·`<선택 조건>`·`<이전 조건>`)으로 조립해 Gemini를 한 번 부릅니다. 설정은 temperature 0·JSON 스키마 고정·thinking 끔이고, 재시도는 일시 오류(429·5xx·시간 초과·연결)만 합니다. 형식 오류·안전 차단은 다시 부르지 않고 502입니다.
+  - 화면 선택지 이름은 content 공개 API(API-CONTENT-001 `GET /api/content/v1/catalogs`)에서 받아 10분 동안 메모리에 보관합니다. 받지 못하면 503, 모르는 선택지는 400입니다.
+  - 결과는 허용 범위 밖 값만 버리고(설계 RAG 6-1) 계약 형식(camelCase, 장르 이름 → TMDB 번호)으로 바꿉니다. 조건은 최종 수정 > 현재 문장 > 화면 > 이전 해석 순이며 출처를 남깁니다. series·variety의 러닝타임은 지우고 `ignoredConditions`에 기록합니다.
+  - 되묻기는 CLARIFY, 서비스 밖은 OUT_OF_SCOPE·M3, 제목 찾기는 OUT_OF_SCOPE·TITLE_SEARCH_UNAVAILABLE로 응답합니다. 추천·이어서 고치기와 장르 추천은 후보 검색·생성이 붙을 때까지 503입니다.
+  - "모두 포함" 장르(`genresAll`)는 장르마다 대표 번호(영화 번호, TV 전용 장르는 TV 번호) 하나로 바꿉니다. 영화·TV 번호가 다른 장르(SF 등)는 번호 목록만으로 정확히 표현되지 않아 공통 스키마 보완이 필요합니다.
 - 다음 단계에서 쓸 어댑터는 유지합니다: Gemini 질의 임베딩(재시도·대기), 매핑 파일 → `rag.search_contents_v1` 입력 변환, 전용 역할 검색 함수 호출.
 
 ## 명시적 제한
 
-- **실제 모드(`MOCK_MODE=false`)는 아직 503**입니다. 해석(interp-v3.2.1)·생성(gen-v4.1)·후보 구성·보충과 content의 확장 검색 함수가 준비되기 전에는 실제 검색·평가·전환을 완료로 표시하지 않습니다. `/readyz`도 real 모드에서는 503입니다.
+- **실제 모드(`MOCK_MODE=false`)의 추천은 아직 503**입니다. 해석은 동작하지만 생성(gen-v4.1)·후보 구성·보충과 content의 확장 검색 함수가 준비되기 전에는 실제 검색·평가·전환을 완료로 표시하지 않습니다. `/readyz`도 real 모드에서는 503입니다. 해석 시험은 가짜 Gemini 응답으로 하며 실제 모델 품질은 검증하지 않았습니다.
 - mock 모드는 외부 AI·DB를 부르지 않고 정해진 응답을 돌려주며 `metadata.mock=true`입니다. 추천 품질·조건 충족 검증이 아닙니다.
 
 ### mock 모드 시험용 표시어 (chat 연동 시험)
@@ -73,13 +78,15 @@ chat의 모의 content는 유지하고 추천 요청만 **실제 recommend 컨�
 | MOCK_MODE | 기본 true. false(실제 모드)는 준비 전이라 503 |
 | MOCK_CONTENT_IDS | mock 추천 작품 ID 목록(JSON, 소문자 UUID). 기본 지어낸 값 3개 |
 | INTERNAL_SERVICE_TOKEN | 내부 요청 토큰. 미설정/불일치이면 검색 요청401 |
-| GEMINI_API_KEY | 임베딩 제공자 키, SecretStr 처리 |
+| GEMINI_API_KEY | Gemini 키(임베딩·해석 공용), SecretStr 처리 |
+| GENERATION_MODEL | 해석·생성 모델, 기본 gemini-3.1-flash-lite |
+| CONTENT_BASE_URL | 화면 선택지 이름을 받을 content 주소(API-CONTENT-001). 실제 모드 필수 |
 | PG_DSN | content_db 검색 전용 계정의 DSN, SecretStr 처리. 검색 함수 `rag.search_contents_v1` 실행 권한만 가진 전용 계정만 넣고, 앱 공용 계정이나 표 조회·쓰기 권한이 있는 계정은 쓰지 않습니다 |
 | MAPPING_FILE | 아래 형식의 실제 검증된 매핑 JSON 경로 |
 | EMBEDDING_MODEL | 현재 gemini-embedding-001만 지원 |
 | VECTOR_SCHEMA | pgvector 타입 설치 위치, 기본 catalog |
-| MAX_ATTEMPTS | 외부 임베딩 호출 최초 포함1~4회, 기본3 |
-| RETRY_BASE_DELAY | 임베딩 재시도 전 첫 대기(초) 0~1, 기본0.25. 이후 두 배씩 늘고 최대1초. 제공자가 `Retry-After`(초)를 주면 그 값을 쓰되 역시 최대1초. 대기 후 남은 기한이 없으면 기다리지 않고 실패 |
+| MAX_ATTEMPTS | 외부 AI(임베딩·해석) 호출 최초 포함1~4회, 기본3 |
+| RETRY_BASE_DELAY | 외부 AI 재시도 전 첫 대기(초) 0~1, 기본0.25. 이후 두 배씩 늘고 최대1초. 제공자가 `Retry-After`(초)를 주면 그 값을 쓰되 역시 최대1초. 대기 후 남은 기한이 없으면 기다리지 않고 실패 |
 | CANDIDATE_LIMIT | DB 후보 상한3~100, 기본20; 최종 카드 수와 별개 |
 
 매핑 파일은 `mappingVersion`, `policyVersion`, `embeddingProfile`, `genres`, `eras`, `activeOttProviderIds`를 갖습니다. genres는 사용자 장르 UUID → `{groupOptionId,selectedOptionId,mediaTypes,mustGenreIds,anyGenreIds}`, eras는 UUID → `{from,to}`(ISO 날짜)입니다. embeddingProfile은 docs의 model/dimension/document_format/query_task/document_task를 그대로 사용합니다. 임의의 production UUID나 재정렬 정책을 생성하지 않습니다. 미확보/불일치 매핑은503으로 실패합니다.

@@ -16,6 +16,10 @@ class Settings(BaseSettings):
     pg_dsn: SecretStr = SecretStr("")
     mapping_file: str = ""
     embedding_model: str = "gemini-embedding-001"
+    # 해석·생성에 쓰는 Gemini 모델(기술선정문서). 키는 임베딩과 같은 GEMINI_API_KEY
+    generation_model: str = "gemini-3.1-flash-lite"
+    # 화면 선택지 이름을 받을 content 주소(API-CONTENT-001). 실제 모드에서 필요
+    content_base_url: str = ""
     vector_schema: str = "catalog"
     max_attempts: int = Field(default=3, ge=1, le=4)
     retry_base_delay: float = Field(default=0.25, ge=0, le=1.0)
