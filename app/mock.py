@@ -114,7 +114,7 @@ def respond(settings: Settings, request: RagRequest) -> dict:
             "metadata": _metadata(0, searched=False),
         }
     wanted = {"zero": 0, "one": 1}.get(name, 3)
-    excluded = set(request.excludedContentIds)
+    excluded = set(conditions.exclusion_ids(request.excludedContentIds, request.watchedContentIds, effective))
     available = [x for x in dict.fromkeys(settings.mock_content_ids) if x not in excluded]
     fallback = name == "fallback"
     items = [

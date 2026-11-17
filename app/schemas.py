@@ -19,6 +19,7 @@ Source = Literal["FINAL_OVERRIDE", "CURRENT_TEXT", "SCREEN_SELECTION", "PREVIOUS
 Evidence = Literal["overview", "tags", "situations", "genres", "runtime", "cast"]
 Stage = Literal["interpret", "embedding", "search", "generate", "backfill"]
 INTERPRETATION_MAX_BYTES = 32768
+EXCLUSION_MAX = 1000
 # timezone 있는 ISO8601 날짜·시각 문자열(예: 2026-11-16T12:00:12.5+09:00, 2026-11-16T03:00:12Z)
 ISO_DATETIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})")
 
@@ -164,7 +165,9 @@ class RagRequest(BaseModel):
     conditions: PublicConditions
     finalOverrides: PublicConditions
     previousInterpretation: Interpretation | None
-    excludedContentIds: list[str] = Field(max_length=1000)
+    excludedContentIds: list[str] = Field(max_length=EXCLUSION_MAX)
+    # 선택 필드(docs#55): 시청 이력으로 조건부 제외할 작품. 생략하면 빈 배열이다.
+    watchedContentIds: list[str] = Field(default_factory=list, max_length=EXCLUSION_MAX)
     targetCount: StrictInt
 
     @field_validator("deadlineAt", mode="before")
@@ -182,13 +185,17 @@ class RagRequest(BaseModel):
             raise ValueError("Timezone required")
         return value
 
-    @field_validator("excludedContentIds")
+    @field_validator("excludedContentIds", "watchedContentIds")
     @classmethod
     def excluded_ids(cls, values: list[str]) -> list[str]:
         return canonical_ids(values)
 
     @model_validator(mode="after")
     def kind_rules(self) -> Self:
+        # 두 목록을 합친 수(중복 제거)가 상한을 넘으면 자르지 않고 거절한다. 해석 뒤 최종 값이 false가 될
+        # 요청도 거절하는 한계는 계약에서 의도적으로 수용했다(docs#55).
+        if len(set(self.excludedContentIds) | set(self.watchedContentIds)) > EXCLUSION_MAX:
+            raise ValueError("Too many excluded IDs")
         if self.targetCount != 3:
             raise ValueError("targetCount is fixed to 3")
         if self.requestKind == "GENRE":

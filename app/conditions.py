@@ -25,3 +25,13 @@ def merge(layers: list[tuple[dict, str]]) -> tuple[dict, dict]:
                     effective.pop(other)
                     sources.pop(f"effectiveConditions.{other}")
     return effective, sources
+
+
+def exclusion_ids(confirmed: list[str], watched: list[str], effective: dict) -> list[str]:
+    """검색과 부족분 보충(D54)에 같은 목록으로 쓸 제외 ID를 만든다(docs#55).
+
+    확정 제외(excludedContentIds)는 항상 넣고, 시청 목록(watchedContentIds)은 최종 excludeWatched가
+    true일 때만 넣는다. 두 목록에 같은 ID가 있어도 한 번만 남긴다(순서는 확정 제외, 시청 순).
+    """
+    ids = [*confirmed, *(watched if effective.get("excludeWatched") is True else [])]
+    return list(dict.fromkeys(ids))

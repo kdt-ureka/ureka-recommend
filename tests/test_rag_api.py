@@ -35,6 +35,10 @@ def body(**changes):
     }
 
 
+def uuids(count, start=0):
+    return [f"00000000-0000-7000-8000-{start + n:012d}" for n in range(count)]
+
+
 def interpretation(**changes):
     return {
         "schemaVersion": "interpretation-v1",
@@ -184,6 +188,12 @@ def test_previous_condition_kept_when_missing(client):
         {"excludedContentIds": ["bad"]},
         {"excludedContentIds": [IDS[0], IDS[0]]},
         {"excludedContentIds": [UPPER]},
+        {"watchedContentIds": ["bad"]},
+        {"watchedContentIds": [IDS[0], IDS[0]]},
+        {"watchedContentIds": [UPPER]},
+        {"watchedContentIds": None},
+        {"watchedContentIds": uuids(1001)},
+        {"excludedContentIds": uuids(501), "watchedContentIds": uuids(500, 501)},
         {"preferences": {"genreIds": [], "ottProviderIds": []}},
         {"conditions": {"unknown": True}},
         {"conditions": {"genreIds": None}},
@@ -283,3 +293,71 @@ def test_trace_header_and_openapi(client):
     assert response.headers["X-Request-Id"] == "contract-trace"
     responses = client.get("/openapi.json").json()["paths"]["/internal/v1/recommendations"]["post"]["responses"]
     assert "422" not in responses and "400" in responses
+
+
+def returned(data):
+    return [x["contentId"] for x in data["recommendations"]]
+
+
+def test_watched_ids_are_optional_and_ignored_unless_final_exclude_watched_is_true(client):
+    assert returned(ok(client, body())) == IDS
+    assert returned(ok(client, body(watchedContentIds=IDS[:2]))) == IDS
+    assert returned(ok(client, body(watchedContentIds=IDS[:2], conditions={"excludeWatched": False}))) == IDS
+
+
+def test_watched_ids_apply_when_final_value_is_true(client):
+    screen = ok(client, body(watchedContentIds=IDS[:2], conditions={"excludeWatched": True}))
+    assert returned(screen) == [IDS[2]]
+    final = ok(client, body(watchedContentIds=IDS[:2], finalOverrides={"excludeWatched": True}))
+    assert returned(final) == [IDS[2]]
+    previous = interpretation(
+        effectiveConditions={"excludeWatched": True},
+        conditionSources={"effectiveConditions.excludeWatched": "SCREEN_SELECTION"},
+    )
+    carried = ok(client, body(watchedContentIds=IDS[:2], previousInterpretation=previous))
+    assert returned(carried) == [IDS[2]]
+
+
+def test_final_override_false_ignores_watched_ids(client):
+    data = ok(
+        client,
+        body(
+            watchedContentIds=IDS[:2],
+            conditions={"excludeWatched": True},
+            finalOverrides={"excludeWatched": False},
+        ),
+    )
+    assert returned(data) == IDS
+
+
+def test_confirmed_exclusion_stays_even_when_watched_list_is_ignored(client):
+    data = ok(client, body(excludedContentIds=[IDS[0]], watchedContentIds=[IDS[0], IDS[1]], conditions={}))
+    assert returned(data) == IDS[1:]
+    data = ok(
+        client,
+        body(excludedContentIds=[IDS[0]], watchedContentIds=[IDS[0]], finalOverrides={"excludeWatched": True}),
+    )
+    assert returned(data) == IDS[1:]
+
+
+def test_old_chat_request_with_merged_excluded_ids_is_still_confirmed_exclusion(client):
+    data = ok(client, body(excludedContentIds=IDS[:2], finalOverrides={"excludeWatched": True}))
+    assert returned(data) == [IDS[2]]
+
+
+@pytest.mark.parametrize(
+    ("confirmed", "watched", "status"),
+    [
+        (uuids(999), uuids(1, 5000), 200),
+        (uuids(500), uuids(500, 500), 200),
+        (uuids(500), uuids(501, 500), 400),
+        (uuids(1000), uuids(1000), 200),
+        (uuids(1000), uuids(1, 5000), 400),
+        ([], uuids(1000), 200),
+    ],
+)
+def test_union_limit_counts_each_id_once(client, confirmed, watched, status):
+    response = post(client, body(excludedContentIds=confirmed, watchedContentIds=watched))
+    assert response.status_code == status, (len(confirmed), len(watched))
+    if status == 400:
+        assert response.json()["error"]["code"] == "COMMON_INVALID_INPUT"
