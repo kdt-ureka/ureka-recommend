@@ -1,0 +1,97 @@
+"""Gemini 생성(generateContent) 호출 어댑터.
+
+설계(프롬프트 전략 2절·GenAI-CN 3-5): temperature 0, JSON 스키마 고정 출력, thinking 최소.
+Gemini 3 계열은 thinking을 완전히 끌 수 없어 thinkingLevel minimal을 쓴다(2026-11-16 실제 호출로 수용 확인).
+재시도는 일시적인 통신 오류(429·5xx·시간 초과·연결 오류)만. 형식 오류·안전 차단은 다시 부르지 않는다.
+시도 횟수·대기·마감 규칙은 임베딩과 같다(docs#48 5절: 실패만 기본 3회·최대 4회, 남은 마감 안에서).
+"""
+
+import asyncio
+import json
+import time
+from datetime import datetime
+
+import httpx
+from fastapi import FastAPI
+
+from app.config import Settings
+from app.embedding import RETRYABLE_STATUS, remaining, retry_delay
+from app.errors import SearchError
+
+
+async def generate_json(
+    app: FastAPI, settings: Settings, system: str, user: str, schema: dict, deadline: datetime
+) -> tuple[dict, dict]:
+    """JSON 객체 하나를 생성해 (결과, 실행 기록)을 돌려준다. 실행 기록은 metadata.execution 한 단계 형식이다."""
+    if not settings.gemini_api_key.get_secret_value() or not settings.generation_model:
+        raise SearchError(503, "AI_UNAVAILABLE")
+    body = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "generationConfig": {
+            "temperature": 0,
+            "responseMimeType": "application/json",
+            "responseSchema": schema,
+            "thinkingConfig": {"thinkingLevel": "minimal"},
+        },
+    }
+    started = time.monotonic()
+    metrics = {"attempts": 0, "latencyMs": None, "inputTokens": None, "outputTokens": None, "estimatedCostUsd": None}
+    last = SearchError(503, "AI_UNAVAILABLE")
+    sleep = getattr(app.state, "genai_sleep", asyncio.sleep)
+    async with httpx.AsyncClient(
+        base_url="https://generativelanguage.googleapis.com",
+        transport=getattr(app.state, "genai_transport", None),
+        headers={"x-goog-api-key": settings.gemini_api_key.get_secret_value()},
+    ) as client:
+        for attempt in range(1, settings.max_attempts + 1):
+            metrics["attempts"] = attempt
+            retry_after = None
+            try:
+                async with asyncio.timeout(remaining(deadline)):
+                    response = await client.post(
+                        f"/v1beta/models/{settings.generation_model}:generateContent",
+                        json=body,
+                        timeout=remaining(deadline),
+                    )
+                if response.status_code in RETRYABLE_STATUS:
+                    retry_after = response.headers.get("Retry-After")
+                elif response.status_code != 200:
+                    # 인증·설정·요청 오류는 다시 불러도 같으므로 바로 끝낸다.
+                    raise SearchError(502, "AI_UPSTREAM_ERROR")
+                else:
+                    metrics["latencyMs"] = round((time.monotonic() - started) * 1000, 1)
+                    return parse_reply(response, metrics), metrics
+            except (httpx.TimeoutException, TimeoutError):
+                last = SearchError(504, "AI_TIMEOUT")
+            except httpx.TransportError:
+                last = SearchError(503, "AI_UNAVAILABLE")
+            if attempt == settings.max_attempts:
+                break
+            delay = retry_delay(attempt, settings.retry_base_delay, retry_after)
+            if delay >= remaining(deadline):
+                break
+            await sleep(delay)
+        remaining(deadline)
+        raise last
+
+
+def parse_reply(response: httpx.Response, metrics: dict) -> dict:
+    """응답에서 JSON 객체를 꺼낸다. 본문이 JSON이 아님·안전 차단·빈 응답·형식 오류는 재시도하지 않는 502다."""
+    try:
+        payload = response.json()
+        usage = payload.get("usageMetadata") or {}
+        for key, field in (("inputTokens", "promptTokenCount"), ("outputTokens", "candidatesTokenCount")):
+            value = usage.get(field)
+            # 모르는 값은 0이 아니라 null(docs#48 3절)
+            metrics[key] = value if type(value) is int and value >= 0 else None
+        candidate = payload["candidates"][0]
+        if candidate.get("finishReason") not in (None, "STOP"):
+            raise ValueError("Generation did not finish normally")
+        text = "".join(part.get("text", "") for part in candidate["content"]["parts"])
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("Generated JSON is not an object")
+        return data
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError):
+        raise SearchError(502, "AI_UPSTREAM_ERROR") from None

@@ -101,7 +101,7 @@ async def recommendations(request: Request, body: RagRequest, settings: Settings
     deadline = min(body.deadlineAt, datetime.now(UTC) + timedelta(seconds=15))
     try:
         async with asyncio.timeout(max(0, (deadline - datetime.now(UTC)).total_seconds())):
-            return await run(settings, body, deadline)
+            return await run(app, settings, body, deadline)
     except TimeoutError:
         raise SearchError(504, "AI_TIMEOUT") from None
 
