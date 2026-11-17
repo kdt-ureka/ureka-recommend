@@ -39,6 +39,15 @@ async def generate_json(
     metrics = {"attempts": 0, "latencyMs": None, "inputTokens": None, "outputTokens": None, "estimatedCostUsd": None}
     last = SearchError(503, "AI_UNAVAILABLE")
     sleep = getattr(app.state, "genai_sleep", asyncio.sleep)
+    try:
+        return await _attempts(app, settings, body, deadline, metrics, started, last, sleep)
+    except SearchError as exc:
+        # 실패해도 시도 횟수를 알 수 있게 실행 기록을 오류에 붙인다
+        exc.metrics = metrics
+        raise
+
+
+async def _attempts(app, settings, body, deadline, metrics, started, last, sleep) -> tuple[dict, dict]:
     async with httpx.AsyncClient(
         base_url="https://generativelanguage.googleapis.com",
         transport=getattr(app.state, "genai_transport", None),

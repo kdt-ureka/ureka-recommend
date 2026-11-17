@@ -18,6 +18,7 @@ from pydantic import Field, field_validator, model_validator
 from app.schemas import Evidence, Nonblank, StrictModel, canonical_ids
 
 CONTENT_KEY = re.compile(r"^(movie|tv):[0-9]+$")
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 Slot = Literal["relevance", "famous"]
 
 
@@ -56,6 +57,11 @@ class Candidate(StrictModel):
 
     @model_validator(mode="after")
     def consistent(self) -> "Candidate":
+        # 줄바꿈 같은 제어문자는 overview에서만 허용한다. 프롬프트에 넣을 때는 한 줄로 정리한다(generate.clean).
+        strings = [self.title, self.rating or "", *self.genres, *self.tags, *self.situations, *self.otts, *self.cast]
+        strings += [self.crew or "", self.original_language or "", self.content_key]
+        if any(CONTROL.search(text) for text in strings):
+            raise ValueError("control character in candidate field")
         if not self.content_key.startswith(f"{self.media_type}:"):
             raise ValueError("content_key does not match media_type")
         if self.media_type == "movie" and self.tv_kind is not None:

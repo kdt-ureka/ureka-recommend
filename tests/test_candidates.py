@@ -23,11 +23,18 @@ def test_synthetic_set_has_ten_relevance_and_five_famous():
         {"content_id": "not-a-uuid"},
         {"content_id": "AAAAAAAA-0000-7000-8000-000000000020"},  # 대문자 UUID
         {"content_key": "movie:abc"},
+        {"content_key": "movie:1\n"},  # 뒤 줄바꿈
+        {"content_key": "movie:1 "},
+        {"content_key": "movie:１"},  # 전각 숫자
+        {"content_key": "movie:1\x00"},
         {"content_key": "tv:12"},  # media_type movie와 불일치
         {"slot": "other"},
         {"rating": "21"},
         {"runtime_minutes": 0},
         {"title": "   "},
+        {"title": "제목\n줄바꿈"},  # 제어문자는 overview 밖에서는 거절
+        {"tags": ["태그\x00"]},
+        {"cast": ["배우\r중간"]},  # 앞뒤 공백은 정리되지만 중간의 제어문자는 거절
         {"collection_id": 1, "tv_kind": "series"},  # 영화에 TV 종류
         {"unknown": 1},
     ],
@@ -70,3 +77,7 @@ def test_fake_source_records_the_search_spec():
     spec = SearchSpec(query="q", filters={}, conditions={}, excluded_ids=[content_id(99)])
     result = asyncio.run(source.fetch(spec, datetime.now(UTC) + timedelta(seconds=10)))
     assert result is source.candidates and source.specs == [spec]
+
+
+def test_overview_may_contain_newlines_because_cards_flatten_them():
+    assert "\n" in make_candidate(1, overview="첫 줄\n둘째 줄").overview

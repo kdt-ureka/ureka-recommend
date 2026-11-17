@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     max_attempts: int = Field(default=3, ge=1, le=4)
     retry_base_delay: float = Field(default=0.25, ge=0, le=1.0)
     candidate_limit: int = Field(default=20, ge=3, le=100)
+    # 보충(D54) 호출을 시작하기 전에 남아 있어야 하는 시간(초). 0이면 시간이 남아 있는 동안 시도한다.
+    # 초기 값은 정본이 정하지 않았다(02 5절 "고정 상한을 새로 채택하지 않는다"). 운영 실측 뒤 CN과 정한다.
+    backfill_min_remaining_seconds: float = Field(default=0.0, ge=0, lt=15)
     # 모의 추천 작품 ID(지어낸 값). 3편 응답을 만들 수 있게 3개를 둔다.
     mock_content_ids: list[str] = [
         "00000000-0000-7000-8000-000000000020",

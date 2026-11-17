@@ -10,6 +10,7 @@
 2026-11-16). 요청 스키마에는 값이 빈 문자열인 enum을 넣지 않는다(실제 Gemini가 거절한 적이 있다, PR #36).
 """
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -52,6 +53,16 @@ BACKFILL_SCHEMA = {
 BACKFILL_SCHEMA["required"] = list(BACKFILL_SCHEMA["properties"])
 
 MEDIA_LABELS = {"movie": "영화", "series": "드라마", "variety": "예능", "tv": "TV"}
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+# 프롬프트의 구분자(<사용자 요청>, [관련도 후보] 등)를 쓰는 문자를 전각으로 바꿔, 사용자 문장이나 작품 설명이
+# 가짜 구분자·가짜 후보 줄을 만들지 못하게 한다(자동 보안 검토 지적, 2026-11-17). 의미는 그대로 읽힌다.
+FULLWIDTH = str.maketrans({"<": "＜", ">": "＞", "[": "［", "]": "］"})
+
+
+def clean(text: object, limit: int) -> str:
+    """프롬프트에 넣을 한 줄 텍스트: 줄바꿈·제어문자를 공백으로, 구분자 문자는 전각으로, 길이는 limit까지."""
+    collapsed = " ".join(CONTROL.sub(" ", str(text or "")).split())
+    return collapsed.translate(FULLWIDTH).replace("content_key:", "content_key：")[:limit]
 
 
 def _kind(c: Candidate) -> str:
@@ -61,7 +72,7 @@ def _kind(c: Candidate) -> str:
 
 
 def card(c: Candidate) -> str:
-    """후보 카드 한 장(catalog_v4.py card()와 같은 형식, 길이 제한 포함)."""
+    """후보 카드 한 장(catalog_v4.py card()와 같은 형식, 길이 제한 포함). 모든 값은 한 줄로 정리해 넣는다."""
     year = f" ({c.year})" if c.year else ""
     if c.media_type == "movie":
         length = f"{c.runtime_minutes}분" if c.runtime_minutes else "러닝타임 정보 없음"
@@ -71,14 +82,18 @@ def card(c: Candidate) -> str:
             f"{c.episodes}화" if c.episodes else ""
         ) or "시즌 정보 없음"
         crew_label = "제작"
-    people = ", ".join(c.cast[:3]) + (f" / {crew_label}: {c.crew}" if c.crew else "")
+
+    def join(values: list[str], count: int) -> str:
+        return ", ".join(clean(v, 100) for v in values[:count])
+
+    people = join(c.cast, 3) + (f" / {crew_label}: {clean(c.crew, 100)}" if c.crew else "")
     return (
         f"- content_key: {c.content_key} | slot: {c.slot}\n"
-        f"  {_kind(c)} | 제목: {c.title}{year} | 장르: {', '.join(c.genres) or '정보 없음'} | {length}"
-        f" | 등급: {c.rating or '정보 없음'} | OTT: {', '.join(c.otts) or '정보 없음'}\n"
-        f"  줄거리: {(c.overview or '').strip()[:250]}\n"
-        f"  태그: {', '.join(c.tags[:8])}\n"
-        f"  추천 상황: {', '.join(c.situations[:3])}\n"
+        f"  {_kind(c)} | 제목: {clean(c.title, 200)}{year} | 장르: {join(c.genres, 10) or '정보 없음'} | {length}"
+        f" | 등급: {c.rating or '정보 없음'} | OTT: {join(c.otts, 10) or '정보 없음'}\n"
+        f"  줄거리: {clean(c.overview, 250)}\n"
+        f"  태그: {join(c.tags, 8)}\n"
+        f"  추천 상황: {join(c.situations, 3)}\n"
         f"  출연: {people or '정보 없음'}"
     )
 
@@ -121,16 +136,16 @@ def generation_input(query: str, summary: str, candidates: CandidateSet) -> str:
     relevance = "\n".join(card(c) for c in candidates.relevance) or "(없음)"
     famous = "\n".join(card(c) for c in candidates.famous) or "(없음)"
     return (
-        f"<사용자 요청>{query}</사용자 요청>\n"
-        f"<해석된 조건>{summary or '없음'}</해석된 조건>\n\n"
+        f"<사용자 요청>{clean(query, 2000)}</사용자 요청>\n"
+        f"<해석된 조건>{clean(summary, 500) or '없음'}</해석된 조건>\n\n"
         f"[관련도 후보]\n{relevance}\n\n[유명작 후보]\n{famous}"
     )
 
 
 def backfill_input(query: str, summary: str, candidate: Candidate) -> str:
     return (
-        f"<사용자 요청>{query}</사용자 요청>\n"
-        f"<해석된 조건>{summary or '없음'}</해석된 조건>\n\n"
+        f"<사용자 요청>{clean(query, 2000)}</사용자 요청>\n"
+        f"<해석된 조건>{clean(summary, 500) or '없음'}</해석된 조건>\n\n"
         f"[후보 작품]\n{card(candidate)}"
     )
 
