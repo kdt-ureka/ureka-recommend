@@ -187,16 +187,21 @@ def _is_int(value: object) -> bool:
     return type(value) is int
 
 
+def _is_string_list(value: object) -> bool:
+    """문자열 배열인지(원소가 하나라도 문자열이 아니면 형식 오류). 허용 목록 밖 문자열 제거와는 별개다."""
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
 def _shape_ok(raw: dict, source: dict) -> bool:
-    """응답 스키마(RESPONSE_SCHEMA)의 필수 필드가 모두 있고 자료형이 맞는지. 값의 범위는 여기서 보지 않는다."""
+    """응답 스키마(RESPONSE_SCHEMA)의 필수 필드와 자료형(문자열 배열의 원소 포함)이 맞는지. 값의 범위는 보지 않는다."""
     lists = ("reference_titles", "exclude_titles", "people")
     strings = ("semantic_query", "clarify_question", "scope_note")
     filter_lists = ("genres_any", "genres_all", "genres_none", "country", "lang")
     return (
-        all(isinstance(raw.get(key), list) for key in lists)
+        all(_is_string_list(raw.get(key)) for key in lists)
         and all(isinstance(raw.get(key), str) for key in strings)
         and isinstance(source.get("media"), str)
-        and all(isinstance(source.get(key), list) for key in filter_lists)
+        and all(_is_string_list(source.get(key)) for key in filter_lists)
         and all(source.get(key) is None or _is_int(source.get(key)) for key in INT_FIELDS)
         and all(key in source for key in INT_FIELDS)
         and isinstance(source.get("kids_safe"), bool)

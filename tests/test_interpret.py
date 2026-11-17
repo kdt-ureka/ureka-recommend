@@ -253,12 +253,36 @@ def test_clean_drops_only_invalid_values():
     }
 
 
-@pytest.mark.parametrize("bad", [[{}], [None, 3], ["코미디", ["코미디"]]])
-def test_clean_drops_non_string_genre_items(bad):
-    """장르 목록 안의 문자열이 아닌 항목은 500이 아니라 그 항목만 버린다."""
-    _, filters, _, _ = clean(model_output(filters={"genres_any": bad, "genres_all": bad, "genres_none": bad}))
-    expected = {"genresAny": [35], "genresAll": [35], "genresNone": [35]} if bad == ["코미디", ["코미디"]] else {}
-    assert {k: v for k, v in filters.items() if k.startswith("genres")} == expected
+STRING_ARRAYS = (
+    "genres_any",
+    "genres_all",
+    "genres_none",
+    "country",
+    "lang",
+    "people",
+    "reference_titles",
+    "exclude_titles",
+)
+
+
+@pytest.mark.parametrize("bad", [[123], [{}], [None], ["코미디", ["코미디"]], ["코미디", 3]])
+@pytest.mark.parametrize("name", STRING_ARRAYS)
+def test_non_string_array_item_is_502_over_http(real, name, bad):
+    """문자열 배열 안에 다른 자료형이 있으면 항목을 버리지 않고 재시도 없이 502."""
+    raw = model_output()
+    (raw if name in ("people", "reference_titles", "exclude_titles") else raw["filters"])[name] = bad
+    fakes, client = real([raw, model_output(intent="clarify")])
+    response = post(client, body())
+    assert response.status_code == 502 and response.json()["error"]["code"] == "AI_UPSTREAM_ERROR"
+    assert len(fakes.gemini_calls) == 1
+
+
+def test_unsupported_strings_are_still_dropped_not_rejected():
+    """자료형은 맞는데 허용 목록 밖인 문자열(없는 장르 이름, 잘못된 국가 코드)은 그 값만 버린다."""
+    _, filters, _, _ = clean(
+        model_output(filters={"genres_any": ["코미디", "없는장르"], "country": ["KR", "KOR"], "lang": ["ko", "x"]})
+    )
+    assert filters["genresAny"] == [35] and filters["countries"] == ["KR"] and filters["languages"] == ["ko"]
 
 
 def broken(**path):
