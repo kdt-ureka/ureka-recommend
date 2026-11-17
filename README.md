@@ -14,7 +14,7 @@
   - 결과는 허용 범위 밖 값만 버리고(설계 RAG 6-1) 계약 형식(camelCase, 장르 이름 → TMDB 번호)으로 바꿉니다. 조건은 최종 수정 > 현재 문장 > 화면 > 이전 해석 순이며 출처를 남깁니다. series·variety의 러닝타임은 지우고 `ignoredConditions`에 기록합니다.
   - 되묻기는 CLARIFY, 서비스 밖은 OUT_OF_SCOPE·M3, 제목 찾기는 OUT_OF_SCOPE·TITLE_SEARCH_UNAVAILABLE로 응답합니다. 추천·이어서 고치기와 장르 추천은 후보 검색·생성이 붙을 때까지 503입니다.
   - 러닝타임은 모델이 화면 선택과 이전 조건을 받아 다시 쓴 결과를 따릅니다. 모델이 비운 경계는 해제로 보고 이전 값을 되살리지 않습니다(예: "시간 제한은 없애줘").
-  - **한계**: 문장으로 "본 작품 제외"를 켜거나 끌 수 없습니다(예: 화면에서 켠 상태에서 "본 것도 포함해 줘"). 채택 프롬프트에 해당 칸이 없고, 해석 후 시청 제외 전달 방식은 [docs#51](https://github.com/kdt-ureka/ureka-docs/issues/51)에서 함께 정합니다. 그때까지 `excludeWatched`는 화면·최종 수정·이전 해석 값만 따릅니다.
+  - **한계**: 문장으로 "본 작품 제외"를 켜거나 끌 수 없습니다(예: 화면에서 켠 상태에서 "본 것도 포함해 줘"). 채택 프롬프트에 해당 칸이 없고, 시청 제외 계약은 docs#55로 정해졌고, 해석 프롬프트에 칸을 추가하는 일은 새 버전과 재평가 뒤에 합니다. 그때까지 `excludeWatched`는 화면·최종 수정·이전 해석 값만 따릅니다.
   - "모두 포함" 장르(`genresAll`)는 장르마다 번호 하나로 바꿉니다. 매체가 series·variety·tv이면 TV 번호(SF·판타지 10765, 액션·모험 10759, 전쟁 10768 등), movie이거나 매체를 정하지 않았으면 영화 대표 번호(TV 전용 장르는 TV 번호)를 씁니다. 영화·TV를 함께 찾는 조건(SF이면서 액션 등)은 번호 목록만으로 정확히 표현되지 않아 공통 스키마 보완이 필요합니다.
 - 다음 단계에서 쓸 어댑터는 유지합니다: Gemini 질의 임베딩(재시도·대기), 매핑 파일 → `rag.search_contents_v1` 입력 변환, 전용 역할 검색 함수 호출.
 
@@ -37,7 +37,7 @@
 | `[mock:out]` | OUT_OF_SCOPE, M3 |
 | `[mock:title]` | OUT_OF_SCOPE, TITLE_SEARCH_UNAVAILABLE |
 
-- 추천 작품은 `MOCK_CONTENT_IDS`(기본 지어낸 UUID 3개)에서 `excludedContentIds`를 뺀 순서대로 고릅니다. 남은 수가 모자라면 부족(shortage)으로 표시합니다.
+- 추천 작품은 `MOCK_CONTENT_IDS`(기본 지어낸 UUID 3개)에서 제외 목록을 뺀 순서대로 고릅니다. 제외 목록은 `excludedContentIds`(항상)와 `watchedContentIds`(선택 필드, 최종 `excludeWatched`가 true일 때만)를 합친 것입니다. 두 목록의 합집합이 1,000개를 넘으면 400입니다. 남은 수가 모자라면 부족(shortage)으로 표시합니다.
 - 조건은 최종 수정 > 화면 선택 > 이전 해석 순으로 합치고 `conditionSources`에 출처를 남깁니다. 누락은 유지, 빈 배열은 해제입니다. mock은 문장을 해석하지 않으므로 '현재 문장' 단계와 filters는 비어 있습니다.
 
 ## 로컬 실행과 검사
