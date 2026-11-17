@@ -348,6 +348,8 @@ def test_old_chat_request_with_merged_excluded_ids_is_still_confirmed_exclusion(
 @pytest.mark.parametrize(
     ("confirmed", "watched", "status"),
     [
+        (uuids(999), [], 200),
+        (uuids(499), uuids(500, 499), 200),
         (uuids(999), uuids(1, 5000), 200),
         (uuids(500), uuids(500, 500), 200),
         (uuids(500), uuids(501, 500), 400),
