@@ -361,3 +361,35 @@ def test_union_limit_counts_each_id_once(client, confirmed, watched, status):
     assert response.status_code == status, (len(confirmed), len(watched))
     if status == 400:
         assert response.json()["error"]["code"] == "COMMON_INVALID_INPUT"
+
+
+def test_genre_ignores_previous_interpretation(client):
+    previous = interpretation(
+        effectiveConditions={"excludeWatched": True, "maxRuntimeMinutes": 90, "moodIds": [GENRES[0]]},
+        conditionSources={
+            "effectiveConditions.excludeWatched": "SCREEN_SELECTION",
+            "effectiveConditions.maxRuntimeMinutes": "SCREEN_SELECTION",
+            "effectiveConditions.moodIds": "SCREEN_SELECTION",
+        },
+    )
+    genre = {"requestKind": "GENRE", "query": None, "previousInterpretation": previous}
+    data = ok(client, body(**genre, conditions={"genreIds": GENRES}, watchedContentIds=IDS[:2]))
+    assert returned(data) == IDS
+    assert data["interpretation"]["effectiveConditions"] == {"genreIds": GENRES}
+    assert data["interpretation"]["conditionSources"] == {"effectiveConditions.genreIds": "SCREEN_SELECTION"}
+    screen = ok(
+        client, body(**genre, conditions={"genreIds": GENRES, "excludeWatched": True}, watchedContentIds=IDS[:2])
+    )
+    assert returned(screen) == [IDS[2]]
+    final = ok(
+        client,
+        body(
+            **genre,
+            conditions={"genreIds": GENRES, "excludeWatched": True},
+            finalOverrides={"excludeWatched": False},
+            watchedContentIds=IDS[:2],
+        ),
+    )
+    assert returned(final) == IDS
+    kept = ok(client, body(**{**genre, "requestKind": "CHAT", "query": "영화"}, watchedContentIds=IDS[:2]))
+    assert returned(kept) == [IDS[2]]

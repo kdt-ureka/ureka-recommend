@@ -46,8 +46,9 @@ def merge_conditions(request: RagRequest) -> tuple[dict, dict]:
     """최종 수정 > 화면 선택 > 이전 해석 순으로 공개 조건을 합치고 출처를 남긴다.
 
     모의 모드는 문장을 해석하지 않으므로 '현재 문장' 단계는 없다(병합 규칙은 app/conditions.py).
+    GENRE는 이전 해석을 쓰지 않는다(공통 스키마 "최종 값의 결정").
     """
-    previous = request.previousInterpretation
+    previous = request.previousInterpretation if request.requestKind == "CHAT" else None
     return conditions.merge(
         [
             (
