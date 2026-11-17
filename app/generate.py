@@ -1,0 +1,187 @@
+"""추천 이유 생성 입력·출력 (이슈 #39, PR 3a).
+
+- gen-v4.1(채택본): 후보 15편에서 3편을 고르고 이유를 쓴다. 프롬프트 원문은 ureka-ai-docs
+  인계_프롬프트/gen-v4.1.txt와 같다.
+- backfill-v0(신규 초안): 코드가 정한 보충 작품 1편의 이유·근거만 쓴다. gen-v4.1의 추천 이유·안전 규칙을 그대로
+  재사용하고 "요청에 맞는지" 판단 칸(suitable)만 더했다. ai-docs D54가 "구현 때 따로 검증"으로 남긴 항목이라
+  채택본이 아니다.
+
+입력 형식은 ai-docs 프롬프트 전략 3-2, 후보 카드는 catalog_v4.py의 card()를 따른다(코드 규칙 이전은 사용자 승인
+2026-11-16). 요청 스키마에는 값이 빈 문자열인 enum을 넣지 않는다(실제 Gemini가 거절한 적이 있다, PR #36).
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from app.candidates import EVIDENCE_ORDER, Candidate, CandidateSet
+from app.interpret import genre_names
+
+GEN_VERSION = "gen-v4.1"
+BACKFILL_VERSION = "backfill-v0"
+_PROMPTS = Path(__file__).parent / "prompts"
+GEN_SYSTEM = (_PROMPTS / f"{GEN_VERSION}.txt").read_text(encoding="utf-8")
+BACKFILL_SYSTEM = (_PROMPTS / f"{BACKFILL_VERSION}.txt").read_text(encoding="utf-8")
+
+_STRINGS = {"type": "ARRAY", "items": {"type": "STRING"}}
+_EVIDENCE = {"type": "ARRAY", "items": {"type": "STRING", "enum": list(EVIDENCE_ORDER)}}
+_PICK = {
+    "type": "OBJECT",
+    "properties": {
+        "content_key": {"type": "STRING"},
+        "slot": {"type": "STRING", "enum": ["relevance", "famous"]},
+        "reason": {"type": "STRING"},
+        "evidence": _EVIDENCE,
+        "matched_conditions": _STRINGS,
+    },
+}
+_PICK["required"] = list(_PICK["properties"])
+GEN_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {"picks": {"type": "ARRAY", "items": _PICK}, "notice": {"type": "STRING", "nullable": True}},
+}
+GEN_SCHEMA["required"] = list(GEN_SCHEMA["properties"])
+BACKFILL_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "suitable": {"type": "BOOLEAN"},
+        "reason": {"type": "STRING"},
+        "evidence": _EVIDENCE,
+        "matched_conditions": _STRINGS,
+    },
+}
+BACKFILL_SCHEMA["required"] = list(BACKFILL_SCHEMA["properties"])
+
+MEDIA_LABELS = {"movie": "영화", "series": "드라마", "variety": "예능", "tv": "TV"}
+
+
+def _kind(c: Candidate) -> str:
+    if c.media_type == "movie":
+        return "영화"
+    return {"variety": "예능", "series": "드라마"}.get(c.tv_kind or "", "TV")
+
+
+def card(c: Candidate) -> str:
+    """후보 카드 한 장(catalog_v4.py card()와 같은 형식, 길이 제한 포함)."""
+    year = f" ({c.year})" if c.year else ""
+    if c.media_type == "movie":
+        length = f"{c.runtime_minutes}분" if c.runtime_minutes else "러닝타임 정보 없음"
+        crew_label = "감독"
+    else:
+        length = (f"{c.seasons}시즌 " if c.seasons else "") + (
+            f"{c.episodes}화" if c.episodes else ""
+        ) or "시즌 정보 없음"
+        crew_label = "제작"
+    people = ", ".join(c.cast[:3]) + (f" / {crew_label}: {c.crew}" if c.crew else "")
+    return (
+        f"- content_key: {c.content_key} | slot: {c.slot}\n"
+        f"  {_kind(c)} | 제목: {c.title}{year} | 장르: {', '.join(c.genres) or '정보 없음'} | {length}"
+        f" | 등급: {c.rating or '정보 없음'} | OTT: {', '.join(c.otts) or '정보 없음'}\n"
+        f"  줄거리: {(c.overview or '').strip()[:250]}\n"
+        f"  태그: {', '.join(c.tags[:8])}\n"
+        f"  추천 상황: {', '.join(c.situations[:3])}\n"
+        f"  출연: {people or '정보 없음'}"
+    )
+
+
+def conditions_summary(interpretation: dict, labels: dict[str, dict[str, str]] | None = None) -> str:
+    """사람이 읽는 한 줄 조건 요약(프롬프트 전략 3-2 `<해석된 조건>`). 조건이 없으면 빈 문자열."""
+    filters = interpretation.get("filters") or {}
+    effective = interpretation.get("effectiveConditions") or {}
+    parts = []
+    if filters.get("media"):
+        parts.append(f"작품 종류: {MEDIA_LABELS.get(filters['media'], filters['media'])}")
+    for key, title in (("genresAny", "장르(하나라도)"), ("genresAll", "장르(모두)"), ("genresNone", "제외 장르")):
+        names = genre_names(filters.get(key) or [])
+        if names:
+            parts.append(f"{title}: {', '.join(names)}")
+    for key, title in (("situationIds", "상황"), ("moodIds", "기분")):
+        kind = "situations" if key == "situationIds" else "moods"
+        names = [labels[kind][i] for i in effective.get(key, []) if labels and i in labels.get(kind, {})]
+        if names:
+            parts.append(f"{title}: {', '.join(names)}")
+    low, high = filters.get("runtimeMin"), filters.get("runtimeMax")
+    if low is not None and high is not None:
+        parts.append(f"러닝타임: {low}~{high}분")
+    elif low is not None:
+        parts.append(f"러닝타임: {low}분 이상")
+    elif high is not None:
+        parts.append(f"러닝타임: {high}분 이하")
+    if filters.get("kidsSafe"):
+        parts.append("아이와 함께")
+    if filters.get("ratingMax"):
+        parts.append(f"등급 상한: {filters['ratingMax']}")
+    for key, title in (("people", "인물"), ("referenceTitles", "기준 작품"), ("excludeTitles", "제외 작품")):
+        if filters.get(key):
+            parts.append(f"{title}: {', '.join(filters[key])}")
+    return " | ".join(parts)
+
+
+def generation_input(query: str, summary: str, candidates: CandidateSet) -> str:
+    """gen-v4.1 사용자 입력. 관련도 후보와 유명작 후보를 칸별로 보여 준다."""
+    relevance = "\n".join(card(c) for c in candidates.relevance) or "(없음)"
+    famous = "\n".join(card(c) for c in candidates.famous) or "(없음)"
+    return (
+        f"<사용자 요청>{query}</사용자 요청>\n"
+        f"<해석된 조건>{summary or '없음'}</해석된 조건>\n\n"
+        f"[관련도 후보]\n{relevance}\n\n[유명작 후보]\n{famous}"
+    )
+
+
+def backfill_input(query: str, summary: str, candidate: Candidate) -> str:
+    return (
+        f"<사용자 요청>{query}</사용자 요청>\n"
+        f"<해석된 조건>{summary or '없음'}</해석된 조건>\n\n"
+        f"[후보 작품]\n{card(candidate)}"
+    )
+
+
+@dataclass(frozen=True)
+class RawPick:
+    content_key: str
+    slot: str
+    reason: str
+    evidence: list[str]
+
+
+@dataclass(frozen=True)
+class Generation:
+    picks: list[RawPick]
+    notice: str | None
+
+
+@dataclass(frozen=True)
+class BackfillAnswer:
+    suitable: bool
+    reason: str
+    evidence: list[str]
+
+
+def _strings_ok(value: object) -> bool:
+    return isinstance(value, list) and all(type(item) is str for item in value)
+
+
+def parse_generation(raw: object) -> Generation | None:
+    """생성 결과의 모양을 엄격히 확인한다. 필수 칸이 없거나 자료형이 틀리면 None(형식 오류 = 생성 실패)."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("picks"), list):
+        return None
+    notice = raw.get("notice")
+    if "notice" not in raw or not (notice is None or type(notice) is str):
+        return None
+    picks = []
+    for item in raw["picks"]:
+        if not isinstance(item, dict):
+            return None
+        if not all(type(item.get(k)) is str for k in ("content_key", "slot", "reason")):
+            return None
+        if not _strings_ok(item.get("evidence")) or not _strings_ok(item.get("matched_conditions")):
+            return None
+        picks.append(RawPick(item["content_key"], item["slot"], item["reason"], item["evidence"]))
+    return Generation(picks, notice)
+
+
+def parse_backfill(raw: object) -> BackfillAnswer | None:
+    if not isinstance(raw, dict) or type(raw.get("suitable")) is not bool or type(raw.get("reason")) is not str:
+        return None
+    if not _strings_ok(raw.get("evidence")) or not _strings_ok(raw.get("matched_conditions")):
+        return None
+    return BackfillAnswer(raw["suitable"], raw["reason"], raw["evidence"])
