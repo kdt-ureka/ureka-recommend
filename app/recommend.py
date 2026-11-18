@@ -39,21 +39,28 @@ from app.messages import IGNORED_RUNTIME_NOTICE, ZERO_NOTICE, shortage_notice
 from app.schemas import RagRequest
 from app.select import (
     MAX_PICKS,
+    NOTICE_MAX,
     Pick,
     accept_backfill,
     fallback_picks,
     next_backfill_candidate,
+    tidy_text,
     validate_generation,
 )
 
-EMPTY_METRICS = {"attempts": 0, "latencyMs": None, "inputTokens": None, "outputTokens": None, "estimatedCostUsd": None}
+# StageMetrics.attempts의 계약 상한(공통 스키마). 한 단계에 호출이 여러 번(보충 최대 2번)이면 합계가 이를 넘을 수 있다.
+STAGE_ATTEMPTS_MAX = 4
 
 
 def merge_metrics(total: dict | None, one: dict) -> dict:
-    """같은 단계의 여러 호출 기록을 합친다. 모르는 값(None)이 하나라도 있으면 합계도 모른다(0으로 보지 않는다)."""
+    """같은 단계의 여러 호출 기록을 합친다. 모르는 값(None)이 하나라도 있으면 합계도 모른다(0으로 보지 않는다).
+
+    시도 횟수 합계가 계약 상한(4)을 넘으면 4로 기록한다. 넘기면 응답 검증이 실패해 503이 되기 때문이다(자동 보안 검토
+    지적). 이 단계 모델이 호출 여러 번을 담지 못하는 점은 PR에서 정본 확인을 요청한다.
+    """
     if total is None:
         return dict(one)
-    merged = {"attempts": total["attempts"] + one["attempts"]}
+    merged = {"attempts": min(total["attempts"] + one["attempts"], STAGE_ATTEMPTS_MAX)}
     for key in ("latencyMs", "inputTokens", "outputTokens", "estimatedCostUsd"):
         a, b = total[key], one[key]
         merged[key] = None if a is None or b is None else a + b
@@ -108,7 +115,7 @@ async def recommend(
         if generation is not None:
             checked_picks = validate_generation(generation.picks, usable, excluded)
             picks = checked_picks.picks
-            notice_from_ai = (generation.notice or "").strip() or None
+            notice_from_ai = ai_notice(generation.notice)
             if picks:
                 picks = await backfill(
                     app, settings, query, summary, usable, picks, set(checked_picks.dropped), excluded, deadline,
@@ -119,6 +126,12 @@ async def recommend(
             picks = fallback_picks(usable, excluded)
             notice_from_ai = None
     return assemble(settings, state, interpreted, usable, picks, notice_from_ai, execution, versions)
+
+
+def ai_notice(text: str | None) -> str | None:
+    """생성 AI의 부족 안내. 한 줄로 정리하고, 비었거나 너무 길면 쓰지 않는다(기본 안내로 대신한다)."""
+    tidy = tidy_text(text or "")
+    return tidy if tidy and len(tidy) <= NOTICE_MAX else None
 
 
 def record(execution: dict, versions: dict, stage: str, version: str, metrics: dict) -> None:

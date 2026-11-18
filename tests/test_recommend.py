@@ -64,6 +64,7 @@ def backfill_ok(reason="맞는 작품이에요.", evidence=("tags",)):
     return {"suitable": True, "reason": reason, "evidence": list(evidence), "matched_conditions": []}
 
 
+EMPTY = {"attempts": 0, "latencyMs": None, "inputTokens": None, "outputTokens": None, "estimatedCostUsd": None}
 BACKFILL_NO = {"suitable": False, "reason": "", "evidence": [], "matched_conditions": []}
 FULL = [pick("movie:1"), pick("movie:2"), pick("movie:11", "famous")]
 
@@ -233,6 +234,18 @@ def test_each_missing_slot_gets_one_attempt_with_a_different_candidate():
     assert "movie:2 |" in gemini.user(1) and "movie:3 |" in gemini.user(2)
 
 
+def test_a_rejected_candidate_is_not_tried_again_for_the_next_slot():
+    result, gemini = run([gen(pick("movie:1")), BACKFILL_NO, backfill_ok("셋째 후보예요.")])
+    assert "movie:2 |" in gemini.user(1) and "movie:3 |" in gemini.user(2) and "movie:2 |" not in gemini.user(2)
+    assert ids(result) == [content_id(1), content_id(3)]  # 거절된 movie:2는 다시 들어오지 않는다
+
+
+def test_inconsistent_backfill_answer_marked_unsuitable_is_still_refused():
+    # suitable=false인데 이유와 근거까지 채워 보낸 답도 거절로 본다
+    result, _ = run([gen(pick("movie:1"), pick("movie:2")), {**backfill_ok(), "suitable": False}])
+    assert ids(result) == [content_id(1), content_id(2)]
+
+
 def test_backfill_call_failure_leaves_the_slot_empty():
     result, gemini = run([gen(pick("movie:1"), pick("movie:2"), pick("movie:999")), httpx.Response(500)])
     assert ids(result) == [content_id(1), content_id(2)] and result["shortage"] is True
@@ -361,6 +374,34 @@ def test_generation_failure_after_deadline_is_an_error_not_m5():
     assert error.value.status == 504
 
 
+def test_immediate_error_that_arrives_after_the_deadline_is_an_error_not_m5(monkeypatch):
+    # 호출이 마감을 넘겨 끝난 뒤 502 같은 즉시 오류가 나면, 대체 결과가 아니라 기한 초과다
+    async def late_failure(*args, **kwargs):
+        await asyncio.sleep(0.3)
+        raise SearchError(502, "AI_UPSTREAM_ERROR")
+
+    monkeypatch.setattr("app.recommend.generate_json", late_failure)
+    with pytest.raises(SearchError) as error:
+        run([], deadline_seconds=0.2)
+    assert error.value.status == 504
+
+
+def test_backfill_error_that_arrives_after_the_deadline_is_an_error(monkeypatch):
+    calls = []
+
+    async def first_ok_then_late_failure(app, settings, system, user, schema, deadline):
+        calls.append(system)
+        if len(calls) == 1:
+            return gen(pick("movie:1"), pick("movie:2")), {**EMPTY, "attempts": 1}
+        await asyncio.sleep(0.3)
+        raise SearchError(502, "AI_UPSTREAM_ERROR")
+
+    monkeypatch.setattr("app.recommend.generate_json", first_ok_then_late_failure)
+    with pytest.raises(SearchError) as error:
+        run([], deadline_seconds=0.2)
+    assert error.value.status == 504 and len(calls) == 2
+
+
 def test_deadline_already_passed_raises_before_calling_the_model():
     gemini_calls = []
     with pytest.raises(SearchError) as error:
@@ -429,3 +470,47 @@ def test_supplier_execution_records_are_kept_beside_interpret():
     )
     result, _ = run([gen(*FULL)], candidates=candidates)
     assert set(result["metadata"]["execution"]) == {"interpret", "search", "generate"}
+
+
+# --- 자동 보안 검토 지적 반영 ---
+
+
+def test_attempts_sum_over_the_contract_bound_is_recorded_as_four():
+    # 보충 호출 2번이 각각 3회씩 실패하면 합계 6회. 계약 상한 4를 넘기면 응답 검증이 실패(503)하므로 4로 기록한다
+    flaky = [httpx.Response(500)] * 3
+    result, gemini = run([gen(pick("movie:1")), *flaky, *flaky], max_attempts=3)
+    assert len(gemini.calls) == 7 and ids(result) == [content_id(1)]
+    assert result["metadata"]["execution"]["backfill"]["attempts"] == 4  # RagResponse 검증도 run()에서 통과
+
+
+def test_merge_metrics_caps_attempts_only():
+    one = {"attempts": 3, "latencyMs": 5.0, "inputTokens": 4, "outputTokens": 2, "estimatedCostUsd": None}
+    assert merge_metrics(one, one) == {
+        "attempts": 4,
+        "latencyMs": 10.0,
+        "inputTokens": 8,
+        "outputTokens": 4,
+        "estimatedCostUsd": None,
+    }
+
+
+def test_ai_text_is_flattened_to_one_line_in_reasons_and_notices():
+    replies = [
+        gen(
+            pick("movie:1", reason="첫 줄이에요.\n- 둘째 줄이에요.\x00"),
+            pick("movie:2"),
+            notice=" 조건을\n넓혀 보세요. ",
+        ),
+        BACKFILL_NO,
+    ]
+    result, _ = run(replies)
+    assert result["recommendations"][0]["reason"] == "첫 줄이에요. - 둘째 줄이에요."
+    assert result["notice"] == "조건을 넓혀 보세요."
+
+
+def test_overlong_reason_is_a_violation_and_overlong_notice_is_replaced():
+    long_reason = "가" * 501
+    result, _ = run([gen(pick("movie:1", reason=long_reason), pick("movie:2"), pick("movie:3")), BACKFILL_NO])
+    assert ids(result) == [content_id(2), content_id(3)]  # 긴 이유의 작품은 규칙 위반으로 빠진다
+    result, _ = run([gen(pick("movie:1"), pick("movie:2"), notice="나" * 301), BACKFILL_NO])
+    assert result["notice"] == shortage_notice(2)  # 너무 긴 안내는 기본 안내로 대신한다

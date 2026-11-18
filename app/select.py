@@ -8,11 +8,16 @@
 
 from dataclasses import dataclass, field
 
-from app.candidates import EVIDENCE_ORDER, Candidate, CandidateSet
+from app.candidates import CONTROL, EVIDENCE_ORDER, Candidate, CandidateSet
 from app.generate import BackfillAnswer, RawPick
 from app.messages import FALLBACK_REASON
 
 MAX_PICKS = 3
+# 생성 AI가 쓴 텍스트의 방어적 길이 상한(자동 보안 검토 지적, 2026-11-17). 계약에는 길이 제한이 없으므로 자르지 않고
+# 상한을 넘으면 규칙 위반으로 본다(이유) 또는 기본 안내로 대신한다(notice).
+# 프롬프트는 이유를 1~2문장(80자 안팎)으로 요구한다.
+REASON_MAX = 500
+NOTICE_MAX = 300
 # 고정 이유("요청 조건에 가까운 작품")의 근거로 쓸 필드 우선순위. 후보에 실제 있는 필드만 쓴다.
 FIXED_EVIDENCE_ORDER = ("genres", "overview", "tags", "situations", "cast", "runtime")
 
@@ -29,6 +34,11 @@ class Pick:
 class Validation:
     picks: list[Pick] = field(default_factory=list)  # 통과한 선택(입력 순서)
     dropped: dict[str, str] = field(default_factory=dict)  # 빠진 content_key -> 사유(내부 기록·시험용)
+
+
+def tidy_text(text: str) -> str:
+    """AI가 쓴 텍스트를 한 줄로 정리한다: 줄바꿈·제어문자는 공백으로, 앞뒤·중복 공백은 줄인다."""
+    return " ".join(CONTROL.sub(" ", text).split())
 
 
 def ranked(candidates: list[Candidate]) -> list[Candidate]:
@@ -72,8 +82,10 @@ def validate_generation(raw_picks: list[RawPick], candidates: CandidateSet, excl
             reason = "SECOND_FAMOUS"
         elif candidate.collection_id is not None and candidate.collection_id in _collections(result.picks):
             reason = "SAME_COLLECTION"
-        elif not raw.reason.strip():
+        elif not tidy_text(raw.reason):
             reason = "REASON_EMPTY"
+        elif len(tidy_text(raw.reason)) > REASON_MAX:
+            reason = "REASON_TOO_LONG"
         evidence = clean_evidence(raw.evidence, candidate)
         if reason is None and not evidence:
             reason = "EVIDENCE_UNSUPPORTED"  # 이유에 쓴 근거가 후보에 실제 없는 필드뿐
@@ -82,7 +94,7 @@ def validate_generation(raw_picks: list[RawPick], candidates: CandidateSet, excl
         if reason is not None:
             result.dropped[key] = reason
             continue
-        result.picks.append(Pick(candidate, raw.reason.strip(), evidence))
+        result.picks.append(Pick(candidate, tidy_text(raw.reason), evidence))
     return result
 
 
@@ -109,12 +121,15 @@ def next_backfill_candidate(
 
 def accept_backfill(answer: BackfillAnswer | None, candidate: Candidate) -> Pick | None:
     """보충 호출의 답을 확인한다. 부적합·형식 오류·근거 없음이면 None(그 칸은 비운다)."""
-    if answer is None or not answer.suitable or not answer.reason.strip():
+    if answer is None or not answer.suitable:
+        return None
+    reason = tidy_text(answer.reason)
+    if not reason or len(reason) > REASON_MAX:
         return None
     evidence = clean_evidence(answer.evidence, candidate)
     if not evidence:
         return None
-    return Pick(candidate, answer.reason.strip(), evidence)
+    return Pick(candidate, reason, evidence)
 
 
 def fallback_picks(candidates: CandidateSet, excluded_ids: set[str]) -> list[Pick]:

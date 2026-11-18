@@ -6,11 +6,13 @@ from app.candidates import CandidateSet
 from app.generate import BackfillAnswer, RawPick
 from app.messages import FALLBACK_REASON
 from app.select import (
+    REASON_MAX,
     accept_backfill,
     clean_evidence,
     fallback_picks,
     next_backfill_candidate,
     ranked,
+    tidy_text,
     validate_generation,
 )
 from tests.fakes import content_id, make_candidate, make_set, make_tv
@@ -215,3 +217,19 @@ def test_fallback_uses_only_real_evidence_fields_and_skips_candidates_without_an
         ("movie:2", ["overview"]),
         ("movie:3", ["genres"]),
     ]
+
+
+def test_reason_is_flattened_and_capped_not_truncated():
+    assert tidy_text("a\n\n b\t\x00c ") == "a b c"
+    ok = validate_generation([raw("movie:1", reason="가나\n다라")], make_set(), set())
+    assert ok.picks[0].reason == "가나 다라"
+    over = validate_generation([raw("movie:1", reason="가" * (REASON_MAX + 1))], make_set(), set())
+    assert over.picks == [] and over.dropped == {"movie:1": "REASON_TOO_LONG"}  # 자르지 않고 거절
+    edge = validate_generation([raw("movie:1", reason="가" * REASON_MAX)], make_set(), set())
+    assert len(edge.picks) == 1
+
+
+def test_backfill_reason_is_flattened_and_capped_too():
+    c = make_candidate(2)
+    assert accept_backfill(answer(reason="가\n나"), c).reason == "가 나"
+    assert accept_backfill(answer(reason="가" * (REASON_MAX + 1)), c) is None
