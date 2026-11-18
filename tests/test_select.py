@@ -94,6 +94,9 @@ def test_evidence_is_limited_to_real_fields_in_order_without_duplicates():
     assert result.picks[0].evidence == ["genres", "overview"]  # TV runtime은 근거가 아니다
     only_runtime = validate_generation([raw("tv:1", evidence=["runtime"])], candidates, set())
     assert only_runtime.picks == [] and only_runtime.dropped == {"tv:1": "EVIDENCE_UNSUPPORTED"}
+    with_value = CandidateSet(relevance=[make_tv(2, runtime_minutes=45)], famous=[])  # 값이 들어와도 TV는 같다
+    refused = validate_generation([raw("tv:2", evidence=["runtime"])], with_value, set())
+    assert refused.picks == [] and refused.dropped == {"tv:2": "EVIDENCE_UNSUPPORTED"}
 
 
 def test_clean_evidence_ignores_unknown_names():

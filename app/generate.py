@@ -74,6 +74,10 @@ def _kind(c: Candidate) -> str:
     return {"variety": "예능", "series": "드라마"}.get(c.tv_kind or "", "TV")
 
 
+# 입력 조립 쪽에서 근거 이름의 범위를 못 박는다(채택 프롬프트 원문은 바꾸지 않는다).
+EVIDENCE_NOTE = "(evidence에는 각 작품의 '근거 가능'에 적힌 이름만 쓴다. 시즌·회차는 근거 이름이 아니라 설명 재료다.)"
+
+
 def card(c: Candidate) -> str:
     """후보 카드 한 장(catalog_v4.py card()와 같은 형식, 길이 제한 포함). 모든 값은 한 줄로 정리해 넣는다."""
     year = f" ({c.year})" if c.year else ""
@@ -97,8 +101,15 @@ def card(c: Candidate) -> str:
         f"  줄거리: {clean(c.overview, 250)}\n"
         f"  태그: {join(c.tags, 8)}\n"
         f"  추천 상황: {join(c.situations, 3)}\n"
-        f"  출연: {people or '정보 없음'}"
+        f"  출연: {people or '정보 없음'}\n"
+        f"  근거 가능: {evidence_names(c)}"
     )
+
+
+def evidence_names(c: Candidate) -> str:
+    """evidence로 쓸 수 있는 이름(후보에 실제 데이터가 있는 필드만). 러닝타임이 없는 TV는 runtime이 빠진다."""
+    available = c.evidence_available()
+    return ", ".join(name for name in EVIDENCE_ORDER if name in available) or "없음"
 
 
 def conditions_summary(interpretation: dict, labels: dict[str, dict[str, str]] | None = None) -> str:
@@ -140,7 +151,8 @@ def generation_input(query: str, summary: str, candidates: CandidateSet) -> str:
     famous = "\n".join(card(c) for c in candidates.famous) or "(없음)"
     return (
         f"<사용자 요청>{clean(query, 2000)}</사용자 요청>\n"
-        f"<해석된 조건>{clean(summary, 500) or '없음'}</해석된 조건>\n\n"
+        f"<해석된 조건>{clean(summary, 500) or '없음'}</해석된 조건>\n"
+        f"{EVIDENCE_NOTE}\n\n"
         f"[관련도 후보]\n{relevance}\n\n[유명작 후보]\n{famous}"
     )
 
@@ -149,7 +161,8 @@ def backfill_input(query: str, summary: str, candidates: list[Candidate]) -> str
     """보충 호출 입력: 코드가 정한 빈 칸 후보 1~2편의 카드."""
     return (
         f"<사용자 요청>{clean(query, 2000)}</사용자 요청>\n"
-        f"<해석된 조건>{clean(summary, 500) or '없음'}</해석된 조건>\n\n"
+        f"<해석된 조건>{clean(summary, 500) or '없음'}</해석된 조건>\n"
+        f"{EVIDENCE_NOTE}\n\n"
         f"[후보 작품]\n" + "\n".join(card(c) for c in candidates)
     )
 

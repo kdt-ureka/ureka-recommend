@@ -73,7 +73,8 @@ class Candidate(StrictModel):
     def evidence_available(self) -> set[str]:
         """이 후보에 실제로 있는 근거 필드. 없는 필드는 근거로 쓰지 않는다(02 4절).
 
-        TV의 runtime은 runtime 데이터가 있을 때만 근거가 된다. 시즌·회차는 runtime 근거로 세지 않는다.
+        runtime은 영화만 근거가 된다. TV는 러닝타임 데이터가 없는 것으로 보고(사용자 결정, 2026-11-18) 값이 들어와도
+        근거로 쓰지 않는다. 시즌·회차는 runtime 근거로 세지 않는다. 안내(후보 카드)와 검증이 이 한 곳을 같이 쓴다.
         """
         available: set[str] = set()
         if self.overview and self.overview.strip():
@@ -84,7 +85,7 @@ class Candidate(StrictModel):
             available.add("situations")
         if self.genres:
             available.add("genres")
-        if self.runtime_minutes:
+        if self.media_type == "movie" and self.runtime_minutes:
             available.add("runtime")
         if self.cast or self.crew:
             available.add("cast")

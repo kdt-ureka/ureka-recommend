@@ -69,7 +69,7 @@ def test_evidence_available_uses_only_real_fields():
     assert sparse.evidence_available() == set()
     tv = make_tv(3)
     assert "runtime" not in tv.evidence_available()  # TV는 시즌·회차가 있어도 runtime 근거가 아니다
-    assert make_tv(4, runtime_minutes=45).evidence_available() >= {"runtime"}
+    assert "runtime" not in make_tv(4, runtime_minutes=45).evidence_available()  # 값이 들어와도 TV는 근거에서 제외
 
 
 def test_fake_source_records_the_search_spec():
