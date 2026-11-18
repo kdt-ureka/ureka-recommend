@@ -383,6 +383,22 @@ def test_format_and_upstream_errors_fall_back_too(reply):
     assert_fixed_fallback(result)
 
 
+def test_well_formed_empty_choice_is_not_a_generation_failure():
+    """AI가 형식은 맞게 아무것도 고르지 않으면 고정 이유로 채우지 않고 0편·안내로 끝낸다(보충도 하지 않는다)."""
+    for reply in (gen(notice="요청 조건에 맞는 후보가 없어요."), gen()):
+        result, gemini = run([reply])
+        assert result["recommendations"] == [] and result["messageCode"] == "M1"
+        assert result["aiGenerated"] is False and result["shortage"] is True and result["notice"] == ZERO_NOTICE
+        assert len(gemini.calls) == 1  # 대체·보충 호출 없음
+        assert "backfill" not in result["metadata"]["execution"]
+        assert result["metadata"]["execution"]["generate"]["attempts"] == 1
+
+
+def test_empty_choice_is_kept_even_when_famous_and_relevance_candidates_exist():
+    result, _ = run([gen()], candidates=make_set(relevance=5, famous=3))
+    assert result["recommendations"] == [] and result["messageCode"] == "M1"
+
+
 def test_all_picks_invalid_falls_back_without_backfill():
     result, gemini = run([gen(pick("movie:900"), pick("movie:901"), pick("movie:11", "relevance"))])
     assert_fixed_fallback(result) and len(gemini.calls) == 1  # 보충 호출 없이 대체

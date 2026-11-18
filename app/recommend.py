@@ -5,7 +5,9 @@
 흐름과 근거(정본 ureka-docs architecture/02 4절, 설계 ureka-ai-docs D54·GenAI-CN 3-5):
 1. 후보가 없으면 생성 AI를 부르지 않고 M1(정상 0건).
 2. 생성 AI가 3편을 고르고 이유를 쓴다. 규칙을 어긴 작품만 빼고 나머지는 둔다.
-3. 생성이 실패하거나 맞는 작품이 하나도 안 남으면 고정 이유(M5)로 대체한다. 마감이 지났으면 대체하지 않고 504다.
+3. 생성이 실패하거나(통신·형식 오류) 고른 작품이 모두 규칙 위반이면 고정 이유(M5)로 대체한다. 마감이 지났으면
+   대체하지 않고 504다. 형식이 맞는 응답에서 AI가 아무것도 고르지 않은 경우(`picks: []`)는 실패가 아니라
+   "맞는 작품이 없다"는 판단이므로 대체·보충 없이 0편 결과로 끝낸다.
 4. 3편이 안 되면 코드가 다음 관련도 후보를 정하고, AI는 그 작품들의 이유만 쓴다(한 번의 호출).
    AI가 부적합이라고 답하거나 호출이 실패하거나 시간이 부족하면 그 칸은 비우고 부족 안내를 한다
    (고정 이유로 채우지 않는다).
@@ -81,6 +83,7 @@ async def recommend(
     summary = conditions_summary(state, labels)
     notice_from_ai: str | None = None
     picks: list[Pick] = []
+    chose_nothing = False  # 형식이 맞는 응답에서 AI가 후보를 하나도 고르지 않음(생성 실패와 다르다)
 
     if usable.all():
         remaining(deadline)  # 이미 마감이 지났으면 오류(504)
@@ -95,6 +98,7 @@ async def recommend(
             if exc.metrics:  # 실패한 호출도 시도 횟수를 기록한다. 마감 확인은 대체 직전에 한 번 한다
                 record(execution, versions, "generate", GEN_VERSION, exc.metrics)
         if generation is not None:
+            chose_nothing = not generation.picks
             checked_picks = validate_generation(generation.picks, usable, excluded)
             picks = checked_picks.picks
             notice_from_ai = ai_notice(generation.notice)
@@ -103,7 +107,7 @@ async def recommend(
                     app, settings, query, summary, usable, picks, set(checked_picks.dropped), excluded, deadline,
                     execution, versions,
                 )  # fmt: skip
-        if not picks:
+        if not picks and not chose_nothing:
             remaining(deadline)  # 대체는 남은 시간이 있을 때만(생성 실패·전체 위반 모두 같다)
             picks = fallback_picks(usable, excluded)
             notice_from_ai = None
