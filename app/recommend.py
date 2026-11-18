@@ -109,8 +109,7 @@ async def recommend(
             record(execution, versions, "generate", GEN_VERSION, metrics)
             generation = parse_generation(raw)  # 형식이 틀리면 None = 생성 실패
         except SearchError as exc:
-            remaining(deadline)  # 마감이 지났으면 대체하지 않고 504. 남아 있으면 안전 대체로 간다
-            if exc.metrics:
+            if exc.metrics:  # 실패한 호출도 시도 횟수를 기록한다. 마감 확인은 대체 직전에 한 번 한다
                 record(execution, versions, "generate", GEN_VERSION, exc.metrics)
         if generation is not None:
             checked_picks = validate_generation(generation.picks, usable, excluded)
