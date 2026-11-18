@@ -117,7 +117,7 @@ def ai_notice(text: str | None) -> str | None:
 
 
 def record(execution: dict, versions: dict, stage: str, version: str, metrics: dict) -> None:
-    """실제로 호출을 시도한 단계만 기록한다(시도 0회는 기록하지 않는다). 단계마다 호출은 한 번이다."""
+    """실제로 호출을 시도한 단계만 기록한다(시도 0회는 기록하지 않는다). 단계마다 생성 작업은 한 번이다."""
     if metrics.get("attempts", 0) > 0:
         execution[stage] = dict(metrics)
         versions[stage] = version
@@ -138,7 +138,8 @@ async def backfill(
 ) -> list[Pick]:
     """3편이 안 되면 빈 칸 수만큼 후보를 코드가 정하고, 그 작품들의 이유를 **한 번의 호출**로 받는다.
 
-    단계마다 호출이 한 번이어야 `metadata.execution`의 시도 횟수(0~4)가 실제와 같다(공통 스키마). AI가 부적합이라고
+    후보별로 따로 부르면 재시도 합계가 단계별 시도 횟수 상한(0~4)을 넘어 응답 검증이 실패할 수 있어, 한 번의 생성
+    작업으로 묶는다(구현상의 선택이며 정본이 호출 횟수를 정한 것은 아니다). AI가 부적합이라고
     답하거나 항목이 빠지거나 호출이 실패하거나 시간이 부족하면 그 칸은 비운다(고정 이유로 채우지 않는다).
     """
     chosen = backfill_candidates(candidates, picks, skipped, excluded, MAX_PICKS - len(picks))
