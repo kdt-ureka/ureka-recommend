@@ -2,9 +2,9 @@
 
 - gen-v4.1(채택본): 후보 15편에서 3편을 고르고 이유를 쓴다. 프롬프트 원문은 ureka-ai-docs
   인계_프롬프트/gen-v4.1.txt와 같다.
-- backfill-v0(신규 초안): 코드가 정한 보충 작품 1편의 이유·근거만 쓴다. gen-v4.1의 추천 이유·안전 규칙을 그대로
-  재사용하고 "요청에 맞는지" 판단 칸(suitable)만 더했다. ai-docs D54가 "구현 때 따로 검증"으로 남긴 항목이라
-  채택본이 아니다.
+- backfill-v0(신규 초안): 코드가 정한 보충 작품 1~2편의 이유·근거만 한 번의 호출로 쓴다. gen-v4.1의 추천 이유·
+  안전 규칙을 그대로 재사용하고 "요청에 맞는지" 판단 칸(suitable)만 더했다. ai-docs D54가 "구현 때 따로 검증"으로
+  남긴 항목이라 채택본이 아니다.
 
 입력 형식은 ai-docs 프롬프트 전략 3-2, 후보 카드는 catalog_v4.py의 card()를 따른다(코드 규칙 이전은 사용자 승인
 2026-11-16). 요청 스키마에는 값이 빈 문자열인 enum을 넣지 않는다(실제 Gemini가 거절한 적이 있다, PR #36).
@@ -41,16 +41,19 @@ GEN_SCHEMA = {
     "properties": {"picks": {"type": "ARRAY", "items": _PICK}, "notice": {"type": "STRING", "nullable": True}},
 }
 GEN_SCHEMA["required"] = list(GEN_SCHEMA["properties"])
-BACKFILL_SCHEMA = {
+_BACKFILL_ITEM = {
     "type": "OBJECT",
     "properties": {
+        "content_key": {"type": "STRING"},
         "suitable": {"type": "BOOLEAN"},
         "reason": {"type": "STRING"},
         "evidence": _EVIDENCE,
         "matched_conditions": _STRINGS,
     },
 }
-BACKFILL_SCHEMA["required"] = list(BACKFILL_SCHEMA["properties"])
+_BACKFILL_ITEM["required"] = list(_BACKFILL_ITEM["properties"])
+BACKFILL_SCHEMA = {"type": "OBJECT", "properties": {"items": {"type": "ARRAY", "items": _BACKFILL_ITEM}}}
+BACKFILL_SCHEMA["required"] = ["items"]
 
 MEDIA_LABELS = {"movie": "영화", "series": "드라마", "variety": "예능", "tv": "TV"}
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -142,11 +145,12 @@ def generation_input(query: str, summary: str, candidates: CandidateSet) -> str:
     )
 
 
-def backfill_input(query: str, summary: str, candidate: Candidate) -> str:
+def backfill_input(query: str, summary: str, candidates: list[Candidate]) -> str:
+    """보충 호출 입력: 코드가 정한 빈 칸 후보 1~2편의 카드."""
     return (
         f"<사용자 요청>{clean(query, 2000)}</사용자 요청>\n"
         f"<해석된 조건>{clean(summary, 500) or '없음'}</해석된 조건>\n\n"
-        f"[후보 작품]\n{card(candidate)}"
+        f"[후보 작품]\n" + "\n".join(card(c) for c in candidates)
     )
 
 
@@ -166,6 +170,7 @@ class Generation:
 
 @dataclass(frozen=True)
 class BackfillAnswer:
+    content_key: str
     suitable: bool
     reason: str
     evidence: list[str]
@@ -194,9 +199,19 @@ def parse_generation(raw: object) -> Generation | None:
     return Generation(picks, notice)
 
 
-def parse_backfill(raw: object) -> BackfillAnswer | None:
-    if not isinstance(raw, dict) or type(raw.get("suitable")) is not bool or type(raw.get("reason")) is not str:
+def parse_backfill(raw: object) -> list[BackfillAnswer] | None:
+    """보충 결과의 모양을 확인한다. 항목 하나라도 모양이 틀리면 전체를 None(형식 오류)으로 본다."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
         return None
-    if not _strings_ok(raw.get("evidence")) or not _strings_ok(raw.get("matched_conditions")):
-        return None
-    return BackfillAnswer(raw["suitable"], raw["reason"], raw["evidence"])
+    answers = []
+    for item in raw["items"]:
+        if not isinstance(item, dict):
+            return None
+        if type(item.get("content_key")) is not str or type(item.get("suitable")) is not bool:
+            return None
+        if type(item.get("reason")) is not str or not _strings_ok(item.get("evidence")):
+            return None
+        if not _strings_ok(item.get("matched_conditions")):
+            return None
+        answers.append(BackfillAnswer(item["content_key"], item["suitable"], item["reason"], item["evidence"]))
+    return answers

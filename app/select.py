@@ -98,30 +98,36 @@ def validate_generation(raw_picks: list[RawPick], candidates: CandidateSet, excl
     return result
 
 
-def next_backfill_candidate(
-    candidates: CandidateSet, picks: list[Pick], skipped_keys: set[str], excluded_ids: set[str]
-) -> Candidate | None:
-    """보충할 다음 관련도 후보를 코드가 정한다(D54: 고르기는 코드, AI는 이유만).
+def backfill_candidates(
+    candidates: CandidateSet, picks: list[Pick], skipped_keys: set[str], excluded_ids: set[str], count: int
+) -> list[Candidate]:
+    """보충할 관련도 후보를 코드가 점수 순으로 `count`편까지 정한다(D54: 고르기는 코드, AI는 이유만).
 
-    이미 고른 작품, 검증에서 빠진 작품, 이미 시도한 작품(거절 포함), 제외 목록, 같은 collection은 건너뛴다.
-    근거로 쓸 필드가 하나도 없는 후보도 건너뛴다(이유와 근거를 만들 수 없다).
+    이미 고른 작품, 검증에서 빠진 작품, 제외 목록, 같은 collection은 건너뛴다. 근거로 쓸 필드가 하나도 없는 후보도
+    건너뛴다(이유와 근거를 만들 수 없다). 이번에 함께 정한 후보끼리도 같은 collection이면 한 편만 정한다.
     """
     taken = {p.candidate.content_key for p in picks}
     collections = _collections(picks)
+    chosen: list[Candidate] = []
     for c in ranked(candidates.relevance):
+        if len(chosen) >= count:
+            break
         if c.content_key in taken or c.content_key in skipped_keys or c.content_id in excluded_ids:
             continue
         if c.collection_id is not None and c.collection_id in collections:
             continue
         if not c.evidence_available():
             continue
-        return c
-    return None
+        chosen.append(c)
+        taken.add(c.content_key)
+        if c.collection_id is not None:
+            collections.add(c.collection_id)
+    return chosen
 
 
 def accept_backfill(answer: BackfillAnswer | None, candidate: Candidate) -> Pick | None:
-    """보충 호출의 답을 확인한다. 부적합·형식 오류·근거 없음이면 None(그 칸은 비운다)."""
-    if answer is None or not answer.suitable:
+    """보충 호출의 항목 하나를 확인한다. 항목이 없거나 부적합·근거 없음이면 None(그 칸은 비운다)."""
+    if answer is None or answer.content_key != candidate.content_key or not answer.suitable:
         return None
     reason = tidy_text(answer.reason)
     if not reason or len(reason) > REASON_MAX:
@@ -154,6 +160,6 @@ def fallback_picks(candidates: CandidateSet, excluded_ids: set[str]) -> list[Pic
             picks.append(Pick(c, FALLBACK_REASON, [name], fixed=True))
 
     take(candidates.relevance, 2)
-    take(candidates.famous, 3)
-    take(candidates.relevance, 3)  # 유명작이 모자라면 다음 관련도 후보로 채운다
+    take(candidates.famous, len(picks) + 1)  # 유명작은 최대 1편이다(관련도가 모자라도 유명작으로 채우지 않는다)
+    take(candidates.relevance, 3)  # 유명작이 없으면 다음 관련도 후보를 쓴다
     return picks

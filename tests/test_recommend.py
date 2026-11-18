@@ -17,7 +17,7 @@ from app.errors import SearchError
 from app.generate import BACKFILL_SCHEMA, BACKFILL_SYSTEM, GEN_SCHEMA, GEN_SYSTEM
 from app.interpret import Interpreted
 from app.messages import FALLBACK_REASON, IGNORED_RUNTIME_NOTICE, ZERO_NOTICE, shortage_notice
-from app.recommend import assemble, merge_metrics, recommend
+from app.recommend import assemble, recommend
 from app.schemas import RagRequest, RagResponse
 from app.select import Pick
 from tests.fakes import content_id, make_candidate, make_set, make_tv
@@ -60,12 +60,27 @@ def gen(*picks, notice=None):
     return {"picks": list(picks), "notice": notice}
 
 
-def backfill_ok(reason="맞는 작품이에요.", evidence=("tags",)):
-    return {"suitable": True, "reason": reason, "evidence": list(evidence), "matched_conditions": []}
+def item_ok(key, reason="맞는 작품이에요.", evidence=("tags",)):
+    return {
+        "content_key": key,
+        "suitable": True,
+        "reason": reason,
+        "evidence": list(evidence),
+        "matched_conditions": [],
+    }
+
+
+def item_no(key):
+    return {"content_key": key, "suitable": False, "reason": "", "evidence": [], "matched_conditions": []}
+
+
+def bf(*items):
+    """보충 호출의 응답. 후보 1~2편에 대한 항목 목록이다."""
+    return {"items": list(items)}
 
 
 EMPTY = {"attempts": 0, "latencyMs": None, "inputTokens": None, "outputTokens": None, "estimatedCostUsd": None}
-BACKFILL_NO = {"suitable": False, "reason": "", "evidence": [], "matched_conditions": []}
+NO3 = bf(item_no("movie:3"))  # 첫 생성이 movie:1·2만 고른 뒤 보충 후보가 movie:3일 때, 그 후보를 거절하는 응답
 FULL = [pick("movie:1"), pick("movie:2"), pick("movie:11", "famous")]
 
 
@@ -188,7 +203,9 @@ def test_watched_list_applies_only_when_final_exclude_watched_is_true(exclude_wa
 def test_model_cannot_bring_back_an_excluded_work():
     # 공급자가 제외 작품을 잘못 돌려줘도(새어 든 경우) 응답에는 들어가지 않는다
     request = RagRequest.model_validate(body(excludedContentIds=[content_id(1)]))
-    result, _ = run([gen(pick("movie:1"), pick("movie:2"), pick("movie:11", "famous")), backfill_ok()], request=request)
+    result, _ = run(
+        [gen(pick("movie:1"), pick("movie:2"), pick("movie:11", "famous")), bf(item_ok("movie:3"))], request=request
+    )
     assert content_id(1) not in ids(result)
 
 
@@ -196,7 +213,10 @@ def test_model_cannot_bring_back_an_excluded_work():
 
 
 def test_missing_pick_is_backfilled_by_code_chosen_candidate():
-    replies = [gen(pick("movie:1"), pick("movie:11", "famous"), pick("movie:999")), backfill_ok("보충 이유예요.")]
+    replies = [
+        gen(pick("movie:1"), pick("movie:11", "famous"), pick("movie:999")),
+        bf(item_ok("movie:2", "보충 이유예요.")),
+    ]
     result, gemini = run(replies)
     assert ids(result) == [content_id(1), content_id(11), content_id(2)]  # AI가 고른 순서 뒤에 보충 작품
     assert result["recommendations"][2]["reason"] == "보충 이유예요." and result["recommendations"][2]["evidence"] == [
@@ -214,35 +234,68 @@ def test_missing_pick_is_backfilled_by_code_chosen_candidate():
 
 def test_backfill_never_reuses_selected_dropped_or_excluded_works():
     # movie:2는 이미 고름, movie:3은 후보 밖이 아니라 "빠진" 작품(칸 표시 불일치), movie:4는 제외 목록
-    replies = [gen(pick("movie:1"), pick("movie:2"), pick("movie:3", "famous")), backfill_ok()]
+    replies = [gen(pick("movie:1"), pick("movie:2"), pick("movie:3", "famous")), bf(item_ok("movie:5"))]
     request = RagRequest.model_validate(body(excludedContentIds=[content_id(4)]))
     result, gemini = run(replies, request=request)
     assert "movie:5 |" in gemini.user(1) and ids(result)[-1] == content_id(5)
 
 
 def test_backfill_rejection_leaves_the_slot_empty_with_a_shortage_notice():
-    result, gemini = run([gen(pick("movie:1"), pick("movie:2"), pick("movie:999")), BACKFILL_NO])
+    result, gemini = run([gen(pick("movie:1"), pick("movie:2"), pick("movie:999")), NO3])
     assert ids(result) == [content_id(1), content_id(2)] and len(gemini.calls) == 2  # 같은 칸을 다시 시도하지 않는다
     assert result["shortage"] is True and result["notice"] == shortage_notice(2)
     assert result["messageCode"] is None and result["aiGenerated"] is True  # 고정 이유로 채우지 않는다
     assert all(item["reason"] != FALLBACK_REASON for item in result["recommendations"])
 
 
-def test_each_missing_slot_gets_one_attempt_with_a_different_candidate():
-    result, gemini = run([gen(pick("movie:1")), backfill_ok("둘째예요."), BACKFILL_NO])
-    assert ids(result) == [content_id(1), content_id(2)] and len(gemini.calls) == 3
-    assert "movie:2 |" in gemini.user(1) and "movie:3 |" in gemini.user(2)
+def test_two_missing_slots_use_one_backfill_call_with_both_candidates():
+    result, gemini = run([gen(pick("movie:1")), bf(item_ok("movie:2", "둘째예요."), item_no("movie:3"))])
+    assert ids(result) == [content_id(1), content_id(2)] and len(gemini.calls) == 2  # 첫 생성 1번 + 보충 1번
+    assert (
+        gemini.user(1).count("- content_key:") == 2 and "movie:2 |" in gemini.user(1) and "movie:3 |" in gemini.user(1)
+    )
+    assert result["metadata"]["execution"]["backfill"]["attempts"] == 1
 
 
-def test_a_rejected_candidate_is_not_tried_again_for_the_next_slot():
-    result, gemini = run([gen(pick("movie:1")), BACKFILL_NO, backfill_ok("셋째 후보예요.")])
-    assert "movie:2 |" in gemini.user(1) and "movie:3 |" in gemini.user(2) and "movie:2 |" not in gemini.user(2)
-    assert ids(result) == [content_id(1), content_id(3)]  # 거절된 movie:2는 다시 들어오지 않는다
+def test_all_missing_slots_rejected_still_costs_only_one_call():
+    result, gemini = run([gen(pick("movie:1")), bf(item_no("movie:2"), item_no("movie:3"))])
+    assert ids(result) == [content_id(1)] and len(gemini.calls) == 2 and result["shortage"] is True
+
+
+def test_backfill_items_follow_candidate_order_and_ignore_unknown_or_repeated_keys():
+    reply = bf(
+        item_ok("movie:3", "셋째예요."),
+        item_ok("movie:999"),
+        item_ok("movie:2", "둘째예요."),
+        item_ok("movie:2", "중복이에요."),
+    )
+    result, _ = run([gen(pick("movie:1")), reply])
+    # 코드가 정한 후보 순서(movie:2, movie:3)로 붙고, 후보 밖 키와 중복 항목은 무시한다
+    assert [x["reason"] for x in result["recommendations"][1:]] == ["둘째예요.", "셋째예요."]
+
+
+def test_candidate_without_an_answer_item_is_treated_as_rejected():
+    result, _ = run([gen(pick("movie:1")), bf(item_ok("movie:2"))])
+    assert ids(result) == [content_id(1), content_id(2)]  # movie:3은 항목이 없어 비운다
+
+
+def test_batch_candidates_never_share_a_movie_collection():
+    candidates = CandidateSet(
+        relevance=[
+            make_candidate(1),
+            make_candidate(2, collection_id=5),
+            make_candidate(3, collection_id=5),
+            make_candidate(4),
+        ],
+        famous=[],
+    )
+    result, gemini = run([gen(pick("movie:1")), bf(item_ok("movie:2"), item_ok("movie:4"))], candidates=candidates)
+    assert "movie:3 |" not in gemini.user(1) and ids(result) == [content_id(1), content_id(2), content_id(4)]
 
 
 def test_inconsistent_backfill_answer_marked_unsuitable_is_still_refused():
     # suitable=false인데 이유와 근거까지 채워 보낸 답도 거절로 본다
-    result, _ = run([gen(pick("movie:1"), pick("movie:2")), {**backfill_ok(), "suitable": False}])
+    result, _ = run([gen(pick("movie:1"), pick("movie:2")), {"items": [{**item_ok("movie:3"), "suitable": False}]}])
     assert ids(result) == [content_id(1), content_id(2)]
 
 
@@ -254,13 +307,13 @@ def test_backfill_call_failure_leaves_the_slot_empty():
 
 
 def test_backfill_format_error_leaves_the_slot_empty():
-    result, _ = run([gen(pick("movie:1"), pick("movie:2"), pick("movie:999")), {"suitable": "yes"}])
+    result, _ = run([gen(pick("movie:1"), pick("movie:2"), pick("movie:999")), {"items": "yes"}])
     assert len(ids(result)) == 2
 
 
 def test_backfill_answer_without_real_evidence_is_refused():
     tv_candidates = CandidateSet(relevance=[make_candidate(1), make_tv(2)], famous=[])
-    result, _ = run([gen(pick("movie:1")), backfill_ok(evidence=("runtime",))], candidates=tv_candidates)
+    result, _ = run([gen(pick("movie:1")), bf(item_ok("tv:2", evidence=("runtime",)))], candidates=tv_candidates)
     assert ids(result) == [content_id(1)]  # TV에는 runtime 근거가 없다
 
 
@@ -285,25 +338,15 @@ def test_deadline_passed_before_backfill_is_an_error_not_a_shortage():
     assert error.value.status == 504
 
 
-def test_backfill_metrics_are_summed_and_unknowns_stay_unknown():
-    result, _ = run([gen(pick("movie:1")), backfill_ok(), backfill_ok()])
+def test_backfill_stage_records_its_own_attempts_exactly():
+    # 보충은 단계당 호출 1번이라 재시도 횟수가 그대로 기록된다(자르지 않는다). 계약 상한 4 안에서 항상 표현된다
+    flaky = [httpx.Response(500)] * 3
+    result, gemini = run([gen(pick("movie:1")), *flaky, bf(item_ok("movie:2"), item_ok("movie:3"))], max_attempts=4)
     stage = result["metadata"]["execution"]["backfill"]
-    assert (
-        stage["attempts"] == 2
-        and stage["inputTokens"] == 1800
-        and stage["outputTokens"] == 120
-        and stage["latencyMs"] is not None
-    )
-    one = {"attempts": 1, "latencyMs": 5.0, "inputTokens": None, "outputTokens": 3, "estimatedCostUsd": None}
-    two = {"attempts": 2, "latencyMs": 7.0, "inputTokens": 4, "outputTokens": 3, "estimatedCostUsd": None}
-    assert merge_metrics(None, one) == one
-    assert merge_metrics(one, two) == {
-        "attempts": 3,
-        "latencyMs": 12.0,
-        "inputTokens": None,
-        "outputTokens": 6,
-        "estimatedCostUsd": None,
-    }
+    assert stage["attempts"] == 4 and len(gemini.calls) == 5 and len(ids(result)) == 3
+    result, gemini = run([gen(pick("movie:1")), *flaky], max_attempts=3)  # 3번 모두 실패
+    assert result["metadata"]["execution"]["backfill"]["attempts"] == 3 and len(gemini.calls) == 4
+    assert ids(result) == [content_id(1)]
 
 
 # --- 안전 대체(M5) ---
@@ -414,7 +457,7 @@ def test_deadline_already_passed_raises_before_calling_the_model():
 
 
 def test_ai_notice_is_used_for_a_shortage_and_dropped_for_three():
-    replies = [gen(pick("movie:1"), pick("movie:2"), notice="조건을 조금 넓혀 보세요."), BACKFILL_NO]
+    replies = [gen(pick("movie:1"), pick("movie:2"), notice="조건을 조금 넓혀 보세요."), NO3]
     result, _ = run(replies)
     assert result["notice"] == "조건을 조금 넓혀 보세요." and result["shortage"] is True
     full, _ = run([gen(*FULL, notice="이 안내는 3편이면 보이지 않는다.")])
@@ -422,7 +465,7 @@ def test_ai_notice_is_used_for_a_shortage_and_dropped_for_three():
 
 
 def test_blank_ai_notice_falls_back_to_the_default_shortage_notice():
-    result, _ = run([gen(pick("movie:1"), pick("movie:2"), notice="   "), BACKFILL_NO])
+    result, _ = run([gen(pick("movie:1"), pick("movie:2"), notice="   "), NO3])
     assert result["notice"] == shortage_notice(2)
 
 
@@ -475,25 +518,6 @@ def test_supplier_execution_records_are_kept_beside_interpret():
 # --- 자동 보안 검토 지적 반영 ---
 
 
-def test_attempts_sum_over_the_contract_bound_is_recorded_as_four():
-    # 보충 호출 2번이 각각 3회씩 실패하면 합계 6회. 계약 상한 4를 넘기면 응답 검증이 실패(503)하므로 4로 기록한다
-    flaky = [httpx.Response(500)] * 3
-    result, gemini = run([gen(pick("movie:1")), *flaky, *flaky], max_attempts=3)
-    assert len(gemini.calls) == 7 and ids(result) == [content_id(1)]
-    assert result["metadata"]["execution"]["backfill"]["attempts"] == 4  # RagResponse 검증도 run()에서 통과
-
-
-def test_merge_metrics_caps_attempts_only():
-    one = {"attempts": 3, "latencyMs": 5.0, "inputTokens": 4, "outputTokens": 2, "estimatedCostUsd": None}
-    assert merge_metrics(one, one) == {
-        "attempts": 4,
-        "latencyMs": 10.0,
-        "inputTokens": 8,
-        "outputTokens": 4,
-        "estimatedCostUsd": None,
-    }
-
-
 def test_ai_text_is_flattened_to_one_line_in_reasons_and_notices():
     replies = [
         gen(
@@ -501,7 +525,7 @@ def test_ai_text_is_flattened_to_one_line_in_reasons_and_notices():
             pick("movie:2"),
             notice=" 조건을\n넓혀 보세요. ",
         ),
-        BACKFILL_NO,
+        NO3,
     ]
     result, _ = run(replies)
     assert result["recommendations"][0]["reason"] == "첫 줄이에요. - 둘째 줄이에요."
@@ -510,7 +534,37 @@ def test_ai_text_is_flattened_to_one_line_in_reasons_and_notices():
 
 def test_overlong_reason_is_a_violation_and_overlong_notice_is_replaced():
     long_reason = "가" * 501
-    result, _ = run([gen(pick("movie:1", reason=long_reason), pick("movie:2"), pick("movie:3")), BACKFILL_NO])
+    result, _ = run([gen(pick("movie:1", reason=long_reason), pick("movie:2"), pick("movie:3")), NO3])
     assert ids(result) == [content_id(2), content_id(3)]  # 긴 이유의 작품은 규칙 위반으로 빠진다
-    result, _ = run([gen(pick("movie:1"), pick("movie:2"), notice="나" * 301), BACKFILL_NO])
+    result, _ = run([gen(pick("movie:1"), pick("movie:2"), notice="나" * 301), NO3])
     assert result["notice"] == shortage_notice(2)  # 너무 긴 안내는 기본 안내로 대신한다
+
+
+def test_runtime_not_applied_notice_survives_shortage_and_zero_results():
+    ignored = [{"field": "filters.runtimeMax", "reason": "TV_RUNTIME_UNAVAILABLE"}]
+    # 2편: AI 안내가 있어도 미적용 안내가 함께 나간다
+    result, _ = run(
+        [gen(pick("movie:1"), pick("movie:2"), notice="조건을 조금 넓혀 보세요."), NO3],
+        state=interpreted(ignored=ignored),
+    )
+    assert result["notice"] == f"조건을 조금 넓혀 보세요. {IGNORED_RUNTIME_NOTICE}" and result["shortage"] is True
+    # 기본 부족 안내와도 함께
+    result, _ = run([gen(pick("movie:1"), pick("movie:2")), NO3], state=interpreted(ignored=ignored))
+    assert result["notice"] == f"{shortage_notice(2)} {IGNORED_RUNTIME_NOTICE}"
+    # 0편: M1 뒤의 다음 행동 안내에 미적용 안내를 더한다
+    result, gemini = run([], candidates=CandidateSet(relevance=[], famous=[]), state=interpreted(ignored=ignored))
+    assert (
+        gemini.calls == []
+        and result["notice"] == f"{ZERO_NOTICE} {IGNORED_RUNTIME_NOTICE}"
+        and result["messageCode"] == "M1"
+    )
+    # M5 대체 결과에도 붙는다
+    result, _ = run(
+        [httpx.Response(500)], candidates=make_set(relevance=1, famous=0), state=interpreted(ignored=ignored)
+    )
+    assert result["messageCode"] == "M5" and IGNORED_RUNTIME_NOTICE in result["notice"]
+
+
+def test_no_policy_notice_without_ignored_conditions():
+    result, _ = run([gen(pick("movie:1"), pick("movie:2")), NO3])
+    assert IGNORED_RUNTIME_NOTICE not in result["notice"]

@@ -8,9 +8,9 @@ from app.messages import FALLBACK_REASON
 from app.select import (
     REASON_MAX,
     accept_backfill,
+    backfill_candidates,
     clean_evidence,
     fallback_picks,
-    next_backfill_candidate,
     ranked,
     tidy_text,
     validate_generation,
@@ -112,30 +112,48 @@ def picks_of(candidates: CandidateSet, *picks: RawPick):
     return validate_generation(list(picks), candidates, set()).picks
 
 
-def test_backfill_candidate_is_the_next_relevance_by_rank():
+def chosen(candidates, kept, skipped=(), excluded=(), count=1):
+    return [c.content_key for c in backfill_candidates(candidates, kept, set(skipped), set(excluded), count)]
+
+
+def test_backfill_candidates_are_the_next_relevance_by_rank():
     candidates = make_set()
     kept = picks_of(candidates, raw("movie:1"), raw("movie:11", "famous"))
-    assert next_backfill_candidate(candidates, kept, set(), set()).content_key == "movie:2"
+    assert chosen(candidates, kept) == ["movie:2"]
+    assert chosen(candidates, kept, count=2) == ["movie:2", "movie:3"]  # 빈 칸 수만큼 한 번에 정한다
 
 
-def test_backfill_skips_taken_dropped_tried_excluded_and_same_collection():
+def test_backfill_skips_taken_dropped_excluded_and_same_collection():
     candidates = CandidateSet(
         relevance=[make_candidate(n, collection_id=9 if n in (1, 2) else None) for n in range(1, 8)],
         famous=[],
     )
     kept = picks_of(candidates, raw("movie:1"))
-    assert next_backfill_candidate(candidates, kept, {"movie:3"}, {content_id(4)}).content_key == "movie:5"
-    # movie:2는 movie:1과 같은 collection이라 건너뛴다. movie:3은 빠진 작품/시도한 작품, movie:4는 제외 목록
-    assert (
-        next_backfill_candidate(candidates, kept, {"movie:3", "movie:5", "movie:6"}, {content_id(4)}).content_key
-        == "movie:7"
+    assert chosen(candidates, kept, {"movie:3"}, {content_id(4)}) == ["movie:5"]
+    # movie:2는 movie:1과 같은 collection이라 건너뛴다. movie:3은 빠진 작품, movie:4는 제외 목록
+    assert chosen(candidates, kept, {"movie:3", "movie:5", "movie:6"}, {content_id(4)}) == ["movie:7"]
+
+
+def test_candidates_chosen_together_never_share_a_collection():
+    candidates = CandidateSet(
+        relevance=[
+            make_candidate(1),
+            make_candidate(2, collection_id=5),
+            make_candidate(3, collection_id=5),
+            make_candidate(4),
+        ],
+        famous=[],
     )
+    kept = picks_of(candidates, raw("movie:1"))
+    assert chosen(candidates, kept, count=2) == ["movie:2", "movie:4"]
 
 
 def test_backfill_never_uses_famous_candidates_and_stops_when_exhausted():
     candidates = make_set(relevance=1, famous=3)
     kept = picks_of(candidates, raw("movie:1"))
-    assert next_backfill_candidate(candidates, kept, set(), set()) is None
+    assert chosen(candidates, kept, count=2) == []
+    two = make_set(relevance=2, famous=0)
+    assert chosen(two, picks_of(two, raw("movie:1")), count=2) == ["movie:2"]  # 후보가 모자라면 있는 만큼만
 
 
 def test_backfill_skips_candidates_without_any_evidence_field():
@@ -144,11 +162,13 @@ def test_backfill_skips_candidates_without_any_evidence_field():
     )
     candidates = CandidateSet(relevance=[make_candidate(1), empty, make_candidate(3)], famous=[])
     kept = picks_of(candidates, raw("movie:1"))
-    assert next_backfill_candidate(candidates, kept, set(), set()).content_key == "movie:3"
+    assert chosen(candidates, kept) == ["movie:3"]
 
 
-def answer(**changes) -> BackfillAnswer:
-    return BackfillAnswer(**{"suitable": True, "reason": "맞아요.", "evidence": ["tags"], **changes})
+def answer(key="movie:2", **changes) -> BackfillAnswer:
+    return BackfillAnswer(
+        **{"content_key": key, "suitable": True, "reason": "맞아요.", "evidence": ["tags"], **changes}
+    )
 
 
 def test_accept_backfill_only_for_suitable_answers_with_real_evidence():
@@ -158,8 +178,9 @@ def test_accept_backfill_only_for_suitable_answers_with_real_evidence():
     assert accept_backfill(answer(suitable=False), c) is None  # AI가 요청에 맞지 않는다고 답함 = 거절
     assert accept_backfill(answer(reason=" "), c) is None
     assert accept_backfill(answer(evidence=[]), c) is None
-    assert accept_backfill(answer(evidence=["runtime"]), make_tv(3)) is None  # TV runtime은 근거가 아님
-    assert accept_backfill(None, c) is None  # 형식 오류
+    assert accept_backfill(answer("tv:3", evidence=["runtime"]), make_tv(3)) is None  # TV runtime은 근거가 아님
+    assert accept_backfill(None, c) is None  # 항목이 없음
+    assert accept_backfill(answer("movie:9"), c) is None  # 다른 작품의 항목
 
 
 # --- 안전 대체(M5) ---
@@ -233,3 +254,28 @@ def test_backfill_reason_is_flattened_and_capped_too():
     c = make_candidate(2)
     assert accept_backfill(answer(reason="가\n나"), c).reason == "가 나"
     assert accept_backfill(answer(reason="가" * (REASON_MAX + 1)), c) is None
+
+
+def test_fallback_adds_at_most_one_famous_even_when_relevance_is_short():
+    # 관련도가 모자라도 유명작으로 채우지 않는다(정본: 관련도 2 + 유명작 1)
+    short = fallback_picks(make_set(relevance=1, famous=3), set())
+    assert [p.candidate.content_key for p in short] == ["movie:1", "movie:2"] and [p.candidate.slot for p in short] == [
+        "relevance",
+        "famous",
+    ]
+    none = fallback_picks(make_set(relevance=0, famous=3), set())
+    assert [p.candidate.slot for p in none] == ["famous"]  # 관련도가 없어도 유명작은 1편뿐
+
+
+def test_fallback_with_relevance_removed_by_checks_still_caps_famous():
+    candidates = CandidateSet(
+        relevance=[make_candidate(1, collection_id=5), make_candidate(2, collection_id=5), make_candidate(3)],
+        famous=[make_candidate(11, "famous"), make_candidate(12, "famous"), make_candidate(13, "famous")],
+    )
+    picks = fallback_picks(candidates, {content_id(3)})  # movie:2는 같은 collection, movie:3은 제외 목록
+    assert [p.candidate.content_key for p in picks] == ["movie:1", "movie:11"]
+
+
+def test_fallback_is_two_relevance_one_famous_and_three_relevance_when_no_famous():
+    assert [p.candidate.slot for p in fallback_picks(make_set(), set())] == ["relevance", "relevance", "famous"]
+    assert [p.candidate.slot for p in fallback_picks(make_set(famous=0), set())] == ["relevance"] * 3

@@ -40,7 +40,7 @@ def test_gen_prompt_matches_ai_docs_copy_byte_for_byte():
 def test_backfill_prompt_reuses_reason_and_safety_rules_verbatim():
     marker = "[추천 이유]"
     assert GEN_SYSTEM[GEN_SYSTEM.index(marker) :] == BACKFILL_SYSTEM[BACKFILL_SYSTEM.index(marker) :]
-    assert "suitable" in BACKFILL_SYSTEM and "고르지 않는다" in BACKFILL_SYSTEM
+    assert "suitable" in BACKFILL_SYSTEM and "고르지 않는다" in BACKFILL_SYSTEM and "1~2편" in BACKFILL_SYSTEM
 
 
 def walk(node):
@@ -67,7 +67,8 @@ def test_schema_enums_match_the_contract():
     pick = GEN_SCHEMA["properties"]["picks"]["items"]["properties"]
     assert pick["slot"]["enum"] == ["relevance", "famous"]
     assert pick["evidence"]["items"]["enum"] == ["overview", "tags", "situations", "genres", "runtime", "cast"]
-    assert BACKFILL_SCHEMA["properties"]["evidence"]["items"]["enum"] == pick["evidence"]["items"]["enum"]
+    item = BACKFILL_SCHEMA["properties"]["items"]["items"]["properties"]
+    assert item["evidence"]["items"]["enum"] == pick["evidence"]["items"]["enum"]
 
 
 def test_movie_card_follows_catalog_format():
@@ -130,9 +131,10 @@ def test_generation_input_marks_empty_parts():
     assert "<해석된 조건>없음</해석된 조건>" in text and text.rstrip().endswith("[유명작 후보]\n(없음)")
 
 
-def test_backfill_input_has_one_candidate_only():
-    text = backfill_input("q", "", make_candidate(4))
-    assert text.count("- content_key:") == 1 and "[후보 작품]" in text and "[관련도 후보]" not in text
+def test_backfill_input_lists_only_the_chosen_candidates():
+    text = backfill_input("q", "", [make_candidate(4), make_candidate(5)])
+    assert len(card_starts(text)) == 2 and "[후보 작품]" in text and "[관련도 후보]" not in text
+    assert text.index("movie:4 |") < text.index("movie:5 |")
 
 
 def test_conditions_summary_is_one_readable_line():
@@ -205,19 +207,42 @@ def test_parse_generation_rejects_wrong_shapes(raw):
     assert parse_generation(raw) is None
 
 
-def test_parse_backfill():
-    ok = parse_backfill({"suitable": True, "reason": "맞아요.", "evidence": ["tags"], "matched_conditions": []})
-    assert ok.suitable is True and ok.evidence == ["tags"]
-    no = parse_backfill({"suitable": False, "reason": "", "evidence": [], "matched_conditions": []})
-    assert no.suitable is False
-    for bad in (
+def good_item(**changes):
+    return {
+        "content_key": "movie:2",
+        "suitable": True,
+        "reason": "맞아요.",
+        "evidence": ["tags"],
+        "matched_conditions": [],
+        **changes,
+    }
+
+
+def test_parse_backfill_reads_one_answer_per_item():
+    answers = parse_backfill(
+        {"items": [good_item(), good_item(content_key="movie:3", suitable=False, reason="", evidence=[])]}
+    )
+    assert [(a.content_key, a.suitable) for a in answers] == [("movie:2", True), ("movie:3", False)]
+    assert parse_backfill({"items": []}) == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
         None,
         {},
-        {"suitable": "true", "reason": "", "evidence": [], "matched_conditions": []},
-        {"suitable": True, "reason": 1, "evidence": [], "matched_conditions": []},
-        {"suitable": True, "reason": "x", "evidence": [1], "matched_conditions": []},
-    ):
-        assert parse_backfill(bad) is None
+        {"items": "x"},
+        {"items": ["x"]},
+        {"items": [good_item(content_key=2)]},
+        {"items": [good_item(suitable="true")]},
+        {"items": [good_item(reason=None)]},
+        {"items": [good_item(evidence=[1])]},
+        {"items": [good_item(matched_conditions="x")]},
+        {"items": [good_item(), {"content_key": "movie:3"}]},  # 항목 하나라도 모양이 틀리면 전체가 형식 오류
+    ],
+)
+def test_parse_backfill_rejects_wrong_shapes(raw):
+    assert parse_backfill(raw) is None
 
 
 # --- 프롬프트 입력 정리(자동 보안 검토 지적 반영) ---
@@ -263,7 +288,7 @@ def test_candidate_text_cannot_forge_cards_either():
 
 
 def test_backfill_input_is_cleaned_too():
-    text = backfill_input("q" + FAKE_SECTION, "조건\n[x]", make_candidate(4))
+    text = backfill_input("q" + FAKE_SECTION, "조건\n[x]", [make_candidate(4)])
     assert text.count("<사용자 요청>") == 1 and text.count("[후보 작품]") == 1 and len(card_starts(text)) == 1
 
 

@@ -6,7 +6,7 @@
 1. 후보가 없으면 생성 AI를 부르지 않고 M1(정상 0건).
 2. 생성 AI가 3편을 고르고 이유를 쓴다. 규칙을 어긴 작품만 빼고 나머지는 둔다.
 3. 생성이 실패하거나 맞는 작품이 하나도 안 남으면 고정 이유(M5)로 대체한다. 마감이 지났으면 대체하지 않고 504다.
-4. 3편이 안 되면 코드가 다음 관련도 후보를 정하고, AI는 그 작품의 이유만 쓴다(빈 칸마다 1번).
+4. 3편이 안 되면 코드가 다음 관련도 후보를 정하고, AI는 그 작품들의 이유만 쓴다(한 번의 호출).
    AI가 부적합이라고 답하거나 호출이 실패하거나 시간이 부족하면 그 칸은 비우고 부족 안내를 한다
    (고정 이유로 채우지 않는다).
 """
@@ -28,6 +28,7 @@ from app.generate import (
     GEN_SCHEMA,
     GEN_SYSTEM,
     GEN_VERSION,
+    BackfillAnswer,
     backfill_input,
     conditions_summary,
     generation_input,
@@ -42,29 +43,11 @@ from app.select import (
     NOTICE_MAX,
     Pick,
     accept_backfill,
+    backfill_candidates,
     fallback_picks,
-    next_backfill_candidate,
     tidy_text,
     validate_generation,
 )
-
-# StageMetrics.attempts의 계약 상한(공통 스키마). 한 단계에 호출이 여러 번(보충 최대 2번)이면 합계가 이를 넘을 수 있다.
-STAGE_ATTEMPTS_MAX = 4
-
-
-def merge_metrics(total: dict | None, one: dict) -> dict:
-    """같은 단계의 여러 호출 기록을 합친다. 모르는 값(None)이 하나라도 있으면 합계도 모른다(0으로 보지 않는다).
-
-    시도 횟수 합계가 계약 상한(4)을 넘으면 4로 기록한다. 넘기면 응답 검증이 실패해 503이 되기 때문이다(자동 보안 검토
-    지적). 이 단계 모델이 호출 여러 번을 담지 못하는 점은 PR에서 정본 확인을 요청한다.
-    """
-    if total is None:
-        return dict(one)
-    merged = {"attempts": min(total["attempts"] + one["attempts"], STAGE_ATTEMPTS_MAX)}
-    for key in ("latencyMs", "inputTokens", "outputTokens", "estimatedCostUsd"):
-        a, b = total[key], one[key]
-        merged[key] = None if a is None or b is None else a + b
-    return merged
 
 
 def seconds_left(deadline: datetime) -> float:
@@ -134,9 +117,9 @@ def ai_notice(text: str | None) -> str | None:
 
 
 def record(execution: dict, versions: dict, stage: str, version: str, metrics: dict) -> None:
-    """실제로 호출을 시도한 단계만 기록한다(시도 0회는 기록하지 않는다)."""
+    """실제로 호출을 시도한 단계만 기록한다(시도 0회는 기록하지 않는다). 단계마다 호출은 한 번이다."""
     if metrics.get("attempts", 0) > 0:
-        execution[stage] = merge_metrics(execution.get(stage), metrics)
+        execution[stage] = dict(metrics)
         versions[stage] = version
 
 
@@ -153,30 +136,38 @@ async def backfill(
     execution: dict,
     versions: dict,
 ) -> list[Pick]:
-    """3편이 안 되면 빈 칸마다 후보 1편에 대해 이유를 한 번 생성한다. 실패·부적합·시간 부족이면 그 칸은 비운다."""
+    """3편이 안 되면 빈 칸 수만큼 후보를 코드가 정하고, 그 작품들의 이유를 **한 번의 호출**로 받는다.
+
+    단계마다 호출이 한 번이어야 `metadata.execution`의 시도 횟수(0~4)가 실제와 같다(공통 스키마). AI가 부적합이라고
+    답하거나 항목이 빠지거나 호출이 실패하거나 시간이 부족하면 그 칸은 비운다(고정 이유로 채우지 않는다).
+    """
+    chosen = backfill_candidates(candidates, picks, skipped, excluded, MAX_PICKS - len(picks))
+    if not chosen:
+        return picks  # 후보 소진: 부족 결과를 허용한다
+    left = seconds_left(deadline)
+    if left <= 0:
+        raise SearchError(504, "AI_TIMEOUT")  # 기한 초과는 부족 결과가 아니라 오류
+    if left <= settings.backfill_min_remaining_seconds:
+        return picks  # 보충 호출을 시작하기에 시간이 부족: 부족 결과를 허용한다
+    try:
+        raw, metrics = await generate_json(
+            app, settings, BACKFILL_SYSTEM, backfill_input(query, summary, chosen), BACKFILL_SCHEMA, deadline
+        )
+        record(execution, versions, "backfill", BACKFILL_VERSION, metrics)
+        answers = parse_backfill(raw)
+    except SearchError as exc:
+        remaining(deadline)  # 마감이 지났으면 504
+        if exc.metrics:
+            record(execution, versions, "backfill", BACKFILL_VERSION, exc.metrics)
+        return picks
+    if answers is None:
+        return picks  # 형식 오류
+    by_key: dict[str, BackfillAnswer] = {}
+    for answer in answers:
+        by_key.setdefault(answer.content_key, answer)  # 같은 작품의 중복 항목은 첫 항목만
     result = list(picks)
-    for _ in range(MAX_PICKS - len(picks)):
-        candidate = next_backfill_candidate(candidates, result, skipped, excluded)
-        if candidate is None:
-            break  # 후보 소진: 부족 결과를 허용한다
-        left = seconds_left(deadline)
-        if left <= 0:
-            raise SearchError(504, "AI_TIMEOUT")  # 기한 초과는 부족 결과가 아니라 오류
-        if left <= settings.backfill_min_remaining_seconds:
-            break  # 보충 호출을 시작하기에 시간이 부족: 부족 결과를 허용한다
-        skipped.add(candidate.content_key)  # 한 번 시도한 작품은 다시 시도하지 않는다(거절 포함)
-        answer = None
-        try:
-            raw, metrics = await generate_json(
-                app, settings, BACKFILL_SYSTEM, backfill_input(query, summary, candidate), BACKFILL_SCHEMA, deadline
-            )
-            record(execution, versions, "backfill", BACKFILL_VERSION, metrics)
-            answer = parse_backfill(raw)
-        except SearchError as exc:
-            remaining(deadline)  # 마감이 지났으면 504
-            if exc.metrics:
-                record(execution, versions, "backfill", BACKFILL_VERSION, exc.metrics)
-        accepted = accept_backfill(answer, candidate)
+    for candidate in chosen:  # 후보 순서(점수순)로, 항목이 없거나 후보 밖 키는 무시한다
+        accepted = accept_backfill(by_key.get(candidate.content_key), candidate)
         if accepted is not None:
             result.append(accepted)
     return result
@@ -199,11 +190,15 @@ def assemble(
     count = len(picks)
     fixed = any(p.fixed for p in picks)  # 고정 대체 이유가 하나라도 있으면 전체 aiGenerated=false
     if count == 0:
-        notice, code = ZERO_NOTICE, "M1"
+        base, code = ZERO_NOTICE, "M1"
     elif count < MAX_PICKS:
-        notice, code = ai_notice or shortage_notice(count), "M5" if fixed else None
+        base, code = ai_notice or shortage_notice(count), "M5" if fixed else None
     else:
-        notice, code = (IGNORED_RUNTIME_NOTICE if interpreted.ignored else None), "M5" if fixed else None
+        base, code = None, "M5" if fixed else None
+    # 미적용 조건(예: 드라마·예능의 러닝타임)이 있으면 결과 편수와 상관없이 그 사실을 알린다.
+    # AI 안내가 이를 덮지 않는다.
+    policy = IGNORED_RUNTIME_NOTICE if interpreted.ignored else None
+    notice = " ".join(part for part in (base, policy) if part) or None
     return {
         "contractVersion": "recommend-rag-v1",
         "responseType": "RECOMMEND",
@@ -228,4 +223,4 @@ def assemble(
     }
 
 
-__all__ = ["recommend", "merge_metrics", "Candidate"]
+__all__ = ["recommend", "Candidate"]
