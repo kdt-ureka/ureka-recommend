@@ -2,6 +2,8 @@ class SearchError(Exception):
     def __init__(self, status: int, code: str) -> None:
         self.status = status
         self.code = code
+        # 외부 AI 호출이 실패한 뒤에도 시도 횟수 같은 실행 기록을 남긴다(metadata.execution, docs#48 3절)
+        self.metrics: dict | None = None
         super().__init__(code)
 
 

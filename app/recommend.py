@@ -1,0 +1,231 @@
+"""후보 → 추천 응답 (이슈 #39, PR 3a): 선택·이유 생성, 검증, 안전 대체(M5), 보충(D54), 응답 조립.
+
+실제 모드의 추천은 아직 열지 않는다(pipeline.run은 계속 503). 후보 공급자가 준비되면(PR 3b) 연결한다.
+
+흐름과 근거(정본 ureka-docs architecture/02 4절, 설계 ureka-ai-docs D54·GenAI-CN 3-5):
+1. 후보가 없으면 생성 AI를 부르지 않고 M1(정상 0건).
+2. 생성 AI가 3편을 고르고 이유를 쓴다. 규칙을 어긴 작품만 빼고 나머지는 둔다.
+3. 생성이 실패하거나(통신·형식 오류) 고른 작품이 모두 규칙 위반이면 고정 이유(M5)로 대체한다. 마감이 지났으면
+   대체하지 않고 504다. 형식이 맞는 응답에서 AI가 아무것도 고르지 않은 경우(`picks: []`)는 실패가 아니라
+   "맞는 작품이 없다"는 판단이므로 대체·보충 없이 0편 결과로 끝낸다.
+4. 3편이 안 되면 코드가 다음 관련도 후보를 정하고, AI는 그 작품들의 이유만 쓴다(한 번의 호출).
+   AI가 부적합이라고 답하거나 호출이 실패하거나 시간이 부족하면 그 칸은 비우고 부족 안내를 한다
+   (고정 이유로 채우지 않는다).
+"""
+
+from datetime import UTC, datetime
+
+from fastapi import FastAPI
+
+from app import conditions
+from app.candidates import Candidate, CandidateSet
+from app.config import Settings
+from app.embedding import remaining
+from app.errors import SearchError
+from app.genai import generate_json
+from app.generate import (
+    BACKFILL_SCHEMA,
+    BACKFILL_SYSTEM,
+    BACKFILL_VERSION,
+    GEN_SCHEMA,
+    GEN_SYSTEM,
+    GEN_VERSION,
+    BackfillAnswer,
+    backfill_input,
+    conditions_summary,
+    generation_input,
+    parse_backfill,
+    parse_generation,
+)
+from app.interpret import PROMPT_VERSION, Interpreted
+from app.messages import IGNORED_RUNTIME_NOTICE, ZERO_NOTICE, shortage_notice
+from app.schemas import RagRequest
+from app.select import (
+    MAX_PICKS,
+    NOTICE_MAX,
+    Pick,
+    accept_backfill,
+    backfill_candidates,
+    fallback_picks,
+    tidy_text,
+    validate_generation,
+)
+
+
+def seconds_left(deadline: datetime) -> float:
+    return (deadline - datetime.now(UTC)).total_seconds()
+
+
+async def recommend(
+    app: FastAPI,
+    settings: Settings,
+    request: RagRequest,
+    interpreted: Interpreted,
+    candidates: CandidateSet,
+    deadline: datetime,
+    labels: dict[str, dict[str, str]] | None = None,
+) -> dict:
+    """RECOMMEND 응답(dict)을 만든다. 계약 검증과 마감 확인은 호출한 쪽(pipeline.checked)이 한다."""
+    state = interpreted.interpretation
+    excluded = set(
+        conditions.exclusion_ids(request.excludedContentIds, request.watchedContentIds, state["effectiveConditions"])
+    )
+    # 공급자가 검색 전에 제외 목록을 적용한다. 받은 뒤에도 한 번 더 걸러 새어 든 작품을 막는다.
+    usable = candidates.model_copy(
+        update={
+            "relevance": [c for c in candidates.relevance if c.content_id not in excluded],
+            "famous": [c for c in candidates.famous if c.content_id not in excluded],
+        }
+    )
+    execution: dict[str, dict] = {**candidates.execution, "interpret": interpreted.metrics}
+    versions: dict[str, str | None] = {"generate": None, "backfill": None}
+    query = request.query or state.get("semanticQuery") or "선택한 장르에 맞는 작품"
+    summary = conditions_summary(state, labels)
+    notice_from_ai: str | None = None
+    picks: list[Pick] = []
+    chose_nothing = False  # 형식이 맞는 응답에서 AI가 후보를 하나도 고르지 않음(생성 실패와 다르다)
+
+    if usable.all():
+        remaining(deadline)  # 이미 마감이 지났으면 오류(504)
+        generation = None
+        try:
+            raw, metrics = await generate_json(
+                app, settings, GEN_SYSTEM, generation_input(query, summary, usable), GEN_SCHEMA, deadline
+            )
+            record(execution, versions, "generate", GEN_VERSION, metrics)
+            generation = parse_generation(raw)  # 형식이 틀리면 None = 생성 실패
+        except SearchError as exc:
+            if exc.metrics:  # 실패한 호출도 시도 횟수를 기록한다. 마감 확인은 대체 직전에 한 번 한다
+                record(execution, versions, "generate", GEN_VERSION, exc.metrics)
+        if generation is not None:
+            chose_nothing = not generation.picks
+            checked_picks = validate_generation(generation.picks, usable, excluded)
+            picks = checked_picks.picks
+            notice_from_ai = ai_notice(generation.notice)
+            if picks:
+                picks = await backfill(
+                    app, settings, query, summary, usable, picks, set(checked_picks.dropped), excluded, deadline,
+                    execution, versions,
+                )  # fmt: skip
+        if not picks and not chose_nothing:
+            remaining(deadline)  # 대체는 남은 시간이 있을 때만(생성 실패·전체 위반 모두 같다)
+            picks = fallback_picks(usable, excluded)
+            notice_from_ai = None
+    return assemble(settings, state, interpreted, usable, picks, notice_from_ai, execution, versions)
+
+
+def ai_notice(text: str | None) -> str | None:
+    """생성 AI의 부족 안내. 한 줄로 정리하고, 비었거나 너무 길면 쓰지 않는다(기본 안내로 대신한다)."""
+    tidy = tidy_text(text or "")
+    return tidy if tidy and len(tidy) <= NOTICE_MAX else None
+
+
+def record(execution: dict, versions: dict, stage: str, version: str, metrics: dict) -> None:
+    """실제로 호출을 시도한 단계만 기록한다(시도 0회는 기록하지 않는다). 단계마다 생성 작업은 한 번이다."""
+    if metrics.get("attempts", 0) > 0:
+        execution[stage] = dict(metrics)
+        versions[stage] = version
+
+
+async def backfill(
+    app: FastAPI,
+    settings: Settings,
+    query: str,
+    summary: str,
+    candidates: CandidateSet,
+    picks: list[Pick],
+    skipped: set[str],
+    excluded: set[str],
+    deadline: datetime,
+    execution: dict,
+    versions: dict,
+) -> list[Pick]:
+    """3편이 안 되면 빈 칸 수만큼 후보를 코드가 정하고, 그 작품들의 이유를 **한 번의 호출**로 받는다.
+
+    후보별로 따로 부르면 재시도 합계가 단계별 시도 횟수 상한(0~4)을 넘어 응답 검증이 실패할 수 있어, 한 번의 생성
+    작업으로 묶는다(구현상의 선택이며 정본이 호출 횟수를 정한 것은 아니다). AI가 부적합이라고
+    답하거나 항목이 빠지거나 호출이 실패하거나 시간이 부족하면 그 칸은 비운다(고정 이유로 채우지 않는다).
+    """
+    chosen = backfill_candidates(candidates, picks, skipped, excluded, MAX_PICKS - len(picks))
+    if not chosen:
+        return picks  # 후보 소진: 부족 결과를 허용한다
+    left = seconds_left(deadline)
+    if left <= 0:
+        raise SearchError(504, "AI_TIMEOUT")  # 기한 초과는 부족 결과가 아니라 오류
+    if left <= settings.backfill_min_remaining_seconds:
+        return picks  # 보충 호출을 시작하기에 시간이 부족: 부족 결과를 허용한다
+    try:
+        raw, metrics = await generate_json(
+            app, settings, BACKFILL_SYSTEM, backfill_input(query, summary, chosen), BACKFILL_SCHEMA, deadline
+        )
+        record(execution, versions, "backfill", BACKFILL_VERSION, metrics)
+        answers = parse_backfill(raw)
+    except SearchError as exc:
+        remaining(deadline)  # 마감이 지났으면 504
+        if exc.metrics:
+            record(execution, versions, "backfill", BACKFILL_VERSION, exc.metrics)
+        return picks
+    if answers is None:
+        return picks  # 형식 오류
+    by_key: dict[str, BackfillAnswer] = {}
+    for answer in answers:
+        by_key.setdefault(answer.content_key, answer)  # 같은 작품의 중복 항목은 첫 항목만
+    result = list(picks)
+    for candidate in chosen:  # 후보 순서(점수순)로, 항목이 없거나 후보 밖 키는 무시한다
+        accepted = accept_backfill(by_key.get(candidate.content_key), candidate)
+        if accepted is not None:
+            result.append(accepted)
+    return result
+
+
+def item(pick: Pick) -> dict:
+    return {"contentId": pick.candidate.content_id, "reason": pick.reason, "evidence": pick.evidence}
+
+
+def assemble(
+    settings: Settings,
+    state: dict,
+    interpreted: Interpreted,
+    candidates: CandidateSet,
+    picks: list[Pick],
+    ai_notice: str | None,
+    execution: dict,
+    versions: dict,
+) -> dict:
+    count = len(picks)
+    fixed = any(p.fixed for p in picks)  # 고정 대체 이유가 하나라도 있으면 전체 aiGenerated=false
+    if count == 0:
+        base, code = ZERO_NOTICE, "M1"
+    elif count < MAX_PICKS:
+        base, code = ai_notice or shortage_notice(count), "M5" if fixed else None
+    else:
+        base, code = None, "M5" if fixed else None
+    # 미적용 조건(예: 드라마·예능의 러닝타임)이 있으면 결과 편수와 상관없이 그 사실을 알린다.
+    # AI 안내가 이를 덮지 않는다.
+    policy = IGNORED_RUNTIME_NOTICE if interpreted.ignored else None
+    notice = " ".join(part for part in (base, policy) if part) or None
+    return {
+        "contractVersion": "recommend-rag-v1",
+        "responseType": "RECOMMEND",
+        "recommendations": [item(p) for p in picks],
+        "notice": notice,
+        "messageCode": code,
+        "aiGenerated": bool(picks) and not fixed,
+        "shortage": count < MAX_PICKS,
+        "suggestedGenres": [],  # 화면 칩용 선택지 계산은 후속(없는 선택지를 지어내지 않는다)
+        "interpretation": state,
+        "metadata": {
+            "resultCount": count,
+            "promptVersions": {"interpret": PROMPT_VERSION, **versions},
+            "modelVersion": settings.generation_model,
+            "mappingVersion": candidates.mapping_version,
+            "policyVersion": candidates.policy_version,
+            "embeddingProfile": candidates.embedding_profile,
+            "mock": False,
+            "execution": execution,
+            "ignoredConditions": interpreted.ignored,
+        },
+    }
+
+
+__all__ = ["recommend", "Candidate"]

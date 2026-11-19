@@ -1,0 +1,133 @@
+"""후보 작품 모델과 후보 공급 인터페이스 (이슈 #39, PR 3a).
+
+확장 검색(content `search_contents_v2`, 가칭)이 아직 없어서 실제 공급 구현은 없다. 3a는 "후보가 주어졌을 때"
+선택·이유·검증·보충을 하는 부분만 만들고, 후보는 이 인터페이스로 받는다. 가짜 공급 구현은 tests/에만 둔다
+(가짜 후보가 실제 요청 경로에 섞이지 않게).
+
+필드는 ureka-docs db/erd-v1.1/05 "후보마다 ... 반환한다"의 목록을 따른다. 최종 DB JSON 형식과 재정렬 점수
+정규화는 content와 3b에서 정하므로, 여기서는 점수와 순서를 입력 그대로 받고 `filter_evidence`는 의미를
+해석하지 않고 보존만 한다.
+"""
+
+import re
+from datetime import datetime
+from typing import Literal, Protocol
+
+from pydantic import Field, field_validator, model_validator
+
+from app.schemas import Evidence, Nonblank, StrictModel, canonical_ids
+
+CONTENT_KEY = re.compile(r"^(movie|tv):[0-9]+$")
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+Slot = Literal["relevance", "famous"]
+
+
+class Candidate(StrictModel):
+    content_id: str  # HTTP로 나가는 내부 UUID
+    content_key: str = Field(
+        pattern=CONTENT_KEY.pattern
+    )  # 생성 AI와 주고받는 키(movie:12 / tv:336240). 응답에는 쓰지 않는다
+    slot: Slot
+    media_type: Literal["movie", "tv"]
+    tv_kind: Literal["series", "variety", "other"] | None = None  # TV일 때만
+    title: Nonblank
+    year: int | None = None
+    genres: list[Nonblank] = Field(default_factory=list)
+    overview: str | None = None
+    tags: list[Nonblank] = Field(default_factory=list)
+    situations: list[Nonblank] = Field(default_factory=list)
+    runtime_minutes: int | None = Field(default=None, gt=0)
+    seasons: int | None = Field(default=None, ge=0)
+    episodes: int | None = Field(default=None, ge=0)
+    rating: Literal["ALL", "12", "15", "19"] | None = None
+    otts: list[Nonblank] = Field(default_factory=list)
+    cast: list[Nonblank] = Field(default_factory=list)
+    crew: Nonblank | None = None  # 영화는 감독, TV는 제작자 1명
+    collection_id: int | None = None  # 영화 시리즈(같은 시리즈는 1편만)
+    original_language: str | None = None
+    vote_count: int | None = Field(default=None, ge=0)
+    score: float
+    filter_evidence: dict | None = None  # 필터 검증 근거. 3a는 해석하지 않고 보존만 한다
+
+    @field_validator("content_id")
+    @classmethod
+    def canonical(cls, value: str) -> str:
+        canonical_ids([value])
+        return value
+
+    @model_validator(mode="after")
+    def consistent(self) -> "Candidate":
+        # 줄바꿈 같은 제어문자는 overview에서만 허용한다. 프롬프트에 넣을 때는 한 줄로 정리한다(generate.clean).
+        strings = [self.title, self.rating or "", *self.genres, *self.tags, *self.situations, *self.otts, *self.cast]
+        strings += [self.crew or "", self.original_language or "", self.content_key]
+        if any(CONTROL.search(text) for text in strings):
+            raise ValueError("control character in candidate field")
+        if not self.content_key.startswith(f"{self.media_type}:"):
+            raise ValueError("content_key does not match media_type")
+        if self.media_type == "movie" and self.tv_kind is not None:
+            raise ValueError("tv_kind is for TV only")
+        if self.media_type == "tv" and self.collection_id is not None:
+            raise ValueError("collection applies to movies only")  # 정본: 같은 collection 제외는 영화만
+        return self
+
+    def evidence_available(self) -> set[str]:
+        """이 후보에 실제로 있는 근거 필드. 없는 필드는 근거로 쓰지 않는다(02 4절).
+
+        runtime은 영화만 근거가 된다. TV는 러닝타임 데이터가 없는 것으로 보고(사용자 결정, 2026-11-18) 값이 들어와도
+        근거로 쓰지 않는다. 시즌·회차는 runtime 근거로 세지 않는다. 안내(후보 카드)와 검증이 이 한 곳을 같이 쓴다.
+        """
+        available: set[str] = set()
+        if self.overview and self.overview.strip():
+            available.add("overview")
+        if self.tags:
+            available.add("tags")
+        if self.situations:
+            available.add("situations")
+        if self.genres:
+            available.add("genres")
+        if self.media_type == "movie" and self.runtime_minutes:
+            available.add("runtime")
+        if self.cast or self.crew:
+            available.add("cast")
+        return available
+
+
+EVIDENCE_ORDER: tuple[Evidence, ...] = ("overview", "tags", "situations", "genres", "runtime", "cast")
+
+
+class SearchSpec(StrictModel):
+    """후보 공급자에게 넘기는 검색 요청. 제외 목록은 `conditions.exclusion_ids`로 만든 하나의 목록이다(docs#55)."""
+
+    query: str
+    filters: dict
+    conditions: dict
+    excluded_ids: list[str]
+
+
+class CandidateSet(StrictModel):
+    relevance: list[Candidate]  # 입력 순서가 곧 순위다
+    famous: list[Candidate]
+    mapping_version: Nonblank | None = None
+    policy_version: Nonblank | None = None
+    embedding_profile: dict | None = None
+    execution: dict[Literal["embedding", "search"], dict] = Field(default_factory=dict)  # 공급 단계의 실행 기록
+
+    @model_validator(mode="after")
+    def consistent(self) -> "CandidateSet":
+        if any(c.slot != "relevance" for c in self.relevance) or any(c.slot != "famous" for c in self.famous):
+            raise ValueError("slot does not match list")
+        everyone = [c for c in (*self.relevance, *self.famous)]
+        if len({c.content_id for c in everyone}) != len(everyone) or len({c.content_key for c in everyone}) != len(
+            everyone
+        ):
+            raise ValueError("duplicate candidate")
+        return self
+
+    def all(self) -> list[Candidate]:
+        return [*self.relevance, *self.famous]
+
+
+class CandidateSource(Protocol):
+    """후보를 공급한다. 실제 구현(content 확장 검색)은 PR 3b. 마감은 호출한 쪽이 정한다."""
+
+    async def fetch(self, spec: SearchSpec, deadline: datetime) -> CandidateSet: ...
