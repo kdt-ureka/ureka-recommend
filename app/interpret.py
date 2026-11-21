@@ -363,6 +363,12 @@ RESTART = re.compile(r"처음부터|새로\s*(시작|추천)|새\s*추천|초기
 TITLE_LIST_MAX = 100  # 계약 Names의 상한(app/schemas.py)과 같다
 
 
+def restarts(request: RagRequest) -> bool:
+    """처음부터 다시 시작하겠다는 실제 요청인가("새로 시작하지 말고"처럼 부정된 말은 아니다)."""
+    query = unicodedata.normalize("NFKC", request.query or "")
+    return bool(RESTART.search(query) and not NEGATED_REQUEST.search(query))
+
+
 def continues_notice(request: RagRequest) -> bool:
     """현재 문장이 직전 안내를 이어가는가.
 
@@ -370,7 +376,7 @@ def continues_notice(request: RagRequest) -> bool:
     대상이 불분명한 해제는 조건을 유지하고 고정 안내를 한다(공통 스키마 5.1절 159행).
     """
     query = unicodedata.normalize("NFKC", request.query or "").strip()
-    if RESTART.search(query) or NEGATED_REQUEST.search(query):
+    if restarts(request):
         return False
     if CONTINUATION.fullmatch(query):
         return True
@@ -407,7 +413,7 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
     previous = request.previousInterpretation
     if request.previousConditionNoticeCode is None or previous is None:
         return filters
-    if RESTART.search(unicodedata.normalize("NFKC", request.query or "")):
+    if restarts(request):
         return filters  # 처음부터 다시 시작하겠다는 말이면 이전 조건을 되돌리지 않는다
     released = released_types(request)
     before = previous.filters.model_dump(exclude_unset=True)
@@ -551,28 +557,30 @@ def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict
 
 
 def _shrink_to_saved(interpretation: dict, request: RagRequest) -> bool:
-    """직전 안내를 이어받아 합친 목록이 너무 크면 이번에 새로 더한 값만 버린다. 그래도 맞지 않으면 False.
+    """직전 안내를 이어받아 합친 목록이 너무 크면 이번에 새로 더한 값을 뒤에서부터 줄인다. 맞지 않으면 False.
 
-    풀겠다고 한 값은 되살리지 않는다. 남는 값이 없으면 그 조건과 출처를 함께 없앤다.
+    풀겠다고 한 값은 되살리지 않는다. 사용자가 말한 조건의 종류는 없애지 않는다(조건을 임의로 빼고 검색하지
+    않기 위해서다): 목록에 값이 하나만 남으면 더 줄이지 않고, 그래도 맞지 않으면 False로 오류가 되게 둔다.
     """
     previous = request.previousInterpretation
     if request.previousConditionNoticeCode is None or previous is None:
         return False
     before = previous.filters.model_dump(exclude_unset=True)
-    filters, sources = interpretation["filters"], interpretation["conditionSources"]
-    for key in ("referenceTitles", "excludeTitles", "people"):
-        if key in filters:
-            kept = [value for value in filters[key] if value in before.get(key, [])]
-            if kept:
-                filters[key] = kept
-            else:
-                filters.pop(key)
-                sources.pop(f"filters.{key}", None)
-    try:
-        Interpretation.model_validate(interpretation)
-    except ValueError:
-        return False
-    return True
+    filters = interpretation["filters"]
+    keys = [key for key in ("referenceTitles", "excludeTitles", "people") if key in filters]
+    for _ in range(sum(len(filters[key]) for key in keys) + 1):
+        try:
+            Interpretation.model_validate(interpretation)
+        except ValueError:
+            pass
+        else:
+            return True
+        trimmable = [key for key in keys if len(filters[key]) > 1 and filters[key][-1] not in before.get(key, [])]
+        if not trimmable:
+            return False
+        biggest = max(trimmable, key=lambda key: len(json.dumps(filters[key], ensure_ascii=False)))
+        filters[biggest].pop()
+    return False
 
 
 async def interpret(

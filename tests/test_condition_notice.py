@@ -968,7 +968,10 @@ def test_oversized_merge_keeps_saved_values_instead_of_502(real):  # noqa: F811
     _, response = run_real(real, output, payload, condition_notice_enabled=True)
     data = response.json()
     assert response.status_code == 200 and data["messageCode"] == EXCLUDE
-    assert data["interpretation"]["filters"]["excludeTitles"] == saved
+    titles = data["interpretation"]["filters"]["excludeTitles"]
+    assert titles[: len(saved)] == saved and len(titles) < len(saved) + len(
+        new
+    )  # 저장된 값은 모두 남고 새 값은 들어가는 만큼만
 
 
 def test_restart_with_release_words_is_not_a_continuation(real):  # noqa: F811
@@ -1020,9 +1023,10 @@ def test_size_fix_does_not_bring_back_a_released_title(real):  # noqa: F811
     output = model_output(intent="refine", exclude_titles=new, filters={"media": "tv", "runtime_max": 40})
     _, response = run_real(real, output, payload, condition_notice_enabled=True)
     data = response.json()
-    assert response.status_code == 200 and data["messageCode"] == TV_RUNTIME  # 제목 제외는 풀렸고 TV 시간이 남음
-    assert "excludeTitles" not in data["interpretation"]["filters"]
-    assert "filters.excludeTitles" not in data["interpretation"]["conditionSources"]
+    # 풀겠다고 한 기존 제목은 되살아나지 않고, 새로 말한 제목은 조건 종류가 사라지지 않게 일부가 남는다
+    assert response.status_code == 200 and data["messageCode"] == EXCLUDE
+    titles = data["interpretation"]["filters"]["excludeTitles"]
+    assert "기존작" not in titles and titles and set(titles) <= set(new)
 
 
 def test_oversized_reference_titles_do_not_end_in_502(real):  # noqa: F811
@@ -1031,7 +1035,8 @@ def test_oversized_reference_titles_do_not_end_in_502(real):  # noqa: F811
     output = model_output(intent="refine", exclude_titles=["나"], reference_titles=new)
     _, response = run_real(real, output, payload, condition_notice_enabled=True)
     data = response.json()
-    assert response.status_code == 200 and "referenceTitles" not in data["interpretation"]["filters"]
+    assert response.status_code == 200 and data["messageCode"] == REFERENCE  # 조건 종류는 남기고 줄인다
+    assert 0 < len(data["interpretation"]["filters"]["referenceTitles"]) < len(new)
 
 
 def test_recommend_word_with_a_free_suffix_is_not_a_continuation(real):  # noqa: F811
@@ -1039,3 +1044,62 @@ def test_recommend_word_with_a_free_suffix_is_not_a_continuation(real):  # noqa:
         real, clarify_output(), follow_up(EXCLUDE, query="다시 추천받기"), condition_notice_enabled=True
     )
     assert response.json()["responseType"] == "CLARIFY"
+
+
+# 마지막 점검(aaf1970) 반영: 부정 재시작, 별개의 부정 요청, 크기 보정이 조건을 없애지 않음 ---------------------
+
+
+def test_negated_restart_keeps_the_saved_conditions(real):  # noqa: F811
+    output = model_output(intent="refine", filters={"media": "tv"})
+    payload = follow_both("새로 시작하지 말고 지금 조건 그대로 추천해 줘")
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == EXCLUDE  # 이전 제목 제외와 시간이 복원된다
+    assert (
+        data["interpretation"]["filters"]["excludeTitles"] == ["나"]
+        and data["interpretation"]["filters"]["runtimeMax"] == 40
+    )
+
+
+def test_separate_negated_request_does_not_cancel_an_earlier_release(real):  # noqa: F811
+    query = "그 조건은 빼고 공포는 추천하지 말아줘"
+    output = model_output(intent="refine", filters={"media": "tv", "runtime_max": 40})
+    _, response = run_real(real, output, follow_both(query), condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == TV_RUNTIME and "excludeTitles" not in data["interpretation"]["filters"]
+
+
+def test_clarify_with_release_and_a_separate_negation_still_continues(real):  # noqa: F811
+    query = "그 조건은 빼고 공포는 추천하지 말아줘"
+    _, response = run_real(real, clarify_output(), follow_both(query), condition_notice_enabled=True)
+    assert response.json()["responseType"] != "CLARIFY"
+
+
+def test_size_fix_never_removes_a_whole_condition_kind(real):  # noqa: F811
+    # 새로 말한 제외 제목 한 편이 혼자 상한을 넘으면 조건을 조용히 없애지 않고 오류로 끝낸다(검색으로 넘기지 않는다)
+    huge = ["가" * 40000]
+    previous = interpretation(filters={"excludeTitles": ["기존작"], "media": "tv", "runtimeMax": 40})
+    payload = body(
+        query="기존 제목 제외는 빼고 이걸 제외해 줘",
+        previousInterpretation=previous,
+        previousConditionNoticeCode=EXCLUDE,
+    )
+    output = model_output(intent="refine", exclude_titles=huge, filters={"media": "tv", "runtime_max": 40})
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    assert response.status_code == 502
+
+
+def test_size_fix_keeps_supported_people_instead_of_dropping_them(real):  # noqa: F811
+    previous = interpretation(filters={"referenceTitles": ["기준"], "people": ["배우 가"]})
+    new_titles = [f"{n:02d}" + "나" * 598 for n in range(60)]
+    payload = body(
+        query="더 비슷한 작품도 찾아줘", previousInterpretation=previous, previousConditionNoticeCode=REFERENCE
+    )
+    output = model_output(intent="refine", reference_titles=["기준", *new_titles], people=["배우 가", "배우 새"])
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert response.status_code == 200 and data["messageCode"] == REFERENCE
+    assert data["interpretation"]["filters"]["people"] == [
+        "배우 가",
+        "배우 새",
+    ]  # 새 인물은 크기 보정에 휘말리지 않는다
