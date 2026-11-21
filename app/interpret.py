@@ -347,6 +347,21 @@ def released_types(request: RagRequest) -> set[str]:
 
 
 PEOPLE_WORDS = re.compile(r"인물|배우|감독|출연")
+# 직전 안내를 그대로 이어가는 짧은 응답("응", "다른 3편 추천해 줘"). 전체가 이런 문장일 때만 이어가기로 본다.
+# 목록 밖의 문장은 이어가기로 보지 않는다(틀리면 되묻기가 나가므로 조건을 임의로 풀지는 않는다).
+CONTINUATION = re.compile(
+    r"(응|네|예|넵|넹|ㅇㅇ|그래|그래요|좋아|좋아요|좋습니다|맞아|맞아요|오케이|ok|okay"
+    r"|(다른|다시|또)\s*(\S+\s*)?([0-9]+\s*편\s*)?(추천|골라|찾아|보여)\S*(\s*(줘|주세요))?)"
+    r"[\s.!~]*",
+    re.IGNORECASE,
+)
+TITLE_LIST_MAX = 100  # 계약 Names의 상한(app/schemas.py)과 같다
+
+
+def continues_notice(request: RagRequest) -> bool:
+    """현재 문장이 직전 안내를 이어가는가: 짧은 동의·재요청이거나, 풀겠다고 분명히 말한 경우."""
+    query = unicodedata.normalize("NFKC", request.query or "").strip()
+    return bool(CONTINUATION.fullmatch(query)) or bool(released_types(request) or released_people(request))
 
 
 def released_people(request: RagRequest) -> bool:
@@ -380,9 +395,12 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
             held[key] = before[key]
         elif key in before and isinstance(before[key], list):
             # 모델이 목록의 일부만 돌려줘도 저장된 값은 풀겠다는 말이 없으면 유지한다(새로 말한 값은 더한다)
-            held[key] = list(dict.fromkeys([*before[key], *held[key]]))
+            # 저장된 값을 앞에 두고 상한까지만 둔다(상한을 넘기면 502가 되므로 새 값부터 자른다)
+            held[key] = list(dict.fromkeys([*before[key], *held[key]]))[:TITLE_LIST_MAX]
     # 지원 조건인 인물은 풀겠다는 말이 없으면 모델이 빠뜨려도 유지한다(5.1절: 지원 조건은 기존 규칙대로 유지)
-    if "people" in before and "people" not in held and not (released_people(request)):
+    if released_people(request):
+        held.pop("people", None)  # 풀겠다고 분명히 말했으면 모델이 남겼어도 지운다
+    elif "people" in before and "people" not in held:
         held["people"] = before["people"]
     times = {camel: before.get(camel, effective.get(public)) for camel, public in RUNTIME_PAIRS}
     if before.get("media") == "tv" and any(value is not None for value in times.values()):
@@ -495,9 +513,15 @@ async def interpret(
     raw, metrics = await generate_json(app, settings, SYSTEM, user_input(request, labels), RESPONSE_SCHEMA, deadline)
     intent, filters, semantic, question = clean(raw, zero_runtime_keys(request))
     previous = request.previousInterpretation
-    if request.previousConditionNoticeCode is not None and previous is not None and intent == "clarify":
-        # 직전이 미지원 조건 안내였는데 모델이 되묻기로 답했다. 조건 변경 없는 후속("응")으로 보고 이전 조건을
-        # 유지한 refine으로 처리한다(공통 스키마 5.1절). 조건은 임의로 풀지 않는다.
+    if (
+        request.previousConditionNoticeCode is not None
+        and previous is not None
+        and intent == "clarify"
+        and continues_notice(request)
+    ):
+        # 직전이 미지원 조건 안내였고 현재 문장이 그 안내를 이어간다("응", "다른 3편 추천해 줘", 풀겠다는 말).
+        # 모델이 되묻기로 답해도 이전 조건을 유지한 refine으로 처리한다(공통 스키마 5.1절 140행).
+        # 안내를 이어가지 않는 새 문장은 기존 되묻기 분기를 그대로 따른다.
         intent, filters, semantic = "refine", previous.filters.model_dump(exclude_unset=True), previous.semanticQuery
     if intent in ("recommend", "refine"):
         filters = hold_unsupported(request, filters)

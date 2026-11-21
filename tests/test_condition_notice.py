@@ -821,3 +821,51 @@ def test_people_condition_is_kept_unless_released(real):  # noqa: F811
     _, response = run_real(real, lost_everything_output(), freed, condition_notice_enabled=True)
     data = response.json()
     assert data["messageCode"] == EXCLUDE and "people" not in data["interpretation"]["filters"]
+
+
+# 되묻기 분기는 안내를 이어갈 때만 바꾼다 / 인물 해제 / 목록 상한 (PR 점검 반영) -------------------------
+
+
+def clarify_output():
+    return model_output(intent="clarify", semantic_query="", clarify_question="어떤 분위기세요?")
+
+
+@pytest.mark.parametrize("query", ["응", "네", "좋아요", "다른 3편 추천해 줘", "다시 추천해 줘", "오케이!"])
+def test_continuing_sentence_after_notice_repeats_the_notice_even_if_model_clarifies(real, query):  # noqa: F811
+    _, response = run_real(real, clarify_output(), follow_up(EXCLUDE, query=query), condition_notice_enabled=True)
+    assert response.json()["messageCode"] == EXCLUDE
+
+
+@pytest.mark.parametrize("query", ["제목 제외는 빼줘", "그 조건은 빼줘"])
+def test_release_sentence_after_notice_is_also_a_continuation(real, query):  # noqa: F811
+    _, response = run_real(real, clarify_output(), follow_up(EXCLUDE, query=query), condition_notice_enabled=True)
+    assert response.status_code == 503  # 풀린 뒤 미지원 조건이 없어 검색 단계로 간다
+
+
+@pytest.mark.parametrize(
+    "query", ["새 추천으로 시작할게. 아직 원하는 조건은 없어.", "음...", "뭐가 좋을까?", "다른 얘기 좀 해도 돼?"]
+)
+def test_new_sentence_that_needs_a_question_still_gets_clarify(real, query):  # noqa: F811
+    _, response = run_real(real, clarify_output(), follow_up(EXCLUDE, query=query), condition_notice_enabled=True)
+    data = response.json()
+    assert data["responseType"] == "CLARIFY" and data["notice"] == "어떤 분위기세요?"
+
+
+def test_released_people_is_removed_even_if_the_model_kept_it(real):  # noqa: F811
+    previous = interpretation(filters={"excludeTitles": ["나"], "people": ["배우 가"]})
+    payload = body(query="배우 조건은 빼줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+    output = model_output(intent="refine", exclude_titles=["나"], people=["배우 가"])
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == EXCLUDE and "people" not in data["interpretation"]["filters"]
+
+
+def test_saved_titles_at_the_limit_plus_a_new_one_do_not_break_the_response(real):  # noqa: F811
+    saved = [f"작품{n:03d}" for n in range(100)]
+    previous = interpretation(filters={"excludeTitles": saved})
+    payload = body(query="하나 더 빼고 추천해 줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+    output = model_output(intent="refine", exclude_titles=["새작품"])
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert response.status_code == 200 and data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["excludeTitles"] == saved  # 저장된 값은 버리지 않는다
