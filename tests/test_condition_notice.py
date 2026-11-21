@@ -600,8 +600,8 @@ def test_follow_up_without_release_words_holds_conditions_the_model_dropped(real
     assert data["interpretation"]["filters"] == previous_for(code)["filters"]
 
 
-def test_hold_keeps_new_supported_conditions(real):  # noqa: F811
-    output = model_output(intent="refine", filters={"genres_any": ["코미디"]})
+def test_new_supported_condition_stays_with_the_held_notice(real):  # noqa: F811
+    output = model_output(intent="refine", exclude_titles=["나"], filters={"genres_any": ["코미디"]})
     _, response = run_real(real, output, follow_up(EXCLUDE, query="코미디로 추천해 줘"), condition_notice_enabled=True)
     data = response.json()
     assert data["messageCode"] == EXCLUDE and data["interpretation"]["filters"]["genresAny"]
@@ -718,15 +718,7 @@ def test_that_condition_releases_only_the_announced_type(real):  # noqa: F811
     assert data["interpretation"]["filters"]["runtimeMax"] == 40
 
 
-@pytest.mark.parametrize(
-    "query",
-    [
-        "무서운 장면 없이 추천해 줘",  # 해제 동사처럼 보여도 조건을 가리키지 않는다
-        "그 조건은 빼지 말고 다른 3편 추천해 줘",  # 부정
-        "어느 걸 빼야 할지 모르겠어",  # 대상 불분명
-        "응",
-    ],
-)
+@pytest.mark.parametrize("query", ["어느 걸 빼야 할지 모르겠어", "응"])
 def test_unclear_release_keeps_everything(real, query):  # noqa: F811
     data = outcome(real, query).json()
     assert data["messageCode"] == EXCLUDE
@@ -734,27 +726,34 @@ def test_unclear_release_keeps_everything(real, query):  # noqa: F811
     assert data["interpretation"]["filters"]["runtimeMax"] == 40
 
 
-def test_named_type_is_released_even_if_it_is_not_the_announced_one(real):  # noqa: F811
-    data = outcome(real, "TV 시간은 빼줘").json()
-    assert data["messageCode"] == EXCLUDE  # 제목 제외는 남아 있다
-    assert "runtimeMax" not in data["interpretation"]["filters"]
+@pytest.mark.parametrize("query", ["무서운 장면 없이 추천해 줘", "그 조건은 빼지 말고 다른 3편 추천해 줘"])
+def test_sentences_that_are_not_a_release_follow_the_model_output(real, query):  # noqa: F811
+    # 실제 모델은 이런 문장에서 이전 조건을 유지했다. 코드는 모델 출력을 그대로 따른다
+    output = model_output(
+        intent="refine", exclude_titles=["나"], filters={"media": "tv", "runtime_max": 40, "genres_none": ["공포"]}
+    )
+    data = outcome(real, query, output).json()
+    assert data["messageCode"] == EXCLUDE and data["interpretation"]["filters"]["runtimeMax"] == 40
 
 
-def test_released_type_is_removed_even_if_the_model_kept_it(real):  # noqa: F811
-    output = model_output(intent="refine", exclude_titles=["나"], filters={"media": "tv", "runtime_max": 40})
-    data = outcome(real, "제목 제외는 빼줘", output).json()
-    assert data["messageCode"] == TV_RUNTIME and "excludeTitles" not in data["interpretation"]["filters"]
+def test_named_type_release_follows_the_model_output(real):  # noqa: F811
+    # 실제 모델 20건 중 "TV 시간은 빼줘"는 시간만 풀고 제목 제외는 유지했다. 종류를 직접 말하면 코드는 덮지 않는다
+    output = model_output(intent="refine", exclude_titles=["나"], filters={"media": "tv"})
+    data = outcome(real, "TV 시간은 빼줘", output).json()
+    assert data["messageCode"] == EXCLUDE and "runtimeMax" not in data["interpretation"]["filters"]
+
+
+def test_compound_sentence_keeps_what_the_model_kept(real):  # noqa: F811
+    # 실제 모델 20건 중 "시간 제한은 유지하고 제목 제외만 빼줘": 모델이 정확했다. 낱말로 덮으면 시간까지 풀린다
+    output = model_output(intent="refine", filters={"media": "tv", "runtime_max": 40})
+    data = outcome(real, "시간 제한은 유지하고 제목 제외만 빼줘", output).json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+    assert "excludeTitles" not in data["interpretation"]["filters"]
 
 
 def test_both_named_types_released_goes_on_to_search_stage(real):  # noqa: F811
     assert outcome(real, "제목 제외랑 시간 제한 둘 다 빼줘").status_code == 503
-
-
-def test_switching_tv_to_movie_keeps_the_time_bound(real):  # noqa: F811
-    output = model_output(intent="refine", filters={"media": "movie"}, exclude_titles=["나"])
-    data = outcome(real, "영화로 바꿔줘", output).json()
-    assert data["interpretation"]["filters"]["media"] == "movie"
-    assert data["interpretation"]["filters"]["runtimeMax"] == 40
 
 
 @pytest.mark.parametrize(
@@ -812,13 +811,18 @@ def test_new_title_is_added_to_the_saved_list(real):  # noqa: F811
     assert response.json()["interpretation"]["filters"]["excludeTitles"] == ["가", "다"]
 
 
-def test_people_condition_is_kept_unless_released(real):  # noqa: F811
+def test_people_condition_is_held_on_a_plain_continuation(real):  # noqa: F811
     previous = interpretation(filters={"excludeTitles": ["나"], "people": ["배우 가"]})
     kept = body(query="응", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
     _, response = run_real(real, lost_everything_output(), kept, condition_notice_enabled=True)
     assert response.json()["interpretation"]["filters"]["people"] == ["배우 가"]
+
+
+def test_people_release_follows_the_model_output(real):  # noqa: F811
+    previous = interpretation(filters={"excludeTitles": ["나"], "people": ["배우 가"]})
     freed = body(query="배우 조건은 빼줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
-    _, response = run_real(real, lost_everything_output(), freed, condition_notice_enabled=True)
+    output = model_output(intent="refine", exclude_titles=["나"])  # 모델이 인물만 풀었다
+    _, response = run_real(real, output, freed, condition_notice_enabled=True)
     data = response.json()
     assert data["messageCode"] == EXCLUDE and "people" not in data["interpretation"]["filters"]
 
@@ -849,15 +853,6 @@ def test_new_sentence_that_needs_a_question_still_gets_clarify(real, query):  # 
     _, response = run_real(real, clarify_output(), follow_up(EXCLUDE, query=query), condition_notice_enabled=True)
     data = response.json()
     assert data["responseType"] == "CLARIFY" and data["notice"] == "어떤 분위기세요?"
-
-
-def test_released_people_is_removed_even_if_the_model_kept_it(real):  # noqa: F811
-    previous = interpretation(filters={"excludeTitles": ["나"], "people": ["배우 가"]})
-    payload = body(query="배우 조건은 빼줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
-    output = model_output(intent="refine", exclude_titles=["나"], people=["배우 가"])
-    _, response = run_real(real, output, payload, condition_notice_enabled=True)
-    data = response.json()
-    assert data["messageCode"] == EXCLUDE and "people" not in data["interpretation"]["filters"]
 
 
 def test_saved_titles_at_the_limit_plus_a_new_one_do_not_break_the_response(real):  # noqa: F811
@@ -928,16 +923,6 @@ def test_partial_people_release_is_left_to_the_model(real):  # noqa: F811
         real, output, people_payload("인물 조건에서 배우 가만 지워줘"), condition_notice_enabled=True
     )
     assert response.json()["interpretation"]["filters"]["people"] == ["배우 나"]
-
-
-def test_release_removes_only_previous_values_and_keeps_new_ones(real):  # noqa: F811
-    output = people_output(filters={"media": "tv", "runtime_max": 40})
-    output["people"] = ["배우 가", "배우 나", "배우 다"]
-    _, response = run_real(
-        real, output, people_payload("기존 배우 조건은 빼고 배우 다 출연작으로 바꿔줘"), condition_notice_enabled=True
-    )
-    # 문장에 "배우 조건 + 해제"가 있어도 새로 말한 배우 다는 남는다
-    assert response.json()["interpretation"]["filters"]["people"] == ["배우 다"]
 
 
 def test_released_people_names_are_removed_from_the_search_sentence(real):  # noqa: F811
@@ -1050,15 +1035,14 @@ def test_recommend_word_with_a_free_suffix_is_not_a_continuation(real):  # noqa:
 
 
 def test_negated_restart_keeps_the_saved_conditions(real):  # noqa: F811
-    output = model_output(intent="refine", filters={"media": "tv"})
+    # 실제 모델은 이 문장에서 모든 조건을 유지했다
+    output = model_output(intent="refine", exclude_titles=["나"], filters={"media": "tv", "runtime_max": 40})
     payload = follow_both("새로 시작하지 말고 지금 조건 그대로 추천해 줘")
     _, response = run_real(real, output, payload, condition_notice_enabled=True)
     data = response.json()
-    assert data["messageCode"] == EXCLUDE  # 이전 제목 제외와 시간이 복원된다
-    assert (
-        data["interpretation"]["filters"]["excludeTitles"] == ["나"]
-        and data["interpretation"]["filters"]["runtimeMax"] == 40
-    )
+    assert data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["나"]
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
 
 
 def test_separate_negated_request_does_not_cancel_an_earlier_release(real):  # noqa: F811
@@ -1118,10 +1102,11 @@ def test_other_negation_does_not_hide_a_real_restart(real, query):  # noqa: F811
 @pytest.mark.parametrize(
     "query", ["새로 시작할 필요는 없어. 지금 조건 그대로 추천해 줘", "새로 시작하지 말고 그대로 추천해 줘"]
 )
-def test_negation_attached_to_restart_keeps_the_saved_conditions(real, query):  # noqa: F811
-    output = model_output(intent="refine", filters={"media": "tv"})
-    _, response = run_real(real, output, follow_both(query), condition_notice_enabled=True)
-    assert response.json()["messageCode"] == EXCLUDE
+def test_negation_attached_to_restart_is_not_a_restart(query):
+    from app.interpret import restarts
+
+    assert not restarts(request(query=query))
+    assert restarts(request(query="새로 시작할게. 공포는 추천하지 말아줘"))
 
 
 def test_clarify_continuation_keeps_what_the_model_already_extracted(real):  # noqa: F811
@@ -1164,3 +1149,58 @@ def test_size_fix_picks_by_the_size_of_the_new_values_not_the_whole_list(real): 
     _, response = run_real(real, output, payload, condition_notice_enabled=True)
     data = response.json()
     assert response.status_code == 200 and "짧은 새 배우" in data["interpretation"]["filters"]["people"]
+
+
+# 실제 모델 20건 기반: 코드가 개입하는 곳과 모델을 따르는 곳 --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("query", "mode"),
+    [
+        ("응", "hold"),
+        ("다른 3편 추천해 줘", "hold"),
+        ("아무 조건이나 하나 빼줘", "hold"),  # 해제 대상이 불분명
+        ("그 조건은 빼줘", "type"),
+        ("제목 제외는 빼줘", "model"),  # 종류를 직접 말함
+        ("시간 제한은 유지하고 제목 제외만 빼줘", "model"),  # 복합 문장은 모델이 정확했다
+        ("배우 조건은 빼줘", "model"),
+        ("시리즈 단위로 추천해 줘", "model"),
+        ("무서운 장면 없이 추천해 줘", "model"),
+        ("새로 시작할게. 조건은 다 빼줘", "model"),  # 재시작
+    ],
+)
+def test_follow_up_mode(query, mode):
+    from app.interpret import follow_up_mode
+
+    req = request(query=query, previousInterpretation=both_conditions(), previousConditionNoticeCode=EXCLUDE)
+    assert follow_up_mode(req) == mode
+
+
+def test_no_code_means_the_model_output_is_always_followed():
+    from app.interpret import follow_up_mode
+
+    assert follow_up_mode(request(query="응", previousInterpretation=both_conditions())) == "model"
+
+
+def test_user_follows_the_episode_notice_and_it_does_not_repeat(real):  # noqa: F811
+    # 실제 모델: "시리즈 단위로"에서 회차 지정을 풀고 시리즈로 바꿨다. 안내문이 시킨 말이니 안내가 반복되면 안 된다
+    output = model_output(intent="refine", filters={"media": "series"})
+    _, response = run_real(
+        real, output, follow_up(EPISODE, query="시리즈 단위로 추천해 줘"), condition_notice_enabled=True
+    )
+    assert response.status_code == 503  # 미지원 조건이 없어 검색 단계로 간다
+
+
+def test_that_condition_fixes_a_model_that_released_the_wrong_type(real):  # noqa: F811
+    # 실제 모델: "그 조건은 빼줘"에서 제목 제외는 남기고 시간을 풀었다(반대). 코드가 직전 안내 종류(제목 제외)만 푼다
+    output = model_output(intent="refine", exclude_titles=["나"], filters={"media": "tv"})
+    data = outcome(real, "그 조건은 빼줘", output).json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert "excludeTitles" not in data["interpretation"]["filters"]
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+
+
+def test_named_release_after_clarify_is_applied_by_the_code(real):  # noqa: F811
+    # 되묻기에서는 모델이 상태를 내지 않으므로 종류를 직접 말한 해제는 코드가 반영한다(시간은 유지)
+    data = outcome(real, "제목 제외는 빼줘", clarify_output()).json()
+    assert data["messageCode"] == TV_RUNTIME and "excludeTitles" not in data["interpretation"]["filters"]

@@ -346,7 +346,6 @@ def released_types(request: RagRequest) -> set[str]:
     return {code} if DEMONSTRATIVE.search(query) else set()
 
 
-PEOPLE_WORDS = re.compile(r"인물|배우|감독|출연")
 # 직전 안내를 그대로 이어가는 짧은 응답("응", "다른 3편 추천해 줘"). 전체가 이런 문장일 때만 이어가기로 본다.
 # 임의의 낱말이 끼는 자리는 두지 않는다(예: "다시 드라마 추천해 줘"는 새 조건이다). 목록 밖은 이어가기가 아니다.
 CONTINUATION = re.compile(
@@ -358,7 +357,7 @@ CONTINUATION = re.compile(
 )
 # "없이"는 "무서운 장면 없이"처럼 조건 해제가 아닌 새 조건에도 쓰여 이어가기 판단에서는 해제어로 보지 않는다
 RELEASE_STRICT = re.compile(r"빼|해제|취소|풀어|풀고|지워|지우|무시|상관\s*없|필요\s*없")
-NEGATED_REQUEST = re.compile(r"지\s*마|지\s*말|하지\s*않|안\s*할")
+PEOPLE_WORDS = re.compile(r"인물|배우|감독|출연")
 RESTART = re.compile(r"처음부터|새로\s*(시작|추천)|새\s*추천|초기화|리셋|처음으로")
 TITLE_LIST_MAX = 100  # 계약 Names의 상한(app/schemas.py)과 같다
 
@@ -377,52 +376,63 @@ def restarts(request: RagRequest) -> bool:
 
 
 def continues_notice(request: RagRequest) -> bool:
-    """현재 문장이 직전 안내를 이어가는가.
+    """현재 문장이 직전 안내를 이어가는가: 짧은 동의·재요청이거나 풀겠다는 말이다(대상이 불분명해도).
 
-    다시 시작하겠다는 말이면 아니다. 짧은 동의·재요청이면 맞고, 풀겠다는 말이면(대상이 불분명해도) 맞다.
-    대상이 불분명한 해제는 조건을 유지하고 고정 안내를 한다(공통 스키마 5.1절 159행).
+    다시 시작하겠다는 말이면 아니다. 대상이 불분명한 해제는 조건을 유지하고 고정 안내를 한다(5.1절 159행).
     """
     query = unicodedata.normalize("NFKC", request.query or "").strip()
     if restarts(request):
         return False
+    return bool(CONTINUATION.fullmatch(query)) or bool(
+        RELEASE_STRICT.search(query) and not NEGATED_RELEASE.search(query)
+    )
+
+
+def follow_up_mode(request: RagRequest) -> str:
+    """직전 안내를 이어받는 요청에서 코드가 얼마나 개입하는가.
+
+    실제 모델 20건 확인 결과(모델은 이어가기를 안정적으로 하고, 종류를 직접 말한 해제도 정확했다)에 따라, 코드는
+    모델이 확실히 틀리기 쉬운 곳에만 개입한다.
+    - "hold": 짧은 동의·재요청이거나 해제 대상이 불분명한 해제. 이전 미지원 조건을 모두 유지한다.
+    - "type": "그 조건은 빼줘"처럼 대상을 말하지 않은 해제. 직전 안내 코드의 종류만 풀고 나머지는 유지한다.
+    - "model": 그 밖의 문장(종류를 직접 말한 해제 포함)과 재시작. 모델 출력을 그대로 따른다.
+    """
+    query = unicodedata.normalize("NFKC", request.query or "").strip()
+    if request.previousConditionNoticeCode is None or restarts(request):
+        return "model"
     if CONTINUATION.fullmatch(query):
-        return True
-    return bool(
-        released_types(request)
-        or released_people(request)
-        or (RELEASE_STRICT.search(query) and not NEGATED_RELEASE.search(query))
-    )
+        return "hold"
+    if RELEASE_STRICT.search(query) and not NEGATED_RELEASE.search(query):
+        if PEOPLE_WORDS.search(query) or any(pattern.search(query) for pattern in TYPE_WORDS.values()):
+            return "model"  # 종류(또는 인물 조건)를 직접 말했다: 모델이 그 범위를 정확히 풀었다(복합 문장 포함)
+        return "type" if DEMONSTRATIVE.search(query) else "hold"
+    return "model"
 
 
-KEEP_WORDS = re.compile(r"그대로|유지|두고|놔두|\S만\s|\S만$")
-
-
-def released_people(request: RagRequest) -> bool:
-    """인물 조건 전체를 풀겠다고 분명히 말했는가: 해제 동사 + 인물 낱말이고, 다른 조건 종류나 일부 값("가만")·유지
-    표현이 섞이지 않은 단순한 문장일 때만이다(복합 문장은 풀지 않고 유지한다)."""
-    query = request.query or ""
-    return bool(
-        RELEASE_VERB.search(query)
-        and PEOPLE_WORDS.search(query)
-        and not NEGATED_RELEASE.search(query)
-        and not KEEP_WORDS.search(query)
-        and not any(pattern.search(query) for pattern in TYPE_WORDS.values())
-    )
+def drop_released_kinds(request: RagRequest, filters: dict) -> dict:
+    """문장이 직접 말하거나 "그 조건"으로 가리킨 미지원 조건의 종류를 지운다(되묻기를 이어갈 때만 쓴다)."""
+    kinds = released_types(request)
+    keys = {
+        "EPISODE_TARGET_UNSUPPORTED": ("scopeNote",),
+        "REFERENCE_TITLE_UNSUPPORTED": ("referenceTitles",),
+        "EXCLUDE_TITLE_UNSUPPORTED": ("excludeTitles",),
+        "TV_RUNTIME_UNSUPPORTED": tuple(camel for camel, _ in RUNTIME_PAIRS),
+    }
+    return {k: v for k, v in filters.items() if not any(k in keys[kind] for kind in kinds)}
 
 
 def hold_unsupported(request: RagRequest, filters: dict) -> dict:
-    """직전 안내를 이어받는 요청의 미지원 조건을 코드가 정한다(공통 스키마 5.1절).
+    """직전 안내를 이어받는 요청의 미지원 조건을 코드가 바로잡는다(공통 스키마 5.1절, `follow_up_mode` 참고).
 
-    이전 미지원 조건은 풀겠다고 분명히 말한 종류만 빼고 모두 유지한다. 모델이 빠뜨렸으면 되돌리고, 풀기로 한 종류는
-    모델이 남겼어도 지운다. 이번 요청에서 새로 말한 조건은 모델 출력을 따른다. 코드가 없으면 아무것도 하지 않는다.
+    "hold"에서는 이전 미지원 조건을 모두 유지하고(모델이 빠뜨렸으면 되돌린다), "type"에서는 직전 안내 종류만 풀고
+    나머지를 유지한다. 새로 말한 값은 풀지 않는다. "model"과 코드가 없는 요청은 모델 출력을 그대로 둔다.
     매체를 드라마·예능으로 바꾸면 시간 조건은 쓰지 않으므로 되돌리지 않고(정책), 영화로 바꾸면 시간은 영화에도 적용된다.
     """
     previous = request.previousInterpretation
-    if request.previousConditionNoticeCode is None or previous is None:
+    mode = follow_up_mode(request)
+    if previous is None or mode == "model":
         return filters
-    if restarts(request):
-        return filters  # 처음부터 다시 시작하겠다는 말이면 이전 조건을 되돌리지 않는다
-    released = released_types(request)
+    released = {request.previousConditionNoticeCode} if mode == "type" else set()
     before = previous.filters.model_dump(exclude_unset=True)
     effective = previous.effectiveConditions.model_dump(exclude_unset=True)
     held = dict(filters)
@@ -443,15 +453,8 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
             # 모델이 목록의 일부만 돌려줘도 저장된 값은 풀겠다는 말이 없으면 유지한다(새로 말한 값은 더한다)
             # 저장된 값을 앞에 두고 상한까지만 둔다(상한을 넘기면 502가 되므로 새 값부터 자른다)
             held[key] = list(dict.fromkeys([*before[key], *held[key]]))[:TITLE_LIST_MAX]
-    # 지원 조건인 인물은 풀겠다는 말이 없으면 모델이 빠뜨려도 유지한다(5.1절: 지원 조건은 기존 규칙대로 유지)
-    if released_people(request):
-        # 풀겠다고 분명히 말했으면 이전 인물은 모델이 남겼어도 지우고, 이번에 새로 말한 인물은 유지한다
-        fresh = [v for v in held.get("people", []) if v not in before.get("people", [])]
-        if fresh:
-            held["people"] = fresh
-        else:
-            held.pop("people", None)
-    elif "people" in before and "people" not in held:
+    # 지원 조건인 인물은 이어가기에서 모델이 빠뜨렸으면 되돌린다(5.1절: 지원 조건은 기존 규칙대로 유지)
+    if "people" in before and "people" not in held:
         held["people"] = before["people"]
     times = {camel: before.get(camel, effective.get(public)) for camel, public in RUNTIME_PAIRS}
     if before.get("media") == "tv" and any(value is not None for value in times.values()):
@@ -616,9 +619,11 @@ async def interpret(
         saved = previous.filters.model_dump(exclude_unset=True)
         intent, filters, semantic = (
             "refine",
-            {**saved, **filters},
+            {**saved, **filters},  # 모델이 뽑은 현재 조건이 우선
             previous.semanticQuery,
-        )  # 모델이 뽑은 현재 조건이 우선
+        )
+        # 되묻기에서는 모델이 상태를 내지 않았으므로, 종류를 직접 말한 해제는 코드가 반영한다
+        filters = drop_released_kinds(request, filters)
     if intent in ("recommend", "refine"):
         filters = hold_unsupported(request, filters)
     released = released_titles(request, filters)
