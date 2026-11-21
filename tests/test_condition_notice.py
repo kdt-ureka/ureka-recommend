@@ -1164,6 +1164,8 @@ def test_size_fix_picks_by_the_size_of_the_new_values_not_the_whole_list(real): 
         ("제목 제외는 빼줘", "model"),  # 종류를 직접 말함
         ("시간 제한은 유지하고 제목 제외만 빼줘", "model"),  # 복합 문장은 모델이 정확했다
         ("배우 조건은 빼줘", "model"),
+        ("그 조건은 빼고 배우 가 출연작 추천해 줘", "type"),  # 새 조건을 더해도 직전 안내 종류만 푼다
+        ("그 조건은 빼지 말고 다른 3편 추천해 줘", "hold"),  # 풀지 말라고 분명히 말했다
         ("시리즈 단위로 추천해 줘", "model"),
         ("무서운 장면 없이 추천해 줘", "model"),
         ("새로 시작할게. 조건은 다 빼줘", "model"),  # 재시작
@@ -1204,3 +1206,37 @@ def test_named_release_after_clarify_is_applied_by_the_code(real):  # noqa: F811
     # 되묻기에서는 모델이 상태를 내지 않으므로 종류를 직접 말한 해제는 코드가 반영한다(시간은 유지)
     data = outcome(real, "제목 제외는 빼줘", clarify_output()).json()
     assert data["messageCode"] == TV_RUNTIME and "excludeTitles" not in data["interpretation"]["filters"]
+
+
+# 10차 점검 반영: 새 조건을 더한 "그 조건", 부정 해제, 되묻기의 복합 문장·새 값 ----------------------------------
+
+
+def test_that_condition_with_a_new_person_still_releases_only_the_announced_type(real):  # noqa: F811
+    # 모델이 제목 제외를 남기고 시간을 풀었어도(반대), 새 인물을 더한 문장에서 직전 안내 종류만 푼다
+    output = model_output(intent="refine", exclude_titles=["나"], people=["배우 가"], filters={"media": "tv"})
+    data = outcome(real, "그 조건은 빼고 배우 가 출연작 추천해 줘", output).json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert "excludeTitles" not in data["interpretation"]["filters"]
+    assert data["interpretation"]["filters"]["people"] == ["배우 가"]
+
+
+def test_negated_release_keeps_the_conditions_even_if_the_model_lost_them(real):  # noqa: F811
+    data = outcome(real, "그 조건은 빼지 말고 다른 3편 추천해 줘").json()  # 모델이 모든 조건을 빠뜨린 출력
+    assert data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["나"]
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+
+
+def test_compound_sentence_after_clarify_is_not_released_by_the_code(real):  # noqa: F811
+    # 되묻기에서는 모델이 상태를 내지 않는다. 종류가 둘 섞인 문장은 코드가 범위를 모르므로 풀지 않는다
+    data = outcome(real, "시간 제한은 유지하고 제목 제외만 빼줘", clarify_output()).json()
+    assert data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["나"]
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+
+
+def test_new_title_survives_a_released_type_after_clarify(real):  # noqa: F811
+    output = model_output(intent="clarify", semantic_query="", clarify_question="무엇을요?", exclude_titles=["새작품"])
+    data = outcome(real, "기존 제목 제외는 빼고 새작품을 제외해 줘", output).json()
+    assert data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["새작품"]

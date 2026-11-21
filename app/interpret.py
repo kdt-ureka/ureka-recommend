@@ -402,23 +402,41 @@ def follow_up_mode(request: RagRequest) -> str:
         return "model"
     if CONTINUATION.fullmatch(query):
         return "hold"
-    if RELEASE_STRICT.search(query) and not NEGATED_RELEASE.search(query):
-        if PEOPLE_WORDS.search(query) or any(pattern.search(query) for pattern in TYPE_WORDS.values()):
-            return "model"  # 종류(또는 인물 조건)를 직접 말했다: 모델이 그 범위를 정확히 풀었다(복합 문장 포함)
-        return "type" if DEMONSTRATIVE.search(query) else "hold"
+    if RELEASE_VERB.search(query) and NEGATED_RELEASE.search(query):
+        return "hold"  # "빼지 말고"처럼 풀지 말라고 분명히 말했다: 이전 조건을 유지한다
+    if RELEASE_STRICT.search(query):
+        if any(pattern.search(query) for pattern in TYPE_WORDS.values()):
+            return "model"  # 종류를 직접 말했다: 모델이 그 범위를 정확히 풀었다(복합 문장 포함)
+        if DEMONSTRATIVE.search(query):
+            return "type"  # "그 조건은 빼줘": 같은 문장에 새 조건(배우 등)을 더해도 직전 안내 종류만 푼다
+        return "model" if PEOPLE_WORDS.search(query) else "hold"  # 인물 조건 해제는 모델이 정확했다
     return "model"
 
 
-def drop_released_kinds(request: RagRequest, filters: dict) -> dict:
-    """문장이 직접 말하거나 "그 조건"으로 가리킨 미지원 조건의 종류를 지운다(되묻기를 이어갈 때만 쓴다)."""
+def drop_released_kinds(request: RagRequest, filters: dict, saved: dict) -> dict:
+    """문장이 직접 말하거나 "그 조건"으로 가리킨 미지원 조건 한 종류를 지운다(되묻기를 이어갈 때만 쓴다).
+
+    종류가 둘 이상 섞인 복합 문장은 코드가 범위를 알 수 없으므로 풀지 않는다(조건을 임의로 풀지 않는다).
+    목록은 이전 값만 지우고, 이번에 새로 말한 값은 남긴다.
+    """
     kinds = released_types(request)
+    if len(kinds) != 1:
+        return filters
     keys = {
         "EPISODE_TARGET_UNSUPPORTED": ("scopeNote",),
         "REFERENCE_TITLE_UNSUPPORTED": ("referenceTitles",),
         "EXCLUDE_TITLE_UNSUPPORTED": ("excludeTitles",),
         "TV_RUNTIME_UNSUPPORTED": tuple(camel for camel, _ in RUNTIME_PAIRS),
-    }
-    return {k: v for k, v in filters.items() if not any(k in keys[kind] for kind in kinds)}
+    }[next(iter(kinds))]
+    kept = dict(filters)
+    for key in keys:
+        if isinstance(kept.get(key), list):
+            fresh = [value for value in kept[key] if value not in saved.get(key, [])]
+            if fresh:
+                kept[key] = fresh
+                continue
+        kept.pop(key, None)
+    return kept
 
 
 def hold_unsupported(request: RagRequest, filters: dict) -> dict:
@@ -623,7 +641,7 @@ async def interpret(
             previous.semanticQuery,
         )
         # 되묻기에서는 모델이 상태를 내지 않았으므로, 종류를 직접 말한 해제는 코드가 반영한다
-        filters = drop_released_kinds(request, filters)
+        filters = drop_released_kinds(request, filters, saved)
     if intent in ("recommend", "refine"):
         filters = hold_unsupported(request, filters)
     released = released_titles(request, filters)
