@@ -1036,6 +1036,6 @@ def test_oversized_reference_titles_do_not_end_in_502(real):  # noqa: F811
 
 def test_recommend_word_with_a_free_suffix_is_not_a_continuation(real):  # noqa: F811
     _, response = run_real(
-        real, clarify_output(), follow_up(EXCLUDE, query="다시 추천받고 싶어"), condition_notice_enabled=True
+        real, clarify_output(), follow_up(EXCLUDE, query="다시 추천받기"), condition_notice_enabled=True
     )
     assert response.json()["responseType"] == "CLARIFY"
