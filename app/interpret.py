@@ -217,11 +217,13 @@ def _shape_ok(raw: dict, source: dict) -> bool:
     )
 
 
-def clean(raw: dict) -> tuple[str, dict, str, str]:
+def clean(raw: dict, zero_ok: frozenset[str] = frozenset()) -> tuple[str, dict, str, str]:
     """(intent, 계약 Filters, semanticQuery, clarify_question).
 
     intent가 목록 밖이거나 필수 필드가 없거나 자료형이 다르면 형식 오류(502).
     형식이 맞는 값이 허용 범위 밖이면 그 조건만 버린다.
+    0은 모델이 "없음"을 0으로 내는 일이 있어 버리지만, 이전 상태·화면 선택에 같은 0이 있어 그대로 이어받은
+    러닝타임 경계(`zero_ok`)는 유효한 값(공통 스키마 2절)이므로 보존한다.
     """
     intent = raw.get("intent")
     source = raw.get("filters")
@@ -242,7 +244,7 @@ def clean(raw: dict) -> tuple[str, dict, str, str]:
     this_year = datetime.now(UTC).year
     for key in INT_FIELDS:
         value = source.get(key)
-        if type(value) is not int or value <= 0:
+        if type(value) is not int or value < 0 or (value == 0 and key not in zero_ok):
             continue
         if key.startswith("runtime") and value > 600:
             continue
@@ -283,6 +285,50 @@ def clean(raw: dict) -> tuple[str, dict, str, str]:
     return intent, filters, semantic, question
 
 
+def zero_runtime_keys(request: RagRequest) -> frozenset[str]:
+    """이전 상태·화면 선택·최종 수정에 0으로 들어 있는 러닝타임 경계(모델이 그대로 이어받을 수 있는 값)."""
+    previous = request.previousInterpretation
+    layers = [
+        request.conditions.model_dump(exclude_unset=True),
+        request.finalOverrides.model_dump(exclude_unset=True),
+        previous.effectiveConditions.model_dump(exclude_unset=True) if previous else {},
+    ]
+    keys = {
+        snake
+        for snake, public in (("runtime_min", "minRuntimeMinutes"), ("runtime_max", "maxRuntimeMinutes"))
+        if any(layer.get(public) == 0 for layer in layers)
+    }
+    if previous is not None:
+        data = previous.filters.model_dump(exclude_unset=True)
+        keys |= {
+            snake
+            for snake, camel in (("runtime_min", "runtimeMin"), ("runtime_max", "runtimeMax"))
+            if data.get(camel) == 0
+        }
+    return frozenset(keys)
+
+
+def released_titles(request: RagRequest, filters: dict) -> list[str]:
+    """직전 안내를 받은 뒤 이번 해석에서 빠진 기준 작품·제외 작품 제목(해제된 조건)."""
+    previous = request.previousInterpretation
+    if request.previousConditionNoticeCode is None or previous is None:
+        return []
+    data = previous.filters.model_dump(exclude_unset=True)
+    return [
+        title
+        for key in ("referenceTitles", "excludeTitles")
+        for title in data.get(key, [])
+        if title not in filters.get(key, [])
+    ]
+
+
+def strip_titles(semantic: str, titles: list[str]) -> str:
+    """해제한 조건의 제목이 이전 의미 검색 문장에 남아 조건이 되살아나지 않게, 같은 표현만 지운다."""
+    for title in sorted(set(titles), key=len, reverse=True):
+        semantic = semantic.replace(title, " ")
+    return " ".join(semantic.split())
+
+
 def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict, dict, list[dict]]:
     """(filters, effectiveConditions, conditionSources, ignoredConditions)
 
@@ -320,6 +366,9 @@ def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict
         ]
     )
     previous_filters = previous.filters.model_dump(exclude_unset=True) if previous else {}
+    # 직전에 TV(media=tv)로 시간 조건이 남아 있었다면, 드라마·예능으로 바꾼 뒤 정책이 지운 시간도 기록한다
+    # (모델은 규칙 13에 따라 시간을 비워 낸다). 그래야 정책 안내를 붙일 수 있다.
+    was_tv = previous_filters.get("media") == "tv"
     for key, value in filters.items():
         same = intent == "refine" and previous_filters.get(key) == value
         sources[f"filters.{key}"] = "PREVIOUS_INTERPRETATION" if same else "CURRENT_TEXT"
@@ -335,11 +384,11 @@ def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict
         # "적용하지 못한 조건"으로 기록해 안내할 수 있게 한다(docs#48 4절).
         chosen = {**screen, **request.finalOverrides.model_dump(exclude_unset=True)}
         for camel, public in (("runtimeMin", "minRuntimeMinutes"), ("runtimeMax", "maxRuntimeMinutes")):
-            if camel in filters:
-                filters.pop(camel)
+            if camel in filters or (was_tv and camel in previous_filters):
+                filters.pop(camel, None)
                 sources.pop(f"filters.{camel}", None)
                 ignored.append({"field": f"filters.{camel}", "reason": "TV_RUNTIME_UNAVAILABLE"})
-            if public in effective or public in chosen:
+            if public in effective or public in chosen or (was_tv and public in previous_effective):
                 effective.pop(public, None)
                 sources.pop(f"effectiveConditions.{public}", None)
                 ignored.append({"field": f"effectiveConditions.{public}", "reason": "TV_RUNTIME_UNAVAILABLE"})
@@ -350,7 +399,13 @@ async def interpret(
     app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime
 ) -> Interpreted:
     raw, metrics = await generate_json(app, settings, SYSTEM, user_input(request, labels), RESPONSE_SCHEMA, deadline)
-    intent, filters, semantic, question = clean(raw)
+    intent, filters, semantic, question = clean(raw, zero_runtime_keys(request))
+    previous = request.previousInterpretation
+    if request.previousConditionNoticeCode is not None and previous is not None and intent == "clarify":
+        # 직전이 미지원 조건 안내였는데 모델이 되묻기로 답했다. 조건 변경 없는 후속("응")으로 보고 이전 조건을
+        # 유지한 refine으로 처리한다(공통 스키마 5.1절). 조건은 임의로 풀지 않는다.
+        intent, filters, semantic = "refine", previous.filters.model_dump(exclude_unset=True), previous.semanticQuery
+    semantic = strip_titles(semantic, released_titles(request, filters))
     if intent in ("recommend", "refine") and not semantic:
         semantic = request.query or ""
     filters, effective, sources, ignored = combine(request, intent, filters)

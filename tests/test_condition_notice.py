@@ -17,6 +17,7 @@ from tests.test_interpret import (  # noqa: F401  (real은 pytest fixture)
     model_output,
     post,
     real,
+    request,
 )
 from tests.test_rag_api import body, client, interpretation, ok  # noqa: F401
 from tests.test_rag_api import post as mock_post
@@ -220,6 +221,8 @@ def with_metadata(**changes):
         with_metadata(promptVersions={"interpret": "v", "generate": "g", "backfill": None}),
         with_metadata(execution={"search": {"attempts": 1}}),
         with_metadata(execution={"generate": {"attempts": 1}}),
+        with_metadata(execution={}),  # 실행한 interpret를 기록해야 한다
+        notice_response(messageCode=None, interpretation=interpretation()),  # 조건도 코드도 없음
     ],
 )
 def test_invalid_notice_response_is_rejected(data):
@@ -483,3 +486,97 @@ def test_mock_follow_up_repeats_the_notice_for_a_valid_code(client, code):  # no
 
 def test_condition_notice_module_exports_priority():
     assert condition_notice.PRIORITY == tuple(CODES)
+
+
+# 코드가 있는 후속 요청의 보강 ---------------------------------------------------------------------
+
+
+def test_openapi_does_not_advertise_null_for_the_code_field():
+    schema = RagRequest.model_json_schema()["properties"]["previousConditionNoticeCode"]
+    # 명시 null은 허용하지 않는다: 타입은 문자열 enum뿐이고 null 가지(anyOf)가 없다
+    assert schema["type"] == "string" and "anyOf" not in schema and None not in schema["enum"]
+
+
+def test_mock_notice_records_interpret_execution(client):  # noqa: F811
+    data = ok(client, body(query="[mock:notice] 비슷한 영화"))
+    assert set(data["metadata"]["execution"]) == {"interpret"}
+
+
+@pytest.mark.parametrize("code", CODES)
+def test_clarify_after_notice_keeps_previous_conditions_and_repeats_notice(real, code):  # noqa: F811
+    # 직전이 안내였는데 모델이 되묻기로 답해도 조건을 풀지 않고 같은 안내를 한다
+    output = model_output(intent="clarify", semantic_query="", clarify_question="무엇을요?")
+    fakes, response = run_real(real, output, follow_up(code), condition_notice_enabled=True)
+    data = response.json()
+    RagResponse.model_validate(data)
+    assert data["responseType"] == "CONDITION_NOTICE" and data["messageCode"] == code
+    assert data["interpretation"]["filters"] == previous_for(code)["filters"]
+    assert data["interpretation"]["intent"] == "refine"
+
+
+def test_clarify_after_notice_still_clarifies_when_only_the_code_is_missing(real):  # noqa: F811
+    output = model_output(intent="clarify", semantic_query="", clarify_question="무엇을요?")
+    payload = body(query="응", previousInterpretation=previous_for(REFERENCE))
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    assert response.json()["responseType"] == "CLARIFY"
+
+
+def test_released_title_is_removed_from_previous_semantic_query(real):  # noqa: F811
+    previous = interpretation(
+        filters={"excludeTitles": ["기생충"], "media": "tv", "runtimeMax": 40},
+        semanticQuery="기생충 빼고 잔잔한 드라마",
+    )
+    payload = body(query="제목 제외는 빼줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+    output = model_output(
+        intent="refine", semantic_query="기생충 빼고 잔잔한 드라마", filters={"media": "tv", "runtime_max": 40}
+    )
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert "기생충" not in data["interpretation"]["semanticQuery"]
+    assert "잔잔한 드라마" in data["interpretation"]["semanticQuery"]
+
+
+def test_kept_title_stays_in_semantic_query(real):  # noqa: F811
+    previous = interpretation(filters={"excludeTitles": ["기생충"]}, semanticQuery="기생충 빼고 잔잔한 드라마")
+    payload = body(query="응", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+    output = model_output(intent="refine", semantic_query="기생충 빼고 잔잔한 드라마", exclude_titles=["기생충"])
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    assert "기생충" in response.json()["interpretation"]["semanticQuery"]
+
+
+@pytest.mark.parametrize(
+    ("key", "camel", "public"),
+    [("runtime_min", "runtimeMin", "minRuntimeMinutes"), ("runtime_max", "runtimeMax", "maxRuntimeMinutes")],
+)
+def test_zero_runtime_boundary_survives_a_follow_up(real, key, camel, public):  # noqa: F811
+    previous = interpretation(filters={"media": "tv", camel: 0})
+    previous["effectiveConditions"] = {public: 0}
+    payload = body(query="응", previousInterpretation=previous, previousConditionNoticeCode=TV_RUNTIME)
+    output = model_output(intent="refine", filters={"media": "tv", key: 0})
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert data["interpretation"]["effectiveConditions"] == {public: 0}
+
+
+def test_zero_from_the_model_alone_is_still_dropped(real):  # noqa: F811
+    # 모델이 "없음"을 0으로 내는 일이 있어, 이어받은 값이 아니면 0을 조건으로 보지 않는다
+    output = model_output(filters={"media": "tv", "runtime_min": 0})
+    _, response = run_real(real, output, body(), condition_notice_enabled=True)
+    assert response.status_code == 503
+
+
+def test_media_switch_records_the_time_condition_removed_by_policy():
+    previous = Interpretation.model_validate(
+        interpretation(filters={"media": "tv", "runtimeMax": 40}, effectiveConditions={"maxRuntimeMinutes": 40})
+    )
+    req = request(
+        previousInterpretation=previous.model_dump(exclude_unset=True), previousConditionNoticeCode=TV_RUNTIME
+    )
+    from app.interpret import combine
+
+    filters, effective, sources, ignored = combine(req, "refine", {"media": "series"})
+    assert filters == {"media": "series"} and effective == {}
+    assert {item["field"] for item in ignored} == {"filters.runtimeMax", "effectiveConditions.maxRuntimeMinutes"}
+    assert not any("untime" in key for key in sources)

@@ -122,7 +122,8 @@ def respond(settings: Settings, request: RagRequest) -> dict:
             "aiGenerated": False,
             "shortage": False,
             "interpretation": state,
-            "metadata": _metadata(0, searched=False),
+            # 안내 응답은 실행한 interpret만 기록한다(공통 스키마 5절). 모의는 외부 호출이 없어 시도 0회다.
+            "metadata": {**_metadata(0, searched=False), "execution": {"interpret": {"attempts": 0}}},
         }
     if name == "clarify":
         return {

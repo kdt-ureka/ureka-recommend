@@ -169,7 +169,8 @@ class RagRequest(BaseModel):
     previousInterpretation: Interpretation | None
     # 선택 필드: 직전 응답이 미지원 조건 안내였을 때만 chat이 보내는 안내 코드(공통 스키마 2절, 5.1절).
     # 생략은 허용하고 명시 null은 허용하지 않는다.
-    previousConditionNoticeCode: condition_notice.Code | None = None
+    # 생략하면 기본값(null)이 들어가지만 명시 null은 타입 검사에서 거절한다(OpenAPI에도 null을 싣지 않는다).
+    previousConditionNoticeCode: condition_notice.Code = None  # type: ignore[assignment]
     excludedContentIds: list[str] = Field(max_length=EXCLUSION_MAX)
     # 선택 필드(docs#55): 시청 이력으로 조건부 제외할 작품. 생략하면 빈 배열이다.
     watchedContentIds: list[str] = Field(default_factory=list, max_length=EXCLUSION_MAX)
@@ -220,8 +221,7 @@ class RagRequest(BaseModel):
         """코드가 있으면 저장된 이전 해석과 맞아야 한다. 해석만으로 안내 여부를 추정하지는 않는다."""
         previous = self.previousInterpretation
         if (
-            self.previousConditionNoticeCode is None
-            or self.requestKind == "GENRE"
+            self.requestKind == "GENRE"
             or previous is None
             or previous.intent not in {"recommend", "refine"}
             or condition_notice.first_code(previous) != self.previousConditionNoticeCode
@@ -327,8 +327,9 @@ class RagResponse(StrictModel):
                 intent not in {"recommend", "refine"}
                 or self.notice is not None
                 or self.aiGenerated
+                or self.messageCode not in condition_notice.PRIORITY
                 or self.messageCode != condition_notice.first_code(self.interpretation)
-                or not set(self.metadata.execution) <= {"interpret"}
+                or set(self.metadata.execution) != {"interpret"}
             ):
                 raise ValueError("Invalid condition notice")
             return self
