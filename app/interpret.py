@@ -352,10 +352,13 @@ PEOPLE_WORDS = re.compile(r"인물|배우|감독|출연")
 CONTINUATION = re.compile(
     r"(응|네|예|넵|넹|ㅇㅇ|그래|그래요|좋아|좋아요|좋습니다|맞아|맞아요|오케이|ok|okay"
     r"|(네|응|예),?\s*그렇게\s*(해\s*줘|해\s*주세요|할게|해요)"
-    r"|(다른\s*(작품|거|것)?|다시|또)\s*((한|두|세|네|[0-9]+)\s*편\s*)?(추천|골라|찾아|보여)\S*(\s*(줘|주세요))?)"
+    r"|(다른\s*(작품|거|것)?|다시|또)\s*((한|두|세|네|[0-9]+)\s*편\s*)?(추천|골라|찾아|보여)(\s*해)?(\s*(줘|주세요|요))?)"
     r"[\s.!~]*",
     re.IGNORECASE,
 )
+# "없이"는 "무서운 장면 없이"처럼 조건 해제가 아닌 새 조건에도 쓰여 이어가기 판단에서는 해제어로 보지 않는다
+RELEASE_STRICT = re.compile(r"빼|해제|취소|풀어|풀고|지워|지우|무시|상관\s*없|필요\s*없")
+NEGATED_REQUEST = re.compile(r"지\s*마|지\s*말|하지\s*않|안\s*할")
 RESTART = re.compile(r"처음부터|새로\s*(시작|추천)|새\s*추천|초기화|리셋|처음으로")
 TITLE_LIST_MAX = 100  # 계약 Names의 상한(app/schemas.py)과 같다
 
@@ -367,11 +370,15 @@ def continues_notice(request: RagRequest) -> bool:
     대상이 불분명한 해제는 조건을 유지하고 고정 안내를 한다(공통 스키마 5.1절 159행).
     """
     query = unicodedata.normalize("NFKC", request.query or "").strip()
-    if RESTART.search(query):
+    if RESTART.search(query) or NEGATED_REQUEST.search(query):
         return False
     if CONTINUATION.fullmatch(query):
         return True
-    return bool(RELEASE_VERB.search(query) and not NEGATED_RELEASE.search(query))
+    return bool(
+        released_types(request)
+        or released_people(request)
+        or (RELEASE_STRICT.search(query) and not NEGATED_RELEASE.search(query))
+    )
 
 
 KEEP_WORDS = re.compile(r"그대로|유지|두고|놔두|\S만\s|\S만$")
@@ -400,6 +407,8 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
     previous = request.previousInterpretation
     if request.previousConditionNoticeCode is None or previous is None:
         return filters
+    if RESTART.search(unicodedata.normalize("NFKC", request.query or "")):
+        return filters  # 처음부터 다시 시작하겠다는 말이면 이전 조건을 되돌리지 않는다
     released = released_types(request)
     before = previous.filters.model_dump(exclude_unset=True)
     effective = previous.effectiveConditions.model_dump(exclude_unset=True)
@@ -410,11 +419,7 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
         ("EXCLUDE_TITLE_UNSUPPORTED", "excludeTitles"),
     ):
         if kind in released:
-            fresh = (
-                [v for v in held.get(key, []) if v not in before.get(key, [])]
-                if isinstance(before.get(key), list)
-                else []
-            )
+            fresh = [v for v in held.get(key, []) if v not in before.get(key, [])] if key != "scopeNote" else []
             if fresh:
                 held[key] = fresh  # 이번에 새로 말한 값은 풀지 않는다
             else:
@@ -546,14 +551,23 @@ def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict
 
 
 def _shrink_to_saved(interpretation: dict, request: RagRequest) -> bool:
-    """직전 안내를 이어받아 합친 목록이 너무 크면 저장된 값만 남긴다. 그래도 맞지 않으면 False."""
+    """직전 안내를 이어받아 합친 목록이 너무 크면 이번에 새로 더한 값만 버린다. 그래도 맞지 않으면 False.
+
+    풀겠다고 한 값은 되살리지 않는다. 남는 값이 없으면 그 조건과 출처를 함께 없앤다.
+    """
     previous = request.previousInterpretation
     if request.previousConditionNoticeCode is None or previous is None:
         return False
     before = previous.filters.model_dump(exclude_unset=True)
+    filters, sources = interpretation["filters"], interpretation["conditionSources"]
     for key in ("referenceTitles", "excludeTitles", "people"):
-        if key in interpretation["filters"] and key in before:
-            interpretation["filters"][key] = before[key]
+        if key in filters:
+            kept = [value for value in filters[key] if value in before.get(key, [])]
+            if kept:
+                filters[key] = kept
+            else:
+                filters.pop(key)
+                sources.pop(f"filters.{key}", None)
     try:
         Interpretation.model_validate(interpretation)
     except ValueError:

@@ -976,3 +976,66 @@ def test_restart_with_release_words_is_not_a_continuation(real):  # noqa: F811
     query = "처음부터 다시 시작할게. 조건은 다 빼줘"
     _, response = run_real(real, clarify_output(), follow_up(EXCLUDE, query=query), condition_notice_enabled=True)
     assert response.json()["responseType"] == "CLARIFY"
+
+
+# 마지막 점검 반영: 이어가기 오인, 재시작, 새 기준 작품, 크기 보정이 해제를 되돌리지 않음 ---------------------
+
+
+@pytest.mark.parametrize("query", ["무서운 장면 없이 추천해 줘", "다시 추천하지마", "다시 추천 안 할래"])
+def test_new_condition_or_refusal_is_not_a_continuation(real, query):  # noqa: F811
+    _, response = run_real(real, clarify_output(), follow_up(EXCLUDE, query=query), condition_notice_enabled=True)
+    assert response.json()["responseType"] == "CLARIFY"
+
+
+def test_restart_with_a_new_request_does_not_bring_back_old_conditions(real):  # noqa: F811
+    output = model_output(intent="recommend", semantic_query="잔잔한 영화")
+    payload = follow_up(EXCLUDE, query="새로 시작할게. 이번엔 잔잔한 영화 추천해 줘")
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    assert response.status_code == 503  # 이전 제목 제외·시간이 되살아나지 않아 안내 없이 검색 단계로 간다
+
+
+def test_new_reference_title_survives_a_release_of_another_condition(real):  # noqa: F811
+    previous = interpretation(filters={"media": "tv", "runtimeMax": 40})
+    payload = body(
+        query="시간 제한 없이 새 작품과 비슷한 영화를 추천해 줘",
+        previousInterpretation=previous,
+        previousConditionNoticeCode=TV_RUNTIME,
+    )
+    output = model_output(intent="refine", reference_titles=["새 작품"], filters={"media": "movie"})
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == REFERENCE
+    assert data["interpretation"]["filters"]["referenceTitles"] == ["새 작품"]
+
+
+def test_size_fix_does_not_bring_back_a_released_title(real):  # noqa: F811
+    saved = ["기존작"]
+    new = [f"{n:02d}" + "나" * 598 for n in range(60)]  # 새 값만으로 32KiB를 넘는다
+    previous = interpretation(filters={"excludeTitles": saved, "media": "tv", "runtimeMax": 40})
+    payload = body(
+        query="기존 제목 제외는 빼고 다음 작품들을 새로 제외해 줘",
+        previousInterpretation=previous,
+        previousConditionNoticeCode=EXCLUDE,
+    )
+    output = model_output(intent="refine", exclude_titles=new, filters={"media": "tv", "runtime_max": 40})
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert response.status_code == 200 and data["messageCode"] == TV_RUNTIME  # 제목 제외는 풀렸고 TV 시간이 남음
+    assert "excludeTitles" not in data["interpretation"]["filters"]
+    assert "filters.excludeTitles" not in data["interpretation"]["conditionSources"]
+
+
+def test_oversized_reference_titles_do_not_end_in_502(real):  # noqa: F811
+    new = [f"{n:02d}" + "나" * 598 for n in range(60)]
+    payload = follow_up(EXCLUDE, query="비슷한 작품도 찾아줘")
+    output = model_output(intent="refine", exclude_titles=["나"], reference_titles=new)
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert response.status_code == 200 and "referenceTitles" not in data["interpretation"]["filters"]
+
+
+def test_recommend_word_with_a_free_suffix_is_not_a_continuation(real):  # noqa: F811
+    _, response = run_real(
+        real, clarify_output(), follow_up(EXCLUDE, query="다시 추천받고 싶어"), condition_notice_enabled=True
+    )
+    assert response.json()["responseType"] == "CLARIFY"
