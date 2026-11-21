@@ -1103,3 +1103,64 @@ def test_size_fix_keeps_supported_people_instead_of_dropping_them(real):  # noqa
         "배우 가",
         "배우 새",
     ]  # 새 인물은 크기 보정에 휘말리지 않는다
+
+
+# 9차 점검 반영: 재시작 부정은 표현에 붙은 것만, 되묻기에서도 현재 조건 유지, 크기 보정의 위치·대상 -------------
+
+
+@pytest.mark.parametrize("query", ["새로 시작할게. 공포는 추천하지 말아줘", "처음부터 다시 할게. 공포는 빼고"])
+def test_other_negation_does_not_hide_a_real_restart(real, query):  # noqa: F811
+    output = model_output(intent="recommend", semantic_query="잔잔한 영화")
+    _, response = run_real(real, output, follow_both(query), condition_notice_enabled=True)
+    assert response.status_code == 503  # 이전 제목 제외·시간이 되살아나지 않는다
+
+
+@pytest.mark.parametrize(
+    "query", ["새로 시작할 필요는 없어. 지금 조건 그대로 추천해 줘", "새로 시작하지 말고 그대로 추천해 줘"]
+)
+def test_negation_attached_to_restart_keeps_the_saved_conditions(real, query):  # noqa: F811
+    output = model_output(intent="refine", filters={"media": "tv"})
+    _, response = run_real(real, output, follow_both(query), condition_notice_enabled=True)
+    assert response.json()["messageCode"] == EXCLUDE
+
+
+def test_clarify_continuation_keeps_what_the_model_already_extracted(real):  # noqa: F811
+    output = model_output(
+        intent="clarify", semantic_query="", clarify_question="무엇을요?", filters={"genres_none": ["공포"]}
+    )
+    query = "그 조건은 빼고 공포는 추천하지 말아줘"
+    _, response = run_real(real, output, follow_both(query), condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == TV_RUNTIME and data["interpretation"]["filters"]["genresNone"]
+
+
+def long_names(prefix, count, chars):
+    return [f"{prefix}{n:02d}" + "가" * chars for n in range(count)]
+
+
+@pytest.mark.parametrize("new_first", [True, False])
+def test_size_fix_trims_the_condition_that_caused_the_overflow(real, new_first):  # noqa: F811
+    # 저장된 인물(작음)에 짧은 새 인물을 더했고, 초과는 새 기준 작품이 일으켰다. 새 인물이 목록 어디에 있어도 남는다
+    saved = long_names("저장", 40, 100)
+    previous = interpretation(filters={"referenceTitles": ["기준"], "people": saved})
+    payload = body(query="더 찾아줘", previousInterpretation=previous, previousConditionNoticeCode=REFERENCE)
+    people = ["짧은 새 배우", *saved] if new_first else [*saved, "짧은 새 배우"]
+    output = model_output(intent="refine", reference_titles=["기준", *long_names("기준새", 30, 300)], people=people)
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert response.status_code == 200 and data["messageCode"] == REFERENCE
+    assert "짧은 새 배우" in data["interpretation"]["filters"]["people"]
+    assert len(data["interpretation"]["filters"]["referenceTitles"]) < 31  # 초과를 부른 기준 작품만 줄었다
+
+
+def test_size_fix_picks_by_the_size_of_the_new_values_not_the_whole_list(real):  # noqa: F811
+    # 저장된 인물 목록이 더 크지만, 초과를 일으킨 것은 새 기준 작품이다. 인물의 새 값은 건드리지 않는다
+    saved = long_names("저장", 80, 100)
+    previous = interpretation(filters={"referenceTitles": ["기준"], "people": saved})
+    payload = body(query="더 찾아줘", previousInterpretation=previous, previousConditionNoticeCode=REFERENCE)
+    output = model_output(
+        intent="refine", reference_titles=["기준", *long_names("기준새", 10, 300)], people=[*saved, "짧은 새 배우"]
+    )
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert response.status_code == 200 and "짧은 새 배우" in data["interpretation"]["filters"]["people"]

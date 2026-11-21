@@ -363,10 +363,17 @@ RESTART = re.compile(r"처음부터|새로\s*(시작|추천)|새\s*추천|초기
 TITLE_LIST_MAX = 100  # 계약 Names의 상한(app/schemas.py)과 같다
 
 
+# 재시작 표현 바로 뒤에 붙은 부정("새로 시작하지 말고", "새로 시작할 필요는 없어"). 다른 대상의 부정은 해당하지 않는다
+RESTART_NEGATED = re.compile(
+    r"(새로\s*시작|새\s*추천|처음부터|초기화|리셋|처음으로)\S{0,4}\s*"
+    r"(하지\s*(마|말)|지\s*(마|말)|할\s*필요(는|가)?\s*없|필요(는|가)?\s*없|않|안\s*해도|말고)"
+)
+
+
 def restarts(request: RagRequest) -> bool:
-    """처음부터 다시 시작하겠다는 실제 요청인가("새로 시작하지 말고"처럼 부정된 말은 아니다)."""
+    """처음부터 다시 시작하겠다는 실제 요청인가("새로 시작하지 말고"처럼 그 표현이 부정된 말은 아니다)."""
     query = unicodedata.normalize("NFKC", request.query or "")
-    return bool(RESTART.search(query) and not NEGATED_REQUEST.search(query))
+    return bool(RESTART.search(query) and not RESTART_NEGATED.search(query))
 
 
 def continues_notice(request: RagRequest) -> bool:
@@ -568,6 +575,10 @@ def _shrink_to_saved(interpretation: dict, request: RagRequest) -> bool:
     before = previous.filters.model_dump(exclude_unset=True)
     filters = interpretation["filters"]
     keys = [key for key in ("referenceTitles", "excludeTitles", "people") if key in filters]
+
+    def new_indexes(key: str) -> list[int]:
+        return [n for n, value in enumerate(filters[key]) if value not in before.get(key, [])]
+
     for _ in range(sum(len(filters[key]) for key in keys) + 1):
         try:
             Interpretation.model_validate(interpretation)
@@ -575,11 +586,15 @@ def _shrink_to_saved(interpretation: dict, request: RagRequest) -> bool:
             pass
         else:
             return True
-        trimmable = [key for key in keys if len(filters[key]) > 1 and filters[key][-1] not in before.get(key, [])]
+        # 새 값이 있고 줄여도 값이 하나는 남는 조건 중에서, 새 값의 크기가 가장 큰 조건의 마지막 새 값을 뺀다
+        trimmable = {key: new_indexes(key) for key in keys if len(filters[key]) > 1 and new_indexes(key)}
         if not trimmable:
             return False
-        biggest = max(trimmable, key=lambda key: len(json.dumps(filters[key], ensure_ascii=False)))
-        filters[biggest].pop()
+        biggest = max(
+            trimmable,
+            key=lambda key: sum(len(json.dumps(filters[key][n], ensure_ascii=False)) for n in trimmable[key]),
+        )
+        filters[biggest].pop(trimmable[biggest][-1])
     return False
 
 
@@ -598,7 +613,12 @@ async def interpret(
         # 직전이 미지원 조건 안내였고 현재 문장이 그 안내를 이어간다("응", "다른 3편 추천해 줘", 풀겠다는 말).
         # 모델이 되묻기로 답해도 이전 조건을 유지한 refine으로 처리한다(공통 스키마 5.1절 140행).
         # 안내를 이어가지 않는 새 문장은 기존 되묻기 분기를 그대로 따른다.
-        intent, filters, semantic = "refine", previous.filters.model_dump(exclude_unset=True), previous.semanticQuery
+        saved = previous.filters.model_dump(exclude_unset=True)
+        intent, filters, semantic = (
+            "refine",
+            {**saved, **filters},
+            previous.semanticQuery,
+        )  # 모델이 뽑은 현재 조건이 우선
     if intent in ("recommend", "refine"):
         filters = hold_unsupported(request, filters)
     released = released_titles(request, filters)
