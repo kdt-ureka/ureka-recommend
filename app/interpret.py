@@ -6,6 +6,7 @@
 """
 
 import json
+import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -46,6 +47,7 @@ CAMEL = {
     "release_year_max": "releaseYearMax",
 }
 TV_MEDIA = ("series", "variety")
+DEFAULT_SEMANTIC = "선택한 조건에 맞는 작품"
 
 
 def _strings() -> dict:
@@ -305,27 +307,62 @@ def zero_runtime_keys(request: RagRequest) -> frozenset[str]:
             for snake, camel in (("runtime_min", "runtimeMin"), ("runtime_max", "runtimeMax"))
             if data.get(camel) == 0
         }
+    if ZERO_MINUTES.search(request.query or ""):
+        keys |= {"runtime_min", "runtime_max"}  # 사용자가 문장에 0분을 직접 썼다
     return frozenset(keys)
 
 
+# 사용자가 조건을 빼겠다고 말했다는 표현. 이런 표현이 없는 후속 요청은 조건 변경이 없는 것으로 본다.
+RELEASE_CUE = re.compile(r"빼|말고|없이|해제|취소|풀어|지워|무시|상관\s*없|필요\s*없|안\s*해도")
+ZERO_MINUTES = re.compile(r"(?<![0-9])0\s*분")
+HANGUL_WORD = "0-9A-Za-z가-힣"
+PARTICLES = "은는이가을를도만의에서로와과랑"
+RUNTIME_PAIRS = (("runtimeMin", "minRuntimeMinutes"), ("runtimeMax", "maxRuntimeMinutes"))
+
+
+def hold_unsupported(request: RagRequest, filters: dict) -> dict:
+    """직전 안내를 이어받는 요청에서, 풀겠다는 말이 없는데 모델이 빠뜨린 미지원 조건을 이전 값으로 되돌린다.
+
+    공통 스키마 5.1절: 조건 변경이 없는 후속 요청은 이전 조건을 유지하고, 명시한 조건만 제거한다. 코드가 없으면
+    아무것도 하지 않는다. 매체를 드라마·예능이나 영화로 바꾼 경우는 사용자가 바꾼 것이므로 시간 조건을 되돌리지 않는다.
+    """
+    previous = request.previousInterpretation
+    if request.previousConditionNoticeCode is None or previous is None or RELEASE_CUE.search(request.query or ""):
+        return filters
+    before = previous.filters.model_dump(exclude_unset=True)
+    effective = previous.effectiveConditions.model_dump(exclude_unset=True)
+    held = dict(filters)
+    for key in ("scopeNote", "referenceTitles", "excludeTitles"):
+        if key in before and key not in held:
+            held[key] = before[key]
+    if before.get("media") == "tv" and held.get("media") in (None, "tv"):
+        times = {camel: before.get(camel, effective.get(public)) for camel, public in RUNTIME_PAIRS}
+        if any(value is not None for value in times.values()):
+            held["media"] = "tv"
+            for camel, value in times.items():
+                if value is not None and camel not in held:
+                    held[camel] = value
+    return held
+
+
 def released_titles(request: RagRequest, filters: dict) -> list[str]:
-    """직전 안내를 받은 뒤 이번 해석에서 빠진 기준 작품·제외 작품 제목(해제된 조건)."""
+    """직전 안내를 받은 뒤 이번 해석에서 기준 작품·제외 작품 어느 쪽에도 남지 않은 제목(해제된 조건)."""
     previous = request.previousInterpretation
     if request.previousConditionNoticeCode is None or previous is None:
         return []
     data = previous.filters.model_dump(exclude_unset=True)
-    return [
-        title
-        for key in ("referenceTitles", "excludeTitles")
-        for title in data.get(key, [])
-        if title not in filters.get(key, [])
-    ]
+    kept = {title for key in ("referenceTitles", "excludeTitles") for title in filters.get(key, [])}
+    return [title for key in ("referenceTitles", "excludeTitles") for title in data.get(key, []) if title not in kept]
 
 
 def strip_titles(semantic: str, titles: list[str]) -> str:
-    """해제한 조건의 제목이 이전 의미 검색 문장에 남아 조건이 되살아나지 않게, 같은 표현만 지운다."""
+    """해제한 조건의 제목이 이전 의미 검색 문장에 남아 조건이 되살아나지 않게, 같은 표현만 지운다.
+
+    더 긴 낱말의 일부(예: 제목 "봄"과 "봄날")는 지우지 않는다. 제목 뒤의 조사는 함께 지운다.
+    """
     for title in sorted(set(titles), key=len, reverse=True):
-        semantic = semantic.replace(title, " ")
+        pattern = rf"(?<![{HANGUL_WORD}]){re.escape(title)}[{PARTICLES}]*(?![{HANGUL_WORD}])"
+        semantic = re.sub(pattern, " ", semantic)
     return " ".join(semantic.split())
 
 
@@ -368,7 +405,7 @@ def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict
     previous_filters = previous.filters.model_dump(exclude_unset=True) if previous else {}
     # 직전에 TV(media=tv)로 시간 조건이 남아 있었다면, 드라마·예능으로 바꾼 뒤 정책이 지운 시간도 기록한다
     # (모델은 규칙 13에 따라 시간을 비워 낸다). 그래야 정책 안내를 붙일 수 있다.
-    was_tv = previous_filters.get("media") == "tv"
+    was_tv = previous_filters.get("media") == "tv" and request.previousConditionNoticeCode == "TV_RUNTIME_UNSUPPORTED"
     for key, value in filters.items():
         same = intent == "refine" and previous_filters.get(key) == value
         sources[f"filters.{key}"] = "PREVIOUS_INTERPRETATION" if same else "CURRENT_TEXT"
@@ -405,9 +442,14 @@ async def interpret(
         # 직전이 미지원 조건 안내였는데 모델이 되묻기로 답했다. 조건 변경 없는 후속("응")으로 보고 이전 조건을
         # 유지한 refine으로 처리한다(공통 스키마 5.1절). 조건은 임의로 풀지 않는다.
         intent, filters, semantic = "refine", previous.filters.model_dump(exclude_unset=True), previous.semanticQuery
-    semantic = strip_titles(semantic, released_titles(request, filters))
+    if intent in ("recommend", "refine"):
+        filters = hold_unsupported(request, filters)
+    released = released_titles(request, filters)
+    semantic = strip_titles(semantic, released)
     if intent in ("recommend", "refine") and not semantic:
-        semantic = request.query or ""
+        # 해제한 조건 표현이 다시 들어가지 않게, 이어받는 요청의 빈 문장은 이전 문장(제목 제거)으로 채운다
+        fallback = strip_titles(previous.semanticQuery, released) if released and previous else ""
+        semantic = fallback or (DEFAULT_SEMANTIC if released else request.query or "")
     filters, effective, sources, ignored = combine(request, intent, filters)
     interpretation = {
         "schemaVersion": "interpretation-v1",

@@ -580,3 +580,112 @@ def test_media_switch_records_the_time_condition_removed_by_policy():
     assert filters == {"media": "series"} and effective == {}
     assert {item["field"] for item in ignored} == {"filters.runtimeMax", "effectiveConditions.maxRuntimeMinutes"}
     assert not any("untime" in key for key in sources)
+
+
+# 풀겠다는 말이 없는 후속 요청은 조건을 유지한다 -----------------------------------------------------
+
+
+def lost_everything_output():
+    """모델이 이전 조건을 하나도 이어받지 않은 출력(모델이 빠뜨린 경우)."""
+    return model_output(intent="refine")
+
+
+@pytest.mark.parametrize("query", ["응", "다른 3편 추천해 줘", "좋아요"])
+@pytest.mark.parametrize("code", CODES)
+def test_follow_up_without_release_words_holds_conditions_the_model_dropped(real, code, query):  # noqa: F811
+    _, response = run_real(real, lost_everything_output(), follow_up(code, query=query), condition_notice_enabled=True)
+    data = response.json()
+    RagResponse.model_validate(data)
+    assert data["responseType"] == "CONDITION_NOTICE" and data["messageCode"] == code
+    assert data["interpretation"]["filters"] == previous_for(code)["filters"]
+
+
+def test_hold_keeps_new_supported_conditions(real):  # noqa: F811
+    output = model_output(intent="refine", filters={"genres_any": ["코미디"]})
+    _, response = run_real(real, output, follow_up(EXCLUDE, query="코미디로 추천해 줘"), condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == EXCLUDE and data["interpretation"]["filters"]["genresAny"]
+
+
+@pytest.mark.parametrize("query", ["제목 제외는 빼줘", "그 조건은 빼줘", "제외 조건 없이 추천해 줘", "그건 해제해 줘"])
+def test_explicit_release_words_let_the_model_output_stand(real, query):  # noqa: F811
+    _, response = run_real(
+        real, lost_everything_output(), follow_up(EXCLUDE, query=query), condition_notice_enabled=True
+    )
+    assert response.status_code == 503  # 해제로 받아들이면 미지원 조건이 없어 검색 단계로 간다
+
+
+def test_tv_runtime_is_held_unless_the_media_was_changed(real):  # noqa: F811
+    _, held = run_real(real, lost_everything_output(), follow_up(TV_RUNTIME), condition_notice_enabled=True)
+    data = held.json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert data["interpretation"]["filters"] == {"media": "tv", "runtimeMax": 40}
+    # 사용자가 매체를 바꾼 것은 막지 않는다(드라마는 시간 조건을 쓰지 않는다)
+    changed = model_output(intent="refine", filters={"media": "series"})
+    _, response = run_real(real, changed, follow_up(TV_RUNTIME, query="드라마로 바꿔줘"), condition_notice_enabled=True)
+    assert response.status_code == 503
+
+
+def test_without_the_code_nothing_is_held(real):  # noqa: F811
+    payload = body(query="응", previousInterpretation=previous_for(EXCLUDE))
+    _, response = run_real(real, lost_everything_output(), payload, condition_notice_enabled=True)
+    assert response.status_code == 503  # 코드가 없으면 직전이 안내였는지 추정하지 않는다
+
+
+# 제목 정리 -------------------------------------------------------------------------------------
+
+
+def test_strip_titles_keeps_longer_words():
+    from app.interpret import strip_titles
+
+    assert strip_titles("봄날 배경의 영화", ["봄"]) == "봄날 배경의 영화"
+    assert strip_titles("봄을 닮은 영화", ["봄"]) == "닮은 영화"
+    assert strip_titles("기생충 빼고 잔잔한 드라마", ["기생충"]) == "빼고 잔잔한 드라마"
+    assert strip_titles("기생충이랑 인셉션", ["기생충", "인셉션"]) == ""
+
+
+def test_title_kept_in_the_other_list_is_not_removed(real):  # noqa: F811
+    previous = interpretation(
+        filters={"excludeTitles": ["인셉션"], "referenceTitles": ["인셉션"]}, semanticQuery="인셉션 같은 잔잔한 영화"
+    )
+    payload = body(query="제목 제외는 빼줘", previousInterpretation=previous, previousConditionNoticeCode=REFERENCE)
+    output = model_output(intent="refine", semantic_query="인셉션 같은 잔잔한 영화", reference_titles=["인셉션"])
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == REFERENCE and "인셉션" in data["interpretation"]["semanticQuery"]
+
+
+def test_empty_result_after_strip_does_not_bring_back_the_release_sentence(real):  # noqa: F811
+    previous = interpretation(
+        filters={"excludeTitles": ["시험작"], "media": "tv", "runtimeMax": 40}, semanticQuery="시험작"
+    )
+    payload = body(
+        query="시험작 제외 조건은 빼줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE
+    )
+    output = model_output(intent="refine", semantic_query="시험작", filters={"media": "tv", "runtime_max": 40})
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert "시험작" not in data["interpretation"]["semanticQuery"] and data["interpretation"]["semanticQuery"]
+
+
+# 0분과 정책 기록 -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("key", ["runtime_min", "runtime_max"])
+def test_zero_minutes_written_in_the_sentence_is_a_value(real, key):  # noqa: F811
+    output = model_output(filters={"media": "tv", key: 0})
+    _, response = run_real(
+        real, output, body(query="TV로 러닝타임 0분 조건으로 추천해 줘"), condition_notice_enabled=True
+    )
+    assert response.json()["messageCode"] == TV_RUNTIME
+
+
+def test_policy_record_for_media_switch_needs_the_tv_runtime_code():
+    from app.interpret import combine
+
+    previous = interpretation(filters={"media": "tv", "runtimeMax": 40}, effectiveConditions={"maxRuntimeMinutes": 40})
+    without_code = request(previousInterpretation=previous)
+    assert combine(without_code, "recommend", {"media": "series"})[3] == []
+    with_code = request(previousInterpretation=previous, previousConditionNoticeCode=TV_RUNTIME)
+    assert combine(with_code, "refine", {"media": "series"})[3] != []
