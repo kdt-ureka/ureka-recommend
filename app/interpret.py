@@ -147,6 +147,11 @@ def previous_text(previous: Interpretation) -> str:
         filters[name] = genre_names(data.get(key, []))
     for snake, camel in CAMEL.items():
         filters[snake] = data.get(camel)
+    # 시간 경계가 effectiveConditions에만 있는 경우(화면 선택 등)도 모델이 이전 상태로 보게 한다
+    effective = previous.effectiveConditions.model_dump(exclude_unset=True)
+    for snake, public in (("runtime_min", "minRuntimeMinutes"), ("runtime_max", "maxRuntimeMinutes")):
+        if filters[snake] is None:
+            filters[snake] = effective.get(public)
     filters["kids_safe"] = data.get("kidsSafe", False)
     filters["rating_max"] = data.get("ratingMax")
     filters["country"] = data.get("countries", [])
@@ -159,6 +164,8 @@ def previous_text(previous: Interpretation) -> str:
         "exclude_titles": data.get("excludeTitles", []),
         "people": data.get("people", []),
     }
+    if data.get("scopeNote") == "episode":  # 특정 회차 지정은 사용자가 풀겠다고 하기 전까지 이어간다
+        state["scope_note"] = "episode"
     return json.dumps(state, ensure_ascii=False, separators=(",", ":"))
 
 

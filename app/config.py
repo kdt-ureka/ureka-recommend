@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     # 보충(D54) 호출을 시작하기 전에 남아 있어야 하는 시간(초). 0이면 시간이 남아 있는 동안 시도한다.
     # 초기 값은 정본이 정하지 않았다(02 5절 "고정 상한을 새로 채택하지 않는다"). 운영 실측 뒤 CN과 정한다.
     backfill_min_remaining_seconds: float = Field(default=0.0, ge=0, lt=15)
+    # 미지원 조건 안내(CONDITION_NOTICE) 응답 생성. 꺼 두고 병합한다(공통 스키마 5.1절 적용 순서):
+    # 모든 recommend 인스턴스가 previousConditionNoticeCode를 받고 chat의 전송과 복원 시험을 확인한 뒤 켠다.
+    condition_notice_enabled: bool = False
     # 모의 추천 작품 ID(지어낸 값). 3편 응답을 만들 수 있게 3개를 둔다.
     mock_content_ids: list[str] = [
         "00000000-0000-7000-8000-000000000020",

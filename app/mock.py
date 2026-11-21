@@ -16,6 +16,14 @@ MARKERS = {
     "[mock:clarify]": "clarify",
     "[mock:out]": "out",
     "[mock:title]": "title",
+    "[mock:notice]": "notice",
+}
+# 모의 안내 응답이 해석에 남기는 미지원 조건(코드마다 그 조건 하나)
+NOTICE_FILTERS = {
+    "EPISODE_TARGET_UNSUPPORTED": {"scopeNote": "episode"},
+    "REFERENCE_TITLE_UNSUPPORTED": {"referenceTitles": ["모의 작품"]},
+    "EXCLUDE_TITLE_UNSUPPORTED": {"excludeTitles": ["모의 작품"]},
+    "TV_RUNTIME_UNSUPPORTED": {"media": "tv", "runtimeMax": 90},
 }
 SYNTHETIC_VERSION = "synthetic-v1"
 
@@ -35,7 +43,8 @@ def scenario(request: RagRequest) -> str:
     for marker, name in MARKERS.items():
         if marker in (request.query or ""):
             return name
-    return "default"
+    # 직전 응답이 안내였다는 코드가 오면 조건 변경 없는 후속 요청처럼 같은 안내를 되풀이한다
+    return "notice" if request.previousConditionNoticeCode else "default"
 
 
 def merge_conditions(request: RagRequest) -> tuple[dict, dict]:
@@ -98,6 +107,23 @@ def respond(settings: Settings, request: RagRequest) -> dict:
             "metadata": _metadata(0, searched=False),
         }
     effective, sources = merge_conditions(request)
+    if name == "notice":
+        code = request.previousConditionNoticeCode or "REFERENCE_TITLE_UNSUPPORTED"
+        state = _interpretation(
+            "refine" if request.previousInterpretation else "recommend", request.query or "", effective, sources
+        )
+        state["filters"] = NOTICE_FILTERS[code]
+        return {
+            **base,
+            "responseType": "CONDITION_NOTICE",
+            "recommendations": None,
+            "notice": None,
+            "messageCode": code,
+            "aiGenerated": False,
+            "shortage": False,
+            "interpretation": state,
+            "metadata": _metadata(0, searched=False),
+        }
     if name == "clarify":
         return {
             **base,

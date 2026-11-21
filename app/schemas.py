@@ -12,6 +12,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, field_validator, model_validator
 
+from app import condition_notice
+
 Nonblank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 PositiveInts = Annotated[list[Annotated[int, Field(gt=0)]], Field(max_length=100)]
 Names = Annotated[list[Nonblank], Field(max_length=100)]
@@ -165,6 +167,9 @@ class RagRequest(BaseModel):
     conditions: PublicConditions
     finalOverrides: PublicConditions
     previousInterpretation: Interpretation | None
+    # 선택 필드: 직전 응답이 미지원 조건 안내였을 때만 chat이 보내는 안내 코드(공통 스키마 2절, 5.1절).
+    # 생략은 허용하고 명시 null은 허용하지 않는다.
+    previousConditionNoticeCode: condition_notice.Code | None = None
     excludedContentIds: list[str] = Field(max_length=EXCLUSION_MAX)
     # 선택 필드(docs#55): 시청 이력으로 조건부 제외할 작품. 생략하면 빈 배열이다.
     watchedContentIds: list[str] = Field(default_factory=list, max_length=EXCLUSION_MAX)
@@ -192,6 +197,8 @@ class RagRequest(BaseModel):
 
     @model_validator(mode="after")
     def kind_rules(self) -> Self:
+        if "previousConditionNoticeCode" in self.model_fields_set:
+            self._check_notice_code()
         # 두 목록을 합친 수(중복 제거)가 상한을 넘으면 자르지 않고 거절한다. 해석 뒤 최종 값이 false가 될
         # 요청도 거절하는 한계는 계약에서 의도적으로 수용했다(docs#55).
         if len(set(self.excludedContentIds) | set(self.watchedContentIds)) > EXCLUSION_MAX:
@@ -208,6 +215,18 @@ class RagRequest(BaseModel):
                 raise ValueError("CHAT needs a query")
             self.query = unicodedata.normalize("NFC", self.query).strip()
         return self
+
+    def _check_notice_code(self) -> None:
+        """코드가 있으면 저장된 이전 해석과 맞아야 한다. 해석만으로 안내 여부를 추정하지는 않는다."""
+        previous = self.previousInterpretation
+        if (
+            self.previousConditionNoticeCode is None
+            or self.requestKind == "GENRE"
+            or previous is None
+            or previous.intent not in {"recommend", "refine"}
+            or condition_notice.first_code(previous) != self.previousConditionNoticeCode
+        ):
+            raise ValueError("Invalid previousConditionNoticeCode")
 
 
 class RecommendationItem(StrictModel):
@@ -256,10 +275,10 @@ class Metadata(StrictModel):
 
 class RagResponse(StrictModel):
     contractVersion: Literal["recommend-rag-v1"]
-    responseType: Literal["RECOMMEND", "CLARIFY", "OUT_OF_SCOPE"]
+    responseType: Literal["RECOMMEND", "CLARIFY", "OUT_OF_SCOPE", "CONDITION_NOTICE"]
     recommendations: list[RecommendationItem] | None = Field(max_length=3)
     notice: Nonblank | None
-    messageCode: Literal["M1", "M3", "M5", "TITLE_SEARCH_UNAVAILABLE"] | None
+    messageCode: Literal["M1", "M3", "M5", "TITLE_SEARCH_UNAVAILABLE", condition_notice.Code] | None
     aiGenerated: bool
     shortage: bool
     suggestedGenres: list[str] = Field(max_length=100)
@@ -269,9 +288,10 @@ class RagResponse(StrictModel):
     @model_validator(mode="after")
     def branch(self) -> Self:
         canonical_ids(self.suggestedGenres)
-        if self.metadata.ignoredConditions and not self.notice:
-            raise ValueError("Ignored runtime requires a policy notice")
         kind, intent = self.responseType, self.interpretation.intent
+        # CONDITION_NOTICE는 notice가 null이고 chat이 코드별 고정 문구 뒤에 정책 안내를 덧붙인다(5.1절)
+        if kind != "CONDITION_NOTICE" and self.metadata.ignoredConditions and not self.notice:
+            raise ValueError("Ignored runtime requires a policy notice")
         if kind == "RECOMMEND":
             if self.recommendations is None or intent not in {"recommend", "refine"}:
                 raise ValueError("Invalid recommendation branch")
@@ -301,6 +321,17 @@ class RagResponse(StrictModel):
             )
         ):
             raise ValueError("Nonsearch response carries search versions")
+        if kind == "CONDITION_NOTICE":
+            # 코드는 최종 조건에서 우선순위로 고른 첫 코드와 같아야 한다. 검색하지 않았으므로 실행한 interpret만 둔다.
+            if (
+                intent not in {"recommend", "refine"}
+                or self.notice is not None
+                or self.aiGenerated
+                or self.messageCode != condition_notice.first_code(self.interpretation)
+                or not set(self.metadata.execution) <= {"interpret"}
+            ):
+                raise ValueError("Invalid condition notice")
+            return self
         if kind == "CLARIFY":
             if intent != "clarify" or not self.notice or self.messageCode is not None or not self.aiGenerated:
                 raise ValueError("Invalid clarification")

@@ -1,0 +1,485 @@
+"""미지원 조건 안내(CONDITION_NOTICE) 시험 (공통 스키마 5.1절·6절). Gemini와 content는 가짜 응답이다(유료 호출 없음).
+
+해석 모델의 출력은 시험이 정한다. 그래서 여기서 확인하는 것은 "모델이 이렇게 답했을 때 서비스가 계약대로
+처리하는가"이며, 실제 모델이 짧은 동의("응")나 해제 요청을 이렇게 해석하는지는 실제 Gemini로 따로 확인해야 한다.
+"""
+
+import json
+
+import pytest
+from pydantic import ValidationError
+
+from app import condition_notice
+from app.condition_notice import first_code, unsupported_codes
+from app.interpret import previous_text
+from app.schemas import Interpretation, RagRequest, RagResponse
+from tests.test_interpret import (  # noqa: F401  (real은 pytest fixture)
+    model_output,
+    post,
+    real,
+)
+from tests.test_rag_api import body, client, interpretation, ok  # noqa: F401
+from tests.test_rag_api import post as mock_post
+
+REFERENCE = "REFERENCE_TITLE_UNSUPPORTED"
+EXCLUDE = "EXCLUDE_TITLE_UNSUPPORTED"
+EPISODE = "EPISODE_TARGET_UNSUPPORTED"
+TV_RUNTIME = "TV_RUNTIME_UNSUPPORTED"
+CODES = [EPISODE, REFERENCE, EXCLUDE, TV_RUNTIME]
+
+
+def previous_for(code: str, **extra):
+    filters = {
+        EPISODE: {"scopeNote": "episode"},
+        REFERENCE: {"referenceTitles": ["작품 가"]},
+        EXCLUDE: {"excludeTitles": ["작품 나"]},
+        TV_RUNTIME: {"media": "tv", "runtimeMax": 40},
+    }[code]
+    return interpretation(filters=filters, **extra)
+
+
+# 판정 ----------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("code", CODES)
+def test_each_code_is_found(code):
+    assert unsupported_codes(previous_for(code)) == [code]
+
+
+def test_priority_episode_then_reference_then_exclude_then_tv_runtime():
+    everything = {
+        "scopeNote": "episode",
+        "referenceTitles": ["가"],
+        "excludeTitles": ["나"],
+        "media": "tv",
+        "runtimeMax": 40,
+    }
+    assert unsupported_codes({"filters": everything}) == CODES
+    without_episode = {k: v for k, v in everything.items() if k != "scopeNote"}
+    assert first_code({"filters": without_episode}) == REFERENCE
+    assert first_code({"filters": {k: v for k, v in without_episode.items() if k != "referenceTitles"}}) == EXCLUDE
+    assert first_code({"filters": {"media": "tv", "runtimeMax": 40}}) == TV_RUNTIME
+
+
+@pytest.mark.parametrize(
+    ("filters", "effective", "expected"),
+    [
+        ({"media": "tv", "runtimeMax": 0}, {}, True),  # 0도 값이다
+        ({"media": "tv"}, {"minRuntimeMinutes": 0}, True),  # effectiveConditions 경로
+        ({"media": "tv"}, {"maxRuntimeMinutes": 30}, True),
+        ({"media": "tv"}, {}, False),
+        ({"media": "movie", "runtimeMax": 40}, {}, False),
+        ({"runtimeMax": 40}, {}, False),  # 매체 미지정은 영화 검색 규칙
+        ({"media": "series"}, {"maxRuntimeMinutes": 30}, False),  # 정책으로 제거되어 근거가 아니다
+        ({"referenceTitles": []}, {}, False),
+        ({}, {}, False),
+    ],
+)
+def test_tv_runtime_paths(filters, effective, expected):
+    found = unsupported_codes({"filters": filters, "effectiveConditions": effective})
+    assert (TV_RUNTIME in found) is expected
+
+
+# 요청의 previousConditionNoticeCode ------------------------------------------------------------
+
+
+def request_with(**changes):
+    return RagRequest.model_validate(body(**changes))
+
+
+@pytest.mark.parametrize("code", CODES)
+def test_valid_code_is_accepted(code):
+    request = request_with(previousInterpretation=previous_for(code), previousConditionNoticeCode=code)
+    assert request.previousConditionNoticeCode == code
+
+
+def test_field_may_be_omitted():
+    assert request_with(previousInterpretation=previous_for(REFERENCE)).previousConditionNoticeCode is None
+    assert request_with().previousConditionNoticeCode is None
+
+
+def test_refine_intent_is_accepted():
+    previous = previous_for(EXCLUDE, intent="refine")
+    assert request_with(previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"previousConditionNoticeCode": None},  # 명시 null
+        {"previousConditionNoticeCode": "UNKNOWN_CODE"},
+        {"previousConditionNoticeCode": REFERENCE},  # 이전 해석 없음
+        {"previousInterpretation": previous_for(REFERENCE), "previousConditionNoticeCode": EXCLUDE},  # 불일치
+        {"previousInterpretation": interpretation(), "previousConditionNoticeCode": REFERENCE},  # 조건 없음
+        # 일반 되묻기에 미지원 조건이 남은 해석: 코드로는 안내 여부를 알 수 없다
+        {"previousInterpretation": previous_for(REFERENCE, intent="clarify"), "previousConditionNoticeCode": REFERENCE},
+        {
+            "previousInterpretation": previous_for(REFERENCE, intent="out_of_scope"),
+            "previousConditionNoticeCode": REFERENCE,
+        },
+        # 더 높은 우선순위 조건이 있으면 낮은 코드는 거절
+        {
+            "previousInterpretation": interpretation(filters={"scopeNote": "episode", "referenceTitles": ["가"]}),
+            "previousConditionNoticeCode": REFERENCE,
+        },
+        # series/variety에서 제거되어 남지 않은 시간 조건은 근거가 아니다
+        {
+            "previousInterpretation": interpretation(
+                filters={"media": "series"}, effectiveConditions={"maxRuntimeMinutes": 30}
+            ),
+            "previousConditionNoticeCode": TV_RUNTIME,
+        },
+    ],
+)
+def test_invalid_code_is_rejected(changes):
+    with pytest.raises(ValidationError):
+        request_with(**changes)
+
+
+def test_genre_request_rejects_code():
+    with pytest.raises(ValidationError):
+        RagRequest.model_validate(
+            body(
+                requestKind="GENRE",
+                query=None,
+                conditions={"genreIds": [f"00000000-0000-7000-8000-{n:012d}" for n in range(1, 4)]},
+                previousInterpretation=previous_for(REFERENCE),
+                previousConditionNoticeCode=REFERENCE,
+            )
+        )
+
+
+def test_http_rejects_bad_code_with_400(client):  # noqa: F811
+    response = mock_post(client, body(previousConditionNoticeCode=REFERENCE))
+    assert response.status_code == 400 and response.json()["error"]["code"] == "COMMON_INVALID_INPUT"
+
+
+# 응답 검증 ------------------------------------------------------------------------------------
+
+
+def notice_response(code=REFERENCE, **changes):
+    data = {
+        "contractVersion": "recommend-rag-v1",
+        "responseType": "CONDITION_NOTICE",
+        "recommendations": None,
+        "notice": None,
+        "messageCode": code,
+        "aiGenerated": False,
+        "shortage": False,
+        "suggestedGenres": [],
+        "interpretation": previous_for(code),
+        "metadata": {
+            "resultCount": 0,
+            "promptVersions": {"interpret": "interp-v3.2.1", "generate": None, "backfill": None},
+            "modelVersion": "gemini-3.1-flash-lite",
+            "mappingVersion": None,
+            "policyVersion": None,
+            "embeddingProfile": None,
+            "mock": False,
+            "execution": {"interpret": {"attempts": 1, "latencyMs": 10}},
+            "ignoredConditions": [],
+        },
+        **changes,
+    }
+    return data
+
+
+@pytest.mark.parametrize("code", CODES)
+def test_notice_response_is_valid_for_each_code(code):
+    RagResponse.model_validate(notice_response(code))
+
+
+def test_notice_may_carry_ignored_conditions_without_notice():
+    data = notice_response()
+    data["metadata"]["ignoredConditions"] = [{"field": "filters.runtimeMax", "reason": "TV_RUNTIME_UNAVAILABLE"}]
+    RagResponse.model_validate(data)
+
+
+def with_metadata(**changes):
+    data = notice_response()
+    data["metadata"].update(changes)
+    return data
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        notice_response(recommendations=[]),  # 카드
+        notice_response(shortage=True),
+        notice_response(aiGenerated=True),
+        notice_response(notice="직접 쓴 안내"),
+        notice_response(messageCode=None),
+        notice_response(messageCode="M1"),
+        notice_response(messageCode="M5"),
+        notice_response(messageCode=EXCLUDE),  # 코드와 조건 불일치
+        notice_response(suggestedGenres=["00000000-0000-7000-8000-000000000001"]),
+        notice_response(interpretation=interpretation(intent="clarify", filters={"referenceTitles": ["가"]})),
+        with_metadata(resultCount=1),
+        with_metadata(mappingVersion="x"),
+        with_metadata(embeddingProfile={"a": 1}),
+        with_metadata(promptVersions={"interpret": "v", "generate": "g", "backfill": None}),
+        with_metadata(execution={"search": {"attempts": 1}}),
+        with_metadata(execution={"generate": {"attempts": 1}}),
+    ],
+)
+def test_invalid_notice_response_is_rejected(data):
+    with pytest.raises(ValidationError):
+        RagResponse.model_validate(data)
+
+
+def test_higher_priority_condition_requires_its_code():
+    state = interpretation(filters={"scopeNote": "episode", "referenceTitles": ["가"]})
+    with pytest.raises(ValidationError):
+        RagResponse.model_validate(notice_response(REFERENCE, interpretation=state))
+    RagResponse.model_validate(notice_response(EPISODE, interpretation=state))
+
+
+def test_new_codes_are_not_valid_on_other_responses():
+    base = notice_response()
+    for kind, extra in (
+        ("RECOMMEND", {"recommendations": []}),
+        ("CLARIFY", {"notice": "되묻기", "aiGenerated": True, "interpretation": interpretation(intent="clarify")}),
+        ("OUT_OF_SCOPE", {"interpretation": interpretation(intent="out_of_scope")}),
+    ):
+        with pytest.raises(ValidationError):
+            RagResponse.model_validate({**base, "responseType": kind, **extra})
+
+
+# 실제 모드 분기 --------------------------------------------------------------------------------
+
+
+def run_real(real, output, payload, **settings):  # noqa: F811
+    fakes, http = real([output], **settings)
+    response = post(http, payload)
+    return fakes, response
+
+
+@pytest.mark.parametrize(
+    ("output", "code"),
+    [
+        (model_output(reference_titles=["인셉션"]), REFERENCE),
+        (model_output(exclude_titles=["기생충"]), EXCLUDE),
+        (model_output(scope_note="episode"), EPISODE),
+        (model_output(filters={"media": "tv", "runtime_max": 40}), TV_RUNTIME),
+    ],
+)
+def test_notice_is_returned_without_search(real, output, code):  # noqa: F811
+    fakes, response = run_real(real, output, body(), condition_notice_enabled=True)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    RagResponse.model_validate(data)
+    assert data["responseType"] == "CONDITION_NOTICE" and data["messageCode"] == code
+    assert data["notice"] is None and data["recommendations"] is None and data["aiGenerated"] is False
+    assert data["metadata"]["execution"].keys() == {"interpret"}
+    assert data["metadata"]["mappingVersion"] is None and data["metadata"]["resultCount"] == 0
+    assert len(fakes.gemini_calls) == 1  # 해석 한 번뿐이다(검색·선택·이유 생성 없음)
+
+
+def test_only_the_highest_priority_notice_is_returned(real):  # noqa: F811
+    output = model_output(
+        reference_titles=["가"], exclude_titles=["나"], scope_note="episode", filters={"media": "tv", "runtime_max": 40}
+    )
+    _, response = run_real(real, output, body(), condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == EPISODE
+    # 나머지 조건은 해석에 남는다(조건을 임의로 빼지 않는다)
+    assert data["interpretation"]["filters"]["referenceTitles"] == ["가"]
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["나"]
+
+
+def test_switch_off_does_not_create_notice(real):  # noqa: F811
+    _, response = run_real(real, model_output(reference_titles=["가"]), body())
+    assert response.status_code == 503
+
+
+def test_no_unsupported_condition_goes_on_to_search_stage(real):  # noqa: F811
+    # 안내는 미지원 조건이 있을 때만이다. 없으면 기존 분기(검색 단계 대기)를 그대로 따른다.
+    _, response = run_real(real, model_output(), body(), condition_notice_enabled=True)
+    assert response.status_code == 503
+
+
+@pytest.mark.parametrize("intent", ["clarify", "out_of_scope", "title_search"])
+def test_other_branches_keep_their_own_responses(real, intent):  # noqa: F811
+    output = model_output(intent=intent, reference_titles=["가"], clarify_question="어떤 분위기세요?")
+    _, response = run_real(real, output, body(), condition_notice_enabled=True)
+    data = response.json()
+    assert data["responseType"] != "CONDITION_NOTICE"
+    RagResponse.model_validate(data)
+
+
+def test_clarify_keeps_unsupported_condition_in_interpretation(real):  # noqa: F811
+    # 되묻기에도 미지원 조건이 든 해석이 남을 수 있다. 그래서 요청의 코드 없이는 안내로 보지 않는다.
+    output = model_output(intent="clarify", semantic_query="", clarify_question="무엇을요?", reference_titles=["가"])
+    _, response = run_real(real, output, body(), condition_notice_enabled=True)
+    data = response.json()
+    assert data["responseType"] == "CLARIFY" and data["interpretation"]["filters"]["referenceTitles"] == ["가"]
+
+
+# 후속 요청(모델 출력이 정한 대로 계약을 따른다) ------------------------------------------------
+
+
+def follow_up(code, **changes):
+    return body(
+        query=changes.pop("query", "응"),
+        previousInterpretation=previous_for(code),
+        previousConditionNoticeCode=code,
+        **changes,
+    )
+
+
+@pytest.mark.parametrize("code", CODES)
+def test_unchanged_follow_up_repeats_the_same_notice(real, code):  # noqa: F811
+    # 모델이 이전 조건을 그대로 이어간 것으로 답한 경우
+    previous = previous_for(code)["filters"]
+    output = model_output(
+        intent="refine",
+        reference_titles=previous.get("referenceTitles", []),
+        exclude_titles=previous.get("excludeTitles", []),
+        scope_note="episode" if previous.get("scopeNote") else "",
+        filters={"media": previous["media"], "runtime_max": previous["runtimeMax"]} if "media" in previous else {},
+    )
+    fakes, response = run_real(real, output, follow_up(code), condition_notice_enabled=True)
+    data = response.json()
+    RagResponse.model_validate(data)
+    assert data["responseType"] == "CONDITION_NOTICE" and data["messageCode"] == code
+    assert len(fakes.gemini_calls) == 1
+
+
+def test_released_condition_with_another_left_gets_next_notice(real):  # noqa: F811
+    previous = interpretation(filters={"excludeTitles": ["나"], "media": "tv", "runtimeMax": 40})
+    payload = body(query="제목 제외는 빼줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+    output = model_output(intent="refine", filters={"media": "tv", "runtime_max": 40})  # 제목 제외만 빠짐
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert "excludeTitles" not in data["interpretation"]["filters"]
+    assert not any(key.endswith("excludeTitles") for key in data["interpretation"]["conditionSources"])
+
+
+def test_release_with_nothing_left_goes_on_to_search_stage(real):  # noqa: F811
+    payload = body(
+        query="제목 제외는 빼줘", previousInterpretation=previous_for(EXCLUDE), previousConditionNoticeCode=EXCLUDE
+    )
+    _, response = run_real(real, model_output(intent="refine"), payload, condition_notice_enabled=True)
+    assert response.status_code == 503  # 검색 단계는 아직 열지 않는다(안내를 다시 만들지 않는다)
+
+
+def test_changing_media_removes_tv_runtime_notice(real):  # noqa: F811
+    previous = previous_for(TV_RUNTIME)
+    payload = body(query="드라마로 바꿔줘", previousInterpretation=previous, previousConditionNoticeCode=TV_RUNTIME)
+    output = model_output(intent="refine", filters={"media": "series", "runtime_max": 40})
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    assert response.status_code == 503  # 정책으로 시간 조건이 제거되어 미지원 조건이 없다
+
+
+def test_released_condition_is_notified_again_when_restated(real):  # noqa: F811
+    payload = body(
+        query="기생충 빼고 추천해줘", previousInterpretation=interpretation(), previousConditionNoticeCode=None
+    )
+    del payload["previousConditionNoticeCode"]
+    _, response = run_real(real, model_output(exclude_titles=["기생충"]), payload, condition_notice_enabled=True)
+    assert response.json()["messageCode"] == EXCLUDE
+
+
+def test_supported_conditions_and_exclusions_stay_with_notice(real):  # noqa: F811
+    excluded = ["00000000-0000-7000-8000-000000000999"]
+    previous = interpretation(filters={"referenceTitles": ["가"]}, effectiveConditions={"maxRuntimeMinutes": 90})
+    payload = body(
+        previousInterpretation=previous,
+        previousConditionNoticeCode=REFERENCE,
+        excludedContentIds=excluded,
+    )
+    output = model_output(intent="refine", reference_titles=["가"], filters={"runtime_max": 90})
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == REFERENCE
+    assert data["interpretation"]["effectiveConditions"] == {"maxRuntimeMinutes": 90}
+
+
+def test_follow_up_without_code_follows_existing_branch(real):  # noqa: F811
+    # 코드가 없으면 직전 응답이 안내였는지 해석만으로 추정하지 않는다. 이전 해석에 조건이 남아 있어도 마찬가지다.
+    payload = body(query="응", previousInterpretation=previous_for(REFERENCE))
+    output = model_output(intent="clarify", semantic_query="", clarify_question="무엇을 원하세요?")
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    assert response.json()["responseType"] == "CLARIFY"
+
+
+# 모델 입력 변환 --------------------------------------------------------------------------------
+
+
+def previous_state(**changes):
+    return json.loads(previous_text(Interpretation.model_validate(interpretation(**changes))))
+
+
+def test_previous_text_carries_scope_note():
+    state = previous_state(filters={"scopeNote": "episode"})
+    assert state["scope_note"] == "episode"
+    assert "scope_note" not in previous_state(filters={})  # 없으면 키를 만들지 않는다
+
+
+def test_previous_text_carries_runtime_only_in_effective_conditions():
+    state = previous_state(
+        filters={"media": "tv"}, effectiveConditions={"minRuntimeMinutes": 0, "maxRuntimeMinutes": 40}
+    )
+    assert state["filters"]["runtime_min"] == 0 and state["filters"]["runtime_max"] == 40
+
+
+def test_previous_text_prefers_filters_runtime():
+    state = previous_state(filters={"runtimeMax": 30}, effectiveConditions={"maxRuntimeMinutes": 40})
+    assert state["filters"]["runtime_max"] == 30
+
+
+def test_gemini_input_contains_previous_unsupported_conditions(real):  # noqa: F811
+    fakes, response = run_real(
+        real,
+        model_output(intent="refine", reference_titles=["가"]),
+        follow_up(REFERENCE),
+        condition_notice_enabled=True,
+    )
+    sent = json.dumps(fakes.gemini_calls[0], ensure_ascii=False)
+    assert "작품 가" in sent and response.status_code == 200
+
+
+# 인물 0건 ---------------------------------------------------------------------------------------
+
+
+def test_people_zero_notice_asks_to_change_names_or_conditions():
+    from app.candidates import CandidateSet
+    from app.config import Settings
+    from app.interpret import Interpreted
+    from app.messages import PEOPLE_ZERO_NOTICE, ZERO_NOTICE
+    from app.recommend import assemble
+
+    settings = Settings(_env_file=None)
+    empty = CandidateSet(relevance=[], famous=[], mapping_version="m", policy_version="p")
+    for filters, expected in (({"people": ["배우 가"]}, PEOPLE_ZERO_NOTICE), ({}, ZERO_NOTICE)):
+        state = interpretation(filters=filters)
+        response = assemble(
+            settings, state, Interpreted(state, "", [], {}), empty, [], None, {}, {"generate": None, "backfill": None}
+        )
+        assert response["messageCode"] == "M1" and response["recommendations"] == []
+        assert response["notice"] == expected
+        assert "찾지 못했어요" not in response["notice"]  # M1 문구를 되풀이하지 않는다
+        RagResponse.model_validate(response)
+
+
+# 모의 응답 --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("marker", ["[mock:notice]"])
+def test_mock_notice_marker(client, marker):  # noqa: F811
+    data = ok(client, body(query=f"{marker} 비슷한 영화"))
+    RagResponse.model_validate(data)
+    assert data["responseType"] == "CONDITION_NOTICE" and data["messageCode"] == REFERENCE
+    assert data["notice"] is None and data["metadata"]["mock"] is True
+
+
+@pytest.mark.parametrize("code", CODES)
+def test_mock_follow_up_repeats_the_notice_for_a_valid_code(client, code):  # noqa: F811
+    data = ok(client, follow_up(code))
+    RagResponse.model_validate(data)
+    assert data["responseType"] == "CONDITION_NOTICE" and data["messageCode"] == code
+
+
+def test_condition_notice_module_exports_priority():
+    assert condition_notice.PRIORITY == tuple(CODES)
