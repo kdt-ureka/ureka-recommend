@@ -307,38 +307,76 @@ def zero_runtime_keys(request: RagRequest) -> frozenset[str]:
             for snake, camel in (("runtime_min", "runtimeMin"), ("runtime_max", "runtimeMax"))
             if data.get(camel) == 0
         }
-    if ZERO_MINUTES.search(request.query or ""):
+    spoken = re.sub(r"영\s*분", "0분", unicodedata.normalize("NFKC", request.query or ""))
+    if ZERO_MINUTES.search(spoken):
         keys |= {"runtime_min", "runtime_max"}  # 사용자가 문장에 0분을 직접 썼다
     return frozenset(keys)
 
 
-# 사용자가 조건을 빼겠다고 말했다는 표현. 이런 표현이 없는 후속 요청은 조건 변경이 없는 것으로 본다.
-RELEASE_CUE = re.compile(r"빼|말고|없이|해제|취소|풀어|지워|무시|상관\s*없|필요\s*없|안\s*해도")
-ZERO_MINUTES = re.compile(r"(?<![0-9])0\s*분")
+# --- 직전 안내를 이어받는 후속 요청에서 "무엇을 풀었는가" -------------------------------------------------
+# 해제 대상이 문장에서 분명히 확인될 때만 푼다. 확인되지 않으면 모두 유지한다(틀려도 조건을 임의로 빼지 않는 쪽).
+RELEASE_VERB = re.compile(r"빼|해제|취소|풀어|풀고|지워|지우|없이|무시|상관\s*없|필요\s*없")
+NEGATED_RELEASE = re.compile(r"(빼|해제|취소|풀|지우|지워)\S{0,3}\s*(지\s*마|지\s*말|지\s*않|면\s*안)")
+DEMONSTRATIVE = re.compile(r"(그|해당|이|저)\s*(조건|제한|제외|것|거|건)")
+# 문장에 이 낱말이 있으면 그 종류의 조건을 가리킨다
+TYPE_WORDS = {
+    "EPISODE_TARGET_UNSUPPORTED": re.compile(r"회차|에피소드|[0-9]\s*화"),
+    "REFERENCE_TITLE_UNSUPPORTED": re.compile(r"비슷한|같은\s*(작품|영화|드라마)|기준\s*작품|참고"),
+    "EXCLUDE_TITLE_UNSUPPORTED": re.compile(r"제목|작품\s*제외|제외"),
+    "TV_RUNTIME_UNSUPPORTED": re.compile(r"시간|러닝타임|분량|길이"),
+}
+ZERO_MINUTES = re.compile(r"(?<![0-9.])0\s*분(?![0-9])")
 HANGUL_WORD = "0-9A-Za-z가-힣"
 PARTICLES = "은는이가을를도만의에서로와과랑"
 RUNTIME_PAIRS = (("runtimeMin", "minRuntimeMinutes"), ("runtimeMax", "maxRuntimeMinutes"))
 
 
-def hold_unsupported(request: RagRequest, filters: dict) -> dict:
-    """직전 안내를 이어받는 요청에서, 풀겠다는 말이 없는데 모델이 빠뜨린 미지원 조건을 이전 값으로 되돌린다.
+def released_types(request: RagRequest) -> set[str]:
+    """이번 문장이 풀겠다고 분명히 말한 미지원 조건의 종류. 코드가 없거나 확인되지 않으면 빈 집합이다.
 
-    공통 스키마 5.1절: 조건 변경이 없는 후속 요청은 이전 조건을 유지하고, 명시한 조건만 제거한다. 코드가 없으면
-    아무것도 하지 않는다. 매체를 드라마·예능이나 영화로 바꾼 경우는 사용자가 바꾼 것이므로 시간 조건을 되돌리지 않는다.
+    "그 조건은 빼줘"처럼 대상을 말하지 않으면 직전 안내 코드가 가리키는 종류만 푼다. 종류를 직접 말하면 그 종류만이다.
+    "빼지 말고"처럼 부정이거나 해제 동사가 없거나 대상이 불분명하면 아무것도 풀지 않는다.
+    """
+    code, query = request.previousConditionNoticeCode, request.query or ""
+    if code is None or not RELEASE_VERB.search(query) or NEGATED_RELEASE.search(query):
+        return set()
+    named = {kind for kind, pattern in TYPE_WORDS.items() if pattern.search(query)}
+    if named:
+        return named
+    return {code} if DEMONSTRATIVE.search(query) else set()
+
+
+def hold_unsupported(request: RagRequest, filters: dict) -> dict:
+    """직전 안내를 이어받는 요청의 미지원 조건을 코드가 정한다(공통 스키마 5.1절).
+
+    이전 미지원 조건은 풀겠다고 분명히 말한 종류만 빼고 모두 유지한다. 모델이 빠뜨렸으면 되돌리고, 풀기로 한 종류는
+    모델이 남겼어도 지운다. 이번 요청에서 새로 말한 조건은 모델 출력을 따른다. 코드가 없으면 아무것도 하지 않는다.
+    매체를 드라마·예능으로 바꾸면 시간 조건은 쓰지 않으므로 되돌리지 않고(정책), 영화로 바꾸면 시간은 영화에도 적용된다.
     """
     previous = request.previousInterpretation
-    if request.previousConditionNoticeCode is None or previous is None or RELEASE_CUE.search(request.query or ""):
+    if request.previousConditionNoticeCode is None or previous is None:
         return filters
+    released = released_types(request)
     before = previous.filters.model_dump(exclude_unset=True)
     effective = previous.effectiveConditions.model_dump(exclude_unset=True)
     held = dict(filters)
-    for key in ("scopeNote", "referenceTitles", "excludeTitles"):
-        if key in before and key not in held:
+    for kind, key in (
+        ("EPISODE_TARGET_UNSUPPORTED", "scopeNote"),
+        ("REFERENCE_TITLE_UNSUPPORTED", "referenceTitles"),
+        ("EXCLUDE_TITLE_UNSUPPORTED", "excludeTitles"),
+    ):
+        if kind in released:
+            held.pop(key, None)
+        elif key in before and key not in held:
             held[key] = before[key]
-    if before.get("media") == "tv" and held.get("media") in (None, "tv"):
-        times = {camel: before.get(camel, effective.get(public)) for camel, public in RUNTIME_PAIRS}
-        if any(value is not None for value in times.values()):
-            held["media"] = "tv"
+    times = {camel: before.get(camel, effective.get(public)) for camel, public in RUNTIME_PAIRS}
+    if before.get("media") == "tv" and any(value is not None for value in times.values()):
+        if "TV_RUNTIME_UNSUPPORTED" in released:
+            for camel in times:
+                held.pop(camel, None)
+        elif held.get("media") in (None, "tv", "movie"):
+            if held.get("media") is None:
+                held["media"] = "tv"
             for camel, value in times.items():
                 if value is not None and camel not in held:
                     held[camel] = value
@@ -405,7 +443,11 @@ def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict
     previous_filters = previous.filters.model_dump(exclude_unset=True) if previous else {}
     # 직전에 TV(media=tv)로 시간 조건이 남아 있었다면, 드라마·예능으로 바꾼 뒤 정책이 지운 시간도 기록한다
     # (모델은 규칙 13에 따라 시간을 비워 낸다). 그래야 정책 안내를 붙일 수 있다.
-    was_tv = previous_filters.get("media") == "tv" and request.previousConditionNoticeCode == "TV_RUNTIME_UNSUPPORTED"
+    was_tv = (
+        previous_filters.get("media") == "tv"
+        and request.previousConditionNoticeCode is not None
+        and "TV_RUNTIME_UNSUPPORTED" not in released_types(request)
+    )
     for key, value in filters.items():
         same = intent == "refine" and previous_filters.get(key) == value
         sources[f"filters.{key}"] = "PREVIOUS_INTERPRETATION" if same else "CURRENT_TEXT"

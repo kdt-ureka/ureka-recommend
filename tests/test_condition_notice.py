@@ -689,3 +689,105 @@ def test_policy_record_for_media_switch_needs_the_tv_runtime_code():
     assert combine(without_code, "recommend", {"media": "series"})[3] == []
     with_code = request(previousInterpretation=previous, previousConditionNoticeCode=TV_RUNTIME)
     assert combine(with_code, "refine", {"media": "series"})[3] != []
+
+
+# 해제 범위: 분명히 말한 종류만 푼다 (Codex 재점검 반례) ---------------------------------------------
+
+
+def both_conditions():
+    """제목 제외와 TV 시간이 함께 남은 이전 해석. 직전 안내는 제목 제외였다."""
+    return interpretation(filters={"excludeTitles": ["나"], "media": "tv", "runtimeMax": 40})
+
+
+def follow_both(query, code=EXCLUDE):
+    return body(query=query, previousInterpretation=both_conditions(), previousConditionNoticeCode=code)
+
+
+def outcome(real, query, output=None, code=EXCLUDE):  # noqa: F811
+    _, response = run_real(
+        real, output or lost_everything_output(), follow_both(query, code), condition_notice_enabled=True
+    )
+    return response
+
+
+def test_that_condition_releases_only_the_announced_type(real):  # noqa: F811
+    # 모델이 두 조건을 모두 빠뜨려도 "그 조건"은 직전 안내(제목 제외)만 푼다. TV 시간은 유지되어 다음 안내가 나온다
+    data = outcome(real, "그 조건은 빼줘").json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert "excludeTitles" not in data["interpretation"]["filters"]
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "무서운 장면 없이 추천해 줘",  # 해제 동사처럼 보여도 조건을 가리키지 않는다
+        "그 조건은 빼지 말고 다른 3편 추천해 줘",  # 부정
+        "어느 걸 빼야 할지 모르겠어",  # 대상 불분명
+        "응",
+    ],
+)
+def test_unclear_release_keeps_everything(real, query):  # noqa: F811
+    data = outcome(real, query).json()
+    assert data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["나"]
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+
+
+def test_named_type_is_released_even_if_it_is_not_the_announced_one(real):  # noqa: F811
+    data = outcome(real, "TV 시간은 빼줘").json()
+    assert data["messageCode"] == EXCLUDE  # 제목 제외는 남아 있다
+    assert "runtimeMax" not in data["interpretation"]["filters"]
+
+
+def test_released_type_is_removed_even_if_the_model_kept_it(real):  # noqa: F811
+    output = model_output(intent="refine", exclude_titles=["나"], filters={"media": "tv", "runtime_max": 40})
+    data = outcome(real, "제목 제외는 빼줘", output).json()
+    assert data["messageCode"] == TV_RUNTIME and "excludeTitles" not in data["interpretation"]["filters"]
+
+
+def test_both_named_types_released_goes_on_to_search_stage(real):  # noqa: F811
+    assert outcome(real, "제목 제외랑 시간 제한 둘 다 빼줘").status_code == 503
+
+
+def test_switching_tv_to_movie_keeps_the_time_bound(real):  # noqa: F811
+    output = model_output(intent="refine", filters={"media": "movie"}, exclude_titles=["나"])
+    data = outcome(real, "영화로 바꿔줘", output).json()
+    assert data["interpretation"]["filters"]["media"] == "movie"
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+
+
+@pytest.mark.parametrize(
+    "query", ["러닝타임 영 분 이하로 TV 추천해 줘", "TV 러닝타임 ０분 이하", "러닝타임 0 분 이하 TV"]
+)
+def test_zero_minutes_is_recognised_in_other_spellings(real, query):  # noqa: F811
+    output = model_output(filters={"media": "tv", "runtime_max": 0})
+    _, response = run_real(real, output, body(query=query), condition_notice_enabled=True)
+    assert response.json()["messageCode"] == TV_RUNTIME
+
+
+@pytest.mark.parametrize("query", ["러닝타임 1.0분 이하 TV", "러닝타임 10분 이하 TV", "러닝타임 100분 이하 TV"])
+def test_zero_inside_another_number_is_not_a_zero_bound(real, query):  # noqa: F811
+    output = model_output(filters={"media": "tv", "runtime_max": 0})
+    _, response = run_real(real, output, body(query=query), condition_notice_enabled=True)
+    assert response.status_code == 503  # 모델이 잘못 낸 0은 버린다
+
+
+def test_policy_record_uses_whether_the_time_was_released():
+    from app.interpret import combine
+
+    with_exclude = interpretation(
+        filters={"excludeTitles": ["나"], "media": "tv", "runtimeMax": 40},
+        effectiveConditions={"maxRuntimeMinutes": 40},
+    )
+    only_time = interpretation(filters={"media": "tv", "runtimeMax": 40}, effectiveConditions={"maxRuntimeMinutes": 40})
+
+    def recorded(previous, query, code):
+        extra = {} if code is None else {"previousConditionNoticeCode": code}  # 명시 null은 거절되므로 생략한다
+        req = request(query=query, previousInterpretation=previous, **extra)
+        return combine(req, "refine", {"media": "series"})[3]
+
+    assert recorded(with_exclude, "드라마로 바꿔줘", EXCLUDE)  # 제목 제외 안내 뒤에도 정책으로 지워진 시간을 기록한다
+    assert recorded(only_time, "드라마로 바꿔줘", TV_RUNTIME)
+    assert not recorded(only_time, "드라마로 바꾸고 시간 제한은 빼줘", TV_RUNTIME)  # 사용자가 직접 풀었다
+    assert not recorded(only_time, "드라마로 바꿔줘", None)  # 코드가 없으면 이전 시간을 보지 않는다
