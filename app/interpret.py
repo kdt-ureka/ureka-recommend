@@ -346,6 +346,15 @@ def released_types(request: RagRequest) -> set[str]:
     return {code} if DEMONSTRATIVE.search(query) else set()
 
 
+PEOPLE_WORDS = re.compile(r"인물|배우|감독|출연")
+
+
+def released_people(request: RagRequest) -> bool:
+    """인물 조건을 풀겠다고 분명히 말했는가(해제 동사 + 인물 낱말, 부정이 아님)."""
+    query = request.query or ""
+    return bool(RELEASE_VERB.search(query) and not NEGATED_RELEASE.search(query) and PEOPLE_WORDS.search(query))
+
+
 def hold_unsupported(request: RagRequest, filters: dict) -> dict:
     """직전 안내를 이어받는 요청의 미지원 조건을 코드가 정한다(공통 스키마 5.1절).
 
@@ -369,6 +378,12 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
             held.pop(key, None)
         elif key in before and key not in held:
             held[key] = before[key]
+        elif key in before and isinstance(before[key], list):
+            # 모델이 목록의 일부만 돌려줘도 저장된 값은 풀겠다는 말이 없으면 유지한다(새로 말한 값은 더한다)
+            held[key] = list(dict.fromkeys([*before[key], *held[key]]))
+    # 지원 조건인 인물은 풀겠다는 말이 없으면 모델이 빠뜨려도 유지한다(5.1절: 지원 조건은 기존 규칙대로 유지)
+    if "people" in before and "people" not in held and not (released_people(request)):
+        held["people"] = before["people"]
     times = {camel: before.get(camel, effective.get(public)) for camel, public in RUNTIME_PAIRS}
     if before.get("media") == "tv" and any(value is not None for value in times.values()):
         if "TV_RUNTIME_UNSUPPORTED" in released:

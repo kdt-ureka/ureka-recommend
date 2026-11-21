@@ -791,3 +791,33 @@ def test_policy_record_uses_whether_the_time_was_released():
     assert recorded(only_time, "드라마로 바꿔줘", TV_RUNTIME)
     assert not recorded(only_time, "드라마로 바꾸고 시간 제한은 빼줘", TV_RUNTIME)  # 사용자가 직접 풀었다
     assert not recorded(only_time, "드라마로 바꿔줘", None)  # 코드가 없으면 이전 시간을 보지 않는다
+
+
+# 모델이 일부만 돌려줘도 저장된 값은 유지한다 (Codex 4차 지적 c) -----------------------------------------
+
+
+def test_partial_model_list_is_completed_from_the_saved_value(real):  # noqa: F811
+    previous = interpretation(filters={"excludeTitles": ["가", "나"]})
+    payload = body(query="응", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+    output = model_output(intent="refine", exclude_titles=["나"])  # 모델이 한 편만 돌려줌
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    assert response.json()["interpretation"]["filters"]["excludeTitles"] == ["가", "나"]
+
+
+def test_new_title_is_added_to_the_saved_list(real):  # noqa: F811
+    previous = interpretation(filters={"excludeTitles": ["가"]})
+    payload = body(query="다 추천해 줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+    output = model_output(intent="refine", exclude_titles=["가", "다"])
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    assert response.json()["interpretation"]["filters"]["excludeTitles"] == ["가", "다"]
+
+
+def test_people_condition_is_kept_unless_released(real):  # noqa: F811
+    previous = interpretation(filters={"excludeTitles": ["나"], "people": ["배우 가"]})
+    kept = body(query="응", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+    _, response = run_real(real, lost_everything_output(), kept, condition_notice_enabled=True)
+    assert response.json()["interpretation"]["filters"]["people"] == ["배우 가"]
+    freed = body(query="배우 조건은 빼줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+    _, response = run_real(real, lost_everything_output(), freed, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == EXCLUDE and "people" not in data["interpretation"]["filters"]
