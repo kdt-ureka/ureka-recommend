@@ -869,3 +869,110 @@ def test_saved_titles_at_the_limit_plus_a_new_one_do_not_break_the_response(real
     data = response.json()
     assert response.status_code == 200 and data["messageCode"] == EXCLUDE
     assert data["interpretation"]["filters"]["excludeTitles"] == saved  # 저장된 값은 버리지 않는다
+
+
+# 재점검 반영: 이어가기 판별 엄격화, 인물·제목은 이전 값만 풀기, 크기 상한 ------------------------------------
+
+
+@pytest.mark.parametrize(
+    "query", ["다시 드라마 추천해 줘", "다시 처음부터 추천해 줘", "새로 시작할게", "다시 TV로 추천해 줘"]
+)
+def test_restart_or_new_condition_is_not_a_continuation(real, query):  # noqa: F811
+    _, response = run_real(real, clarify_output(), follow_up(EXCLUDE, query=query), condition_notice_enabled=True)
+    assert response.json()["responseType"] == "CLARIFY"
+
+
+@pytest.mark.parametrize("query", ["다른 작품 추천해 줘", "다른 세 편 추천해 줘", "네, 그렇게 해 주세요"])
+def test_more_continuation_sentences(real, query):  # noqa: F811
+    _, response = run_real(real, clarify_output(), follow_up(EXCLUDE, query=query), condition_notice_enabled=True)
+    assert response.json()["messageCode"] == EXCLUDE
+
+
+def test_release_with_unclear_target_keeps_conditions_and_shows_the_fixed_notice(real):  # noqa: F811
+    _, response = run_real(
+        real, clarify_output(), follow_both("아무 조건이나 하나 빼줘"), condition_notice_enabled=True
+    )
+    data = response.json()
+    assert data["responseType"] == "CONDITION_NOTICE" and data["messageCode"] == EXCLUDE
+    assert data["notice"] is None and data["interpretation"]["filters"]["runtimeMax"] == 40
+
+
+def people_previous():
+    return interpretation(
+        filters={"excludeTitles": ["나"], "people": ["배우 가", "배우 나"], "media": "tv", "runtimeMax": 40}
+    )
+
+
+def people_payload(query):
+    return body(query=query, previousInterpretation=people_previous(), previousConditionNoticeCode=EXCLUDE)
+
+
+def people_output(**changes):
+    return model_output(intent="refine", exclude_titles=["나"], people=["배우 가", "배우 나"], **changes)
+
+
+def test_people_kept_when_the_sentence_also_releases_something_else(real):  # noqa: F811
+    output = people_output(filters={"media": "tv"})
+    _, response = run_real(
+        real, output, people_payload("배우 조건은 그대로 두고 시간 제한만 빼줘"), condition_notice_enabled=True
+    )
+    data = response.json()
+    assert data["interpretation"]["filters"]["people"] == ["배우 가", "배우 나"]
+    assert "runtimeMax" not in data["interpretation"]["filters"]
+
+
+def test_partial_people_release_is_left_to_the_model(real):  # noqa: F811
+    output = people_output(filters={"media": "tv", "runtime_max": 40})
+    output["people"] = ["배우 나"]  # 모델이 "배우 가만" 풀어 한 명만 남겼다
+    _, response = run_real(
+        real, output, people_payload("인물 조건에서 배우 가만 지워줘"), condition_notice_enabled=True
+    )
+    assert response.json()["interpretation"]["filters"]["people"] == ["배우 나"]
+
+
+def test_release_removes_only_previous_values_and_keeps_new_ones(real):  # noqa: F811
+    output = people_output(filters={"media": "tv", "runtime_max": 40})
+    output["people"] = ["배우 가", "배우 나", "배우 다"]
+    _, response = run_real(
+        real, output, people_payload("기존 배우 조건은 빼고 배우 다 출연작으로 바꿔줘"), condition_notice_enabled=True
+    )
+    # 문장에 "배우 조건 + 해제"가 있어도 새로 말한 배우 다는 남는다
+    assert response.json()["interpretation"]["filters"]["people"] == ["배우 다"]
+
+
+def test_released_people_names_are_removed_from_the_search_sentence(real):  # noqa: F811
+    previous = interpretation(
+        filters={"excludeTitles": ["나"], "people": ["배우 가"]}, semanticQuery="배우 가 나오는 잔잔한 영화"
+    )
+    payload = body(query="배우 조건은 빼줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+    output = model_output(intent="refine", semantic_query="배우 가 나오는 잔잔한 영화", exclude_titles=["나"])
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    query = response.json()["interpretation"]["semanticQuery"]
+    assert "배우 가" not in query and "잔잔한 영화" in query
+
+
+def test_new_title_survives_when_the_old_ones_are_released(real):  # noqa: F811
+    output = model_output(intent="refine", exclude_titles=["인셉션"], filters={"media": "tv", "runtime_max": 40})
+    _, response = run_real(
+        real, output, follow_both("제목 제외는 빼고 인셉션을 제외해 줘"), condition_notice_enabled=True
+    )
+    assert response.json()["interpretation"]["filters"]["excludeTitles"] == ["인셉션"]
+
+
+def test_oversized_merge_keeps_saved_values_instead_of_502(real):  # noqa: F811
+    saved = [f"{n:02d}" + "가" * 198 for n in range(40)]
+    new = [f"{n:02d}" + "나" * 198 for n in range(20)]
+    previous = interpretation(filters={"excludeTitles": saved})
+    payload = body(query="더 빼고 추천해 줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+    output = model_output(intent="refine", exclude_titles=[*saved, *new])
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert response.status_code == 200 and data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["excludeTitles"] == saved
+
+
+def test_restart_with_release_words_is_not_a_continuation(real):  # noqa: F811
+    # 해제어가 있어도 "처음부터 다시 시작"은 안내를 이어가는 문장이 아니다
+    query = "처음부터 다시 시작할게. 조건은 다 빼줘"
+    _, response = run_real(real, clarify_output(), follow_up(EXCLUDE, query=query), condition_notice_enabled=True)
+    assert response.json()["responseType"] == "CLARIFY"

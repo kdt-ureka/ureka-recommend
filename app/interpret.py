@@ -348,26 +348,46 @@ def released_types(request: RagRequest) -> set[str]:
 
 PEOPLE_WORDS = re.compile(r"인물|배우|감독|출연")
 # 직전 안내를 그대로 이어가는 짧은 응답("응", "다른 3편 추천해 줘"). 전체가 이런 문장일 때만 이어가기로 본다.
-# 목록 밖의 문장은 이어가기로 보지 않는다(틀리면 되묻기가 나가므로 조건을 임의로 풀지는 않는다).
+# 임의의 낱말이 끼는 자리는 두지 않는다(예: "다시 드라마 추천해 줘"는 새 조건이다). 목록 밖은 이어가기가 아니다.
 CONTINUATION = re.compile(
     r"(응|네|예|넵|넹|ㅇㅇ|그래|그래요|좋아|좋아요|좋습니다|맞아|맞아요|오케이|ok|okay"
-    r"|(다른|다시|또)\s*(\S+\s*)?([0-9]+\s*편\s*)?(추천|골라|찾아|보여)\S*(\s*(줘|주세요))?)"
+    r"|(네|응|예),?\s*그렇게\s*(해\s*줘|해\s*주세요|할게|해요)"
+    r"|(다른\s*(작품|거|것)?|다시|또)\s*((한|두|세|네|[0-9]+)\s*편\s*)?(추천|골라|찾아|보여)\S*(\s*(줘|주세요))?)"
     r"[\s.!~]*",
     re.IGNORECASE,
 )
+RESTART = re.compile(r"처음부터|새로\s*(시작|추천)|새\s*추천|초기화|리셋|처음으로")
 TITLE_LIST_MAX = 100  # 계약 Names의 상한(app/schemas.py)과 같다
 
 
 def continues_notice(request: RagRequest) -> bool:
-    """현재 문장이 직전 안내를 이어가는가: 짧은 동의·재요청이거나, 풀겠다고 분명히 말한 경우."""
+    """현재 문장이 직전 안내를 이어가는가.
+
+    다시 시작하겠다는 말이면 아니다. 짧은 동의·재요청이면 맞고, 풀겠다는 말이면(대상이 불분명해도) 맞다.
+    대상이 불분명한 해제는 조건을 유지하고 고정 안내를 한다(공통 스키마 5.1절 159행).
+    """
     query = unicodedata.normalize("NFKC", request.query or "").strip()
-    return bool(CONTINUATION.fullmatch(query)) or bool(released_types(request) or released_people(request))
+    if RESTART.search(query):
+        return False
+    if CONTINUATION.fullmatch(query):
+        return True
+    return bool(RELEASE_VERB.search(query) and not NEGATED_RELEASE.search(query))
+
+
+KEEP_WORDS = re.compile(r"그대로|유지|두고|놔두|\S만\s|\S만$")
 
 
 def released_people(request: RagRequest) -> bool:
-    """인물 조건을 풀겠다고 분명히 말했는가(해제 동사 + 인물 낱말, 부정이 아님)."""
+    """인물 조건 전체를 풀겠다고 분명히 말했는가: 해제 동사 + 인물 낱말이고, 다른 조건 종류나 일부 값("가만")·유지
+    표현이 섞이지 않은 단순한 문장일 때만이다(복합 문장은 풀지 않고 유지한다)."""
     query = request.query or ""
-    return bool(RELEASE_VERB.search(query) and not NEGATED_RELEASE.search(query) and PEOPLE_WORDS.search(query))
+    return bool(
+        RELEASE_VERB.search(query)
+        and PEOPLE_WORDS.search(query)
+        and not NEGATED_RELEASE.search(query)
+        and not KEEP_WORDS.search(query)
+        and not any(pattern.search(query) for pattern in TYPE_WORDS.values())
+    )
 
 
 def hold_unsupported(request: RagRequest, filters: dict) -> dict:
@@ -390,7 +410,15 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
         ("EXCLUDE_TITLE_UNSUPPORTED", "excludeTitles"),
     ):
         if kind in released:
-            held.pop(key, None)
+            fresh = (
+                [v for v in held.get(key, []) if v not in before.get(key, [])]
+                if isinstance(before.get(key), list)
+                else []
+            )
+            if fresh:
+                held[key] = fresh  # 이번에 새로 말한 값은 풀지 않는다
+            else:
+                held.pop(key, None)
         elif key in before and key not in held:
             held[key] = before[key]
         elif key in before and isinstance(before[key], list):
@@ -399,7 +427,12 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
             held[key] = list(dict.fromkeys([*before[key], *held[key]]))[:TITLE_LIST_MAX]
     # 지원 조건인 인물은 풀겠다는 말이 없으면 모델이 빠뜨려도 유지한다(5.1절: 지원 조건은 기존 규칙대로 유지)
     if released_people(request):
-        held.pop("people", None)  # 풀겠다고 분명히 말했으면 모델이 남겼어도 지운다
+        # 풀겠다고 분명히 말했으면 이전 인물은 모델이 남겼어도 지우고, 이번에 새로 말한 인물은 유지한다
+        fresh = [v for v in held.get("people", []) if v not in before.get("people", [])]
+        if fresh:
+            held["people"] = fresh
+        else:
+            held.pop("people", None)
     elif "people" in before and "people" not in held:
         held["people"] = before["people"]
     times = {camel: before.get(camel, effective.get(public)) for camel, public in RUNTIME_PAIRS}
@@ -422,8 +455,13 @@ def released_titles(request: RagRequest, filters: dict) -> list[str]:
     if request.previousConditionNoticeCode is None or previous is None:
         return []
     data = previous.filters.model_dump(exclude_unset=True)
-    kept = {title for key in ("referenceTitles", "excludeTitles") for title in filters.get(key, [])}
-    return [title for key in ("referenceTitles", "excludeTitles") for title in data.get(key, []) if title not in kept]
+    kept = {title for key in ("referenceTitles", "excludeTitles", "people") for title in filters.get(key, [])}
+    return [
+        title
+        for key in ("referenceTitles", "excludeTitles", "people")
+        for title in data.get(key, [])
+        if title not in kept
+    ]
 
 
 def strip_titles(semantic: str, titles: list[str]) -> str:
@@ -507,6 +545,22 @@ def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict
     return filters, effective, sources, ignored
 
 
+def _shrink_to_saved(interpretation: dict, request: RagRequest) -> bool:
+    """직전 안내를 이어받아 합친 목록이 너무 크면 저장된 값만 남긴다. 그래도 맞지 않으면 False."""
+    previous = request.previousInterpretation
+    if request.previousConditionNoticeCode is None or previous is None:
+        return False
+    before = previous.filters.model_dump(exclude_unset=True)
+    for key in ("referenceTitles", "excludeTitles", "people"):
+        if key in interpretation["filters"] and key in before:
+            interpretation["filters"][key] = before[key]
+    try:
+        Interpretation.model_validate(interpretation)
+    except ValueError:
+        return False
+    return True
+
+
 async def interpret(
     app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime
 ) -> Interpreted:
@@ -543,5 +597,7 @@ async def interpret(
     try:
         Interpretation.model_validate(interpretation)
     except ValueError:
-        raise SearchError(502, "AI_UPSTREAM_ERROR") from None
+        # 저장된 값과 새 값을 합쳐 해석 전체 크기 상한을 넘었다면 새 값을 버리고 저장된 값을 유지한다
+        if not _shrink_to_saved(interpretation, request):
+            raise SearchError(502, "AI_UPSTREAM_ERROR") from None
     return Interpreted(interpretation, question, ignored, metrics)
