@@ -1161,13 +1161,15 @@ def test_size_fix_picks_by_the_size_of_the_new_values_not_the_whole_list(real): 
         ("다른 3편 추천해 줘", "hold"),
         ("아무 조건이나 하나 빼줘", "hold"),  # 해제 대상이 불분명
         ("그 조건은 빼줘", "type"),
-        ("제목 제외는 빼줘", "model"),  # 종류를 직접 말함
-        ("시간 제한은 유지하고 제목 제외만 빼줘", "model"),  # 복합 문장은 모델이 정확했다
-        ("배우 조건은 빼줘", "model"),
+        ("제목 제외는 빼줘", "named"),  # 종류를 직접 말함: 그 종류는 모델 출력을 따른다
+        ("시간 제한은 유지하고 제목 제외만 빼줘", "named"),  # 두 종류: 모델이 구분했을 때만 따른다
+        ("제목 제외 없이 추천해 줘", "named"),  # "없이"도 종류를 말하면 해제로 본다
+        ("배우 조건은 빼줘", "named"),
         ("그 조건은 빼고 배우 가 출연작 추천해 줘", "type"),  # 새 조건을 더해도 직전 안내 종류만 푼다
         ("그 조건은 빼지 말고 다른 3편 추천해 줘", "hold"),  # 풀지 말라고 분명히 말했다
-        ("시리즈 단위로 추천해 줘", "model"),
-        ("무서운 장면 없이 추천해 줘", "model"),
+        ("시리즈 단위로 추천해 줘", "hold"),  # 풀겠다는 말이 없다: 말하지 않은 조건은 그대로 둔다
+        ("코미디로 추천해 줘", "hold"),
+        ("무서운 장면 없이 추천해 줘", "hold"),
         ("새로 시작할게. 조건은 다 빼줘", "model"),  # 재시작
     ],
 )
@@ -1178,19 +1180,60 @@ def test_follow_up_mode(query, mode):
     assert follow_up_mode(req) == mode
 
 
+def test_restart_and_no_code_follow_the_model(real):  # noqa: F811
+    from app.interpret import follow_up_mode
+
+    both = both_conditions()
+    assert follow_up_mode(request(query="새로 시작할게. 조건은 다 빼줘", previousInterpretation=both)) == "model"
+
+
 def test_no_code_means_the_model_output_is_always_followed():
     from app.interpret import follow_up_mode
 
     assert follow_up_mode(request(query="응", previousInterpretation=both_conditions())) == "model"
 
 
-def test_user_follows_the_episode_notice_and_it_does_not_repeat(real):  # noqa: F811
-    # 실제 모델: "시리즈 단위로"에서 회차 지정을 풀고 시리즈로 바꿨다. 안내문이 시킨 말이니 안내가 반복되면 안 된다
+def test_series_unit_without_a_release_word_does_not_release_the_episode(real):  # noqa: F811
+    # 합의(docs#97): 명시한 조건만 제거한다. "시리즈 단위로"만으로는 회차를 풀지 않는다. 모델이 풀었어도 코드가 되돌린다
     output = model_output(intent="refine", filters={"media": "series"})
     _, response = run_real(
         real, output, follow_up(EPISODE, query="시리즈 단위로 추천해 줘"), condition_notice_enabled=True
     )
-    assert response.status_code == 503  # 미지원 조건이 없어 검색 단계로 간다
+    data = response.json()
+    assert response.status_code == 200 and data["messageCode"] == EPISODE
+    assert data["interpretation"]["filters"]["scopeNote"] == "episode"
+
+
+def test_release_word_with_series_unit_releases_the_episode(real):  # noqa: F811
+    # 안내 문구("회차 조건을 빼고 시리즈 단위로")를 따른 요청: 회차를 풀고 남은 미지원 조건이 없으니 검색 단계로 간다
+    output = model_output(intent="refine", filters={"media": "series"})
+    _, response = run_real(
+        real,
+        output,
+        follow_up(EPISODE, query="회차 조건은 빼고 시리즈 단위로 추천해 줘"),
+        condition_notice_enabled=True,
+    )
+    assert response.status_code == 503  # 검색은 아직 연결되지 않았다
+
+
+def test_episode_release_keeps_the_title_exclusion_the_model_dropped(real):  # noqa: F811
+    previous = interpretation(filters={"scopeNote": "episode", "excludeTitles": ["나"]})
+    payload = body(
+        query="회차 조건은 빼고 시리즈 단위로 추천해 줘",
+        previousInterpretation=previous,
+        previousConditionNoticeCode=EPISODE,
+    )
+    _, response = run_real(real, lost_everything_output(), payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == EXCLUDE
+    assert "scopeNote" not in data["interpretation"]["filters"]
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["나"]
+
+
+def test_episode_number_again_keeps_the_episode(real):  # noqa: F811
+    output = model_output(intent="refine", filters={"media": "series"})
+    _, response = run_real(real, output, follow_up(EPISODE, query="3화로 추천해 줘"), condition_notice_enabled=True)
+    assert response.json()["messageCode"] == EPISODE
 
 
 def test_that_condition_fixes_a_model_that_released_the_wrong_type(real):  # noqa: F811
@@ -1227,11 +1270,11 @@ def test_negated_release_keeps_the_conditions_even_if_the_model_lost_them(real):
     assert data["interpretation"]["filters"]["runtimeMax"] == 40
 
 
-def test_compound_sentence_after_clarify_is_not_released_by_the_code(real):  # noqa: F811
-    # 되묻기에서는 모델이 상태를 내지 않는다. 종류가 둘 섞인 문장은 코드가 범위를 모르므로 풀지 않는다
+def test_compound_sentence_after_clarify_releases_only_the_verb_object(real):  # noqa: F811
+    # 되묻기에서는 모델이 상태를 내지 않는다. "유지하고"의 시간 제한은 두고 동사가 받는 제목 제외만 푼다
     data = outcome(real, "시간 제한은 유지하고 제목 제외만 빼줘", clarify_output()).json()
-    assert data["messageCode"] == EXCLUDE
-    assert data["interpretation"]["filters"]["excludeTitles"] == ["나"]
+    assert data["messageCode"] == TV_RUNTIME
+    assert "excludeTitles" not in data["interpretation"]["filters"]
     assert data["interpretation"]["filters"]["runtimeMax"] == 40
 
 
@@ -1240,3 +1283,309 @@ def test_new_title_survives_a_released_type_after_clarify(real):  # noqa: F811
     data = outcome(real, "기존 제목 제외는 빼고 새작품을 제외해 줘", output).json()
     assert data["messageCode"] == EXCLUDE
     assert data["interpretation"]["filters"]["excludeTitles"] == ["새작품"]
+
+
+# 리뷰 반영: 풀겠다고 말한 조건만 풀고, 말하지 않은 조건은 모델이 빠뜨려도 되돌린다 -----------------------
+
+
+def test_released_type_follows_the_model_and_the_others_come_back(real):  # noqa: F811
+    # 제목 제외만 말했다. 모델이 시간 제한까지 빠뜨렸어도 시간 제한은 돌아와 다음 안내가 나온다
+    data = outcome(real, "제목 제외는 빼줘").json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert "excludeTitles" not in data["interpretation"]["filters"]
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+
+
+def test_released_type_is_released_even_if_only_that_type_was_named(real):  # noqa: F811
+    # 시간 제한만 풀겠다고 했다. 모델이 제목 제외를 빠뜨려도 제목 제외는 돌아와 안내가 이어진다
+    data = outcome(real, "시간 제한은 빼줘").json()
+    assert data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["나"]
+    assert "runtimeMax" not in data["interpretation"]["filters"]
+
+
+def test_keep_and_release_in_one_sentence_when_the_model_lost_both(real):  # noqa: F811
+    # 리뷰 예시: "시간 제한은 유지하고 제목 제외만 빼줘". 모델이 둘 다 빠뜨려도 시간 제한은 돌아오고 제목 제외만 풀린다
+    data = outcome(real, "시간 제한은 유지하고 제목 제외만 빼줘").json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+    assert "excludeTitles" not in data["interpretation"]["filters"]
+
+
+def test_keep_and_release_in_one_sentence_when_the_model_got_it_backwards(real):  # noqa: F811
+    # 모델이 반대로 틀렸다(제목 제외는 남기고 시간 제한만 뺌). 코드가 문장대로 바로잡는다
+    output = model_output(intent="refine", exclude_titles=["나"])
+    data = outcome(real, "시간 제한은 유지하고 제목 제외만 빼줘", output).json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+    assert "excludeTitles" not in data["interpretation"]["filters"]
+
+
+def test_keep_wording_before_the_verb_object_is_respected(real):  # noqa: F811
+    data = outcome(real, "제목 제외는 그대로 두고 시간 제한만 빼줘").json()
+    assert data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["나"]
+    assert "runtimeMax" not in data["interpretation"]["filters"]
+
+
+def test_keep_and_release_in_one_sentence_follows_a_model_that_told_them_apart(real):  # noqa: F811
+    # 모델이 시간 제한은 남기고 제목 제외만 뺐다: 말한 대로다
+    output = model_output(intent="refine", filters={"media": "tv", "runtime_max": 40})
+    data = outcome(real, "시간 제한은 유지하고 제목 제외만 빼줘", output).json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert "excludeTitles" not in data["interpretation"]["filters"]
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+
+
+def test_both_named_without_a_keep_word_are_both_released(real):  # noqa: F811
+    assert outcome(real, "제목 제외랑 시간 제한 둘 다 빼줘").status_code == 503
+
+
+@pytest.mark.parametrize("code", CODES)
+def test_new_supported_condition_does_not_release_the_notice_condition(real, code):  # noqa: F811
+    # "코미디로 추천해 줘"는 풀겠다는 말이 없다. 모델이 이전 조건을 빠뜨려도 같은 안내가 나온다
+    output = model_output(intent="refine", filters={"genres_any": ["코미디"]})
+    _, response = run_real(real, output, follow_up(code, query="코미디로 추천해 줘"), condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == code
+    assert data["interpretation"]["filters"].items() >= previous_for(code)["filters"].items()
+
+
+def test_reference_release_with_a_new_genre_goes_on_to_search_stage(real):  # noqa: F811
+    output = model_output(intent="refine", filters={"genres_any": ["코미디"]})
+    query = "비슷한 작품을 찾는 조건은 빼고 코미디로 추천해 줘"
+    _, response = run_real(real, output, follow_up(REFERENCE, query=query), condition_notice_enabled=True)
+    assert response.status_code == 503  # 기준 작품이 풀렸고 남은 미지원 조건이 없다
+
+
+def test_releasing_people_keeps_the_notice_condition(real):  # noqa: F811
+    previous = interpretation(filters={"excludeTitles": ["나"], "people": ["배우 가"]})
+    payload = body(query="배우 조건은 빼줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+    _, response = run_real(real, lost_everything_output(), payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == EXCLUDE
+    assert "people" not in data["interpretation"]["filters"]  # 인물은 말한 대로 풀렸다
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["나"]
+
+
+def test_restart_still_follows_the_model(real):  # noqa: F811
+    _, response = run_real(
+        real,
+        model_output(intent="recommend"),
+        follow_both("새로 시작할게. 조건은 다 빼줘"),
+        condition_notice_enabled=True,
+    )
+    assert response.status_code == 503  # 이전 조건을 되돌리지 않는다
+
+
+# 2차 점검 반영: 해제 동사가 받는 대상, 해제 이행, 새 값 보존 ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("query", "kinds", "people"),
+    [
+        ("제목 제외는 빼줘", {EXCLUDE}, False),
+        ("제목 제외랑 시간 제한 둘 다 빼줘", {EXCLUDE, TV_RUNTIME}, False),
+        ("시간 제한은 유지하고 제목 제외만 빼줘", {EXCLUDE}, False),
+        ("제목 제외는 그대로 두고 시간 제한만 빼줘", {TV_RUNTIME}, False),
+        ("비슷한 작품을 찾는 조건은 빼고 코미디로 추천해 줘", {REFERENCE}, False),
+        ("회차 조건은 빼고 시리즈 단위로 추천해 줘", {EPISODE}, False),
+        ("제목 제외는 빼고 배우 가는 유지해 줘", {EXCLUDE}, False),  # 인물은 동사의 대상이 아니다
+        ("배우 조건은 빼줘", set(), True),
+        ("시간 제한 없이 추천해 줘", {TV_RUNTIME}, False),
+        # 낱말은 있어도 해제 동사가 받는 대상이 아니다
+        ("분량 부담 없이 볼 만한 코미디로 추천해 줘", set(), False),
+        ("시간 날 때 가볍게 추천해 줘", set(), False),
+        ("시리즈 단위로 추천해 줘", set(), False),
+        ("3화로 추천해 줘", set(), False),
+    ],
+)
+def test_named_targets_are_only_what_the_release_verb_takes(query, kinds, people):
+    from app.interpret import named_targets
+
+    assert named_targets(query) == (kinds, people)
+
+
+def tv_time_payload(query):
+    previous = interpretation(filters={"media": "tv", "runtimeMax": 40})
+    return body(query=query, previousInterpretation=previous, previousConditionNoticeCode=TV_RUNTIME)
+
+
+def test_effort_free_word_is_not_a_time_release(real):  # noqa: F811
+    # "분량 부담 없이"의 "없이"는 시간 제한 해제가 아니다. 모델이 시간을 빠뜨려도 시간 제한은 돌아와 안내가 이어진다
+    output = model_output(intent="refine", filters={"genres_any": ["코미디"]})
+    payload = tv_time_payload("분량 부담 없이 볼 만한 코미디로 추천해 줘")
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+
+
+def test_released_episode_is_removed_even_if_the_model_kept_it(real):  # noqa: F811
+    output = model_output(intent="refine", scope_note="episode", filters={"media": "series"})
+    query = "회차 조건은 빼고 시리즈 단위로 추천해 줘"
+    _, response = run_real(real, output, follow_up(EPISODE, query=query), condition_notice_enabled=True)
+    assert response.status_code == 503  # 회차가 풀렸고 남은 미지원 조건이 없다
+
+
+def test_released_episode_is_removed_from_the_remembered_search_sentence(real):  # noqa: F811
+    # 되묻기로 답해 이전 의미 검색 문장을 이어받아도 해제한 "3화"가 되살아나지 않는다. 제목 제외가 남아 안내가 나온다
+    previous = interpretation(
+        filters={"scopeNote": "episode", "excludeTitles": ["나"]}, semanticQuery="잔잔한 드라마 3화를 추천"
+    )
+    payload = body(
+        query="회차 조건은 빼고 시리즈 단위로 추천해 줘",
+        previousInterpretation=previous,
+        previousConditionNoticeCode=EPISODE,
+    )
+    _, response = run_real(real, clarify_output(), payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == EXCLUDE
+    assert "scopeNote" not in data["interpretation"]["filters"]
+    assert "3화" not in data["interpretation"]["semanticQuery"]
+    assert "잔잔한 드라마" in data["interpretation"]["semanticQuery"]
+
+
+def test_strip_episode_removes_the_expression_and_its_particle():
+    from app.interpret import strip_episode
+
+    assert strip_episode("잔잔한 드라마 3화를 추천") == "잔잔한 드라마 추천"
+    assert strip_episode("제3회 에피소드 2 회차 이야기") == "이야기"
+
+
+def test_that_condition_keeps_the_new_time_the_user_just_said(real):  # noqa: F811
+    # 시간 안내 뒤 "그 조건은 빼고 70분 이하로": 이전 40분만 풀고 이번에 새로 말한 70분은 남아 다시 판정된다
+    output = model_output(intent="refine", filters={"media": "tv", "runtime_max": 70})
+    payload = tv_time_payload("그 조건은 빼고 70분 이하로 다시 추천해 줘")
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == TV_RUNTIME  # TV에는 시간 조건을 쓸 수 없으니 새 값도 다시 안내한다
+    assert data["interpretation"]["filters"]["runtimeMax"] == 70
+
+
+# 3차 점검 반영: 계약 5.1절의 해제 예시, 지시어·부정·"없이"는 같은 해제 동사에 묶어 판정한다 ------------------------
+
+
+@pytest.mark.parametrize(
+    ("query", "kinds", "people"),
+    [
+        ("제목으로 제외하는 조건은 빼줘", {EXCLUDE}, False),  # 계약 5.1절 158행의 예시
+        ("특정 회차에 대한 조건은 없애 줘", {EPISODE}, False),
+        ("시간 제한은 빼지 말고 제목 제외만 빼줘", {EXCLUDE}, False),  # 부정은 그 동사에만 걸린다
+        ("제목 제외 없이 추천해 줘", {EXCLUDE}, False),
+        ("제목 없이 줄거리만 보고 추천해 줘", set(), False),  # "제목 없이"는 조건을 푼다는 말이 아니다
+        ("시간 제한은 빼지 말고 그대로 추천해 줘", set(), False),
+    ],
+)
+def test_release_examples_and_negation_are_tied_to_their_own_verb(query, kinds, people):
+    from app.interpret import named_targets
+
+    assert named_targets(query) == (kinds, people)
+
+
+@pytest.mark.parametrize(
+    ("query", "mode"),
+    [
+        ("그 조건은 빼줘", "type"),
+        ("그건 해제해 줘", "type"),
+        ("그 조건은 유지하고 무서운 장면은 빼줘", "hold"),  # 지시어는 해제 동사가 받을 때만 대상이다
+        ("그 조건은 빼지 말고 다른 3편 추천해 줘", "hold"),
+    ],
+)
+def test_demonstrative_release_needs_the_verb_to_take_it(query, mode):
+    from app.interpret import follow_up_mode
+
+    req = request(query=query, previousInterpretation=both_conditions(), previousConditionNoticeCode=EXCLUDE)
+    assert follow_up_mode(req) == mode
+
+
+def test_contract_example_releases_the_title_exclusion_even_if_the_model_kept_it(real):  # noqa: F811
+    # 5.1절 158행 "제목으로 제외하는 조건은 빼줘". 모델이 제외를 남겼어도 코드가 풀고 시간 제한은 돌아온다
+    output = model_output(intent="refine", exclude_titles=["나"], filters={"media": "tv", "runtime_max": 40})
+    data = outcome(real, "제목으로 제외하는 조건은 빼줘", output).json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert "excludeTitles" not in data["interpretation"]["filters"]
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+
+
+def test_negated_keep_does_not_block_the_other_release(real):  # noqa: F811
+    data = outcome(real, "시간 제한은 빼지 말고 제목 제외만 빼줘").json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert "excludeTitles" not in data["interpretation"]["filters"]
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+
+
+def test_title_word_with_without_does_not_release_the_title_exclusion(real):  # noqa: F811
+    data = outcome(real, "제목 없이 줄거리만 보고 추천해 줘").json()
+    assert data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["나"]
+
+
+def test_that_condition_kept_sentence_does_not_release_the_announced_type(real):  # noqa: F811
+    data = outcome(real, "그 조건은 유지하고 무서운 장면은 빼줘").json()
+    assert data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["나"]
+
+
+# 3차 점검 반영 2: 부정 동사 집합, 일반 "제목", 지시어와 직접 대상의 합 ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "그 조건은 없애지 말고 그대로 추천해 줘",
+        "제목 제외 조건을 없애지 말고 그대로 추천해 줘",
+        "제목 제외 조건은 무시하지 말고 그대로 추천해 줘",
+    ],
+)
+def test_negated_release_verbs_keep_the_conditions(real, query):  # noqa: F811
+    # 해제 동사에 쓰는 낱말("없애", "무시")은 부정("~지 말고")에도 같게 쓰인다. 풀지 말라는 말은 조건을 지키지 않는다
+    data = outcome(real, query).json()
+    assert data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["나"]
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+
+
+def test_episode_negated_release_keeps_the_episode(real):  # noqa: F811
+    output = model_output(intent="refine", filters={"media": "series"})
+    _, response = run_real(
+        real, output, follow_up(EPISODE, query="특정 회차에 대한 조건은 없애지 말아 줘"), condition_notice_enabled=True
+    )
+    assert response.json()["messageCode"] == EPISODE
+
+
+@pytest.mark.parametrize("query", ["제목은 빼고 줄거리만 보고 추천해 줘", "제목 없이 줄거리만 보고 추천해 줘"])
+def test_plain_word_title_is_not_the_exclusion_condition(real, query):  # noqa: F811
+    data = outcome(real, query).json()
+    assert data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["나"]
+
+
+def test_demonstrative_with_a_particle_releases_only_the_announced_type(real):  # noqa: F811
+    output = model_output(intent="refine", exclude_titles=["나"], filters={"media": "tv"})
+    data = outcome(real, "그 조건만 빼줘", output).json()
+    assert data["messageCode"] == TV_RUNTIME  # 직전 안내(제목 제외)만 풀린다
+    assert "excludeTitles" not in data["interpretation"]["filters"]
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40
+
+
+def test_demonstrative_and_named_target_in_one_sentence_release_both(real):  # noqa: F811
+    # 지시어가 가리킨 제목 제외와 직접 말한 시간 제한이 모두 풀려 남은 미지원 조건이 없다: 검색 단계로 간다
+    output = model_output(intent="refine", exclude_titles=["나"], filters={"media": "tv", "runtime_max": 40})
+    assert outcome(real, "그 조건은 빼고 시간 제한도 빼줘", output).status_code == 503
+
+
+@pytest.mark.parametrize(
+    ("query", "kinds"),
+    [
+        ("제목은 빼고 줄거리만 보고 추천해 줘", set()),
+        ("제목 조건은 빼줘", {EXCLUDE}),
+        ("그 조건은 빼고 시간 제한도 빼줘", {EXCLUDE, TV_RUNTIME}),
+        ("그 조건만 빼줘", {EXCLUDE}),
+    ],
+)
+def test_released_types_combines_the_demonstrative_and_named_targets(query, kinds):
+    from app.interpret import released_types
+
+    req = request(query=query, previousInterpretation=both_conditions(), previousConditionNoticeCode=EXCLUDE)
+    assert released_types(req) == kinds

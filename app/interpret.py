@@ -315,8 +315,8 @@ def zero_runtime_keys(request: RagRequest) -> frozenset[str]:
 
 # --- 직전 안내를 이어받는 후속 요청에서 "무엇을 풀었는가" -------------------------------------------------
 # 해제 대상이 문장에서 분명히 확인될 때만 푼다. 확인되지 않으면 모두 유지한다(틀려도 조건을 임의로 빼지 않는 쪽).
-RELEASE_VERB = re.compile(r"빼|해제|취소|풀어|풀고|지워|지우|없이|무시|상관\s*없|필요\s*없")
-NEGATED_RELEASE = re.compile(r"(빼|해제|취소|풀|지우|지워)\S{0,3}\s*(지\s*마|지\s*말|지\s*않|면\s*안)")
+RELEASE_VERB = re.compile(r"빼|해제|취소|풀어|풀고|지워|지우|없애|없이|무시|상관\s*없|필요\s*없")
+NEGATED_RELEASE = re.compile(r"(빼|해제|취소|풀|지우|지워|없애|무시)\S{0,3}\s*(지\s*마|지\s*말|지\s*않|면\s*안)")
 DEMONSTRATIVE = re.compile(r"(그|해당|이|저)\s*(조건|제한|제외|것|거|건)")
 # 문장에 이 낱말이 있으면 그 종류의 조건을 가리킨다
 TYPE_WORDS = {
@@ -332,18 +332,8 @@ RUNTIME_PAIRS = (("runtimeMin", "minRuntimeMinutes"), ("runtimeMax", "maxRuntime
 
 
 def released_types(request: RagRequest) -> set[str]:
-    """이번 문장이 풀겠다고 분명히 말한 미지원 조건의 종류. 코드가 없거나 확인되지 않으면 빈 집합이다.
-
-    "그 조건은 빼줘"처럼 대상을 말하지 않으면 직전 안내 코드가 가리키는 종류만 푼다. 종류를 직접 말하면 그 종류만이다.
-    "빼지 말고"처럼 부정이거나 해제 동사가 없거나 대상이 불분명하면 아무것도 풀지 않는다.
-    """
-    code, query = request.previousConditionNoticeCode, request.query or ""
-    if code is None or not RELEASE_VERB.search(query) or NEGATED_RELEASE.search(query):
-        return set()
-    named = {kind for kind, pattern in TYPE_WORDS.items() if pattern.search(query)}
-    if named:
-        return named
-    return {code} if DEMONSTRATIVE.search(query) else set()
+    """이번 문장이 풀겠다고 분명히 말한 미지원 조건의 종류. 코드가 없거나 확실하지 않으면 비어 있다(`release_plan`)."""
+    return release_plan(request)[1]
 
 
 # 직전 안내를 그대로 이어가는 짧은 응답("응", "다른 3편 추천해 줘"). 전체가 이런 문장일 때만 이어가기로 본다.
@@ -356,7 +346,7 @@ CONTINUATION = re.compile(
     re.IGNORECASE,
 )
 # "없이"는 "무서운 장면 없이"처럼 조건 해제가 아닌 새 조건에도 쓰여 이어가기 판단에서는 해제어로 보지 않는다
-RELEASE_STRICT = re.compile(r"빼|해제|취소|풀어|풀고|지워|지우|무시|상관\s*없|필요\s*없")
+RELEASE_STRICT = re.compile(r"빼|해제|취소|풀어|풀고|지워|지우|없애|무시|상관\s*없|필요\s*없")
 PEOPLE_WORDS = re.compile(r"인물|배우|감독|출연")
 RESTART = re.compile(r"처음부터|새로\s*(시작|추천)|새\s*추천|초기화|리셋|처음으로")
 TITLE_LIST_MAX = 100  # 계약 Names의 상한(app/schemas.py)과 같다
@@ -383,74 +373,110 @@ def continues_notice(request: RagRequest) -> bool:
     query = unicodedata.normalize("NFKC", request.query or "").strip()
     if restarts(request):
         return False
-    return bool(CONTINUATION.fullmatch(query)) or bool(
-        RELEASE_STRICT.search(query) and not NEGATED_RELEASE.search(query)
+    return (
+        bool(CONTINUATION.fullmatch(query))
+        or bool(RELEASE_STRICT.search(query) and not NEGATED_RELEASE.search(query))
+        or release_plan(request)[0] in ("named", "type")
     )
 
 
-def follow_up_mode(request: RagRequest) -> str:
-    """직전 안내를 이어받는 요청에서 코드가 얼마나 개입하는가.
+# 해제 동사가 받는 대상: "제목 제외는 빼줘", "시간 제한과 제목 제외 둘 다 빼줘", "비슷한 작품을 찾는 조건은 빼고".
+# 대상과 동사 사이에는 조사·"조건/제한" 같은 말만 올 수 있다. "분량 부담 없이"처럼 다른 말이 끼면 대상이 아니다.
+_TYPE_ANY = "(?:" + "|".join(f"(?:{p.pattern})" for p in (*TYPE_WORDS.values(), PEOPLE_WORDS)) + ")"
+_OBJECT_FILL = (
+    r"(?:\s*(?:제한|조건|지정|제외|표현|작품|영화|드라마|찾는|하는|했던|있는|에\s*대한|에\s*관한|으로|로"
+    r"|만|은|는|을|를|도|이랑|랑|와|과|하고|및|이|가|,))*"
+)
+_ALL = r"(?:(?:둘|모두|전부)\s*(?:다)?\s*)?"
+RELEASE_TARGET = re.compile(rf"(?P<objs>(?:{_TYPE_ANY}{_OBJECT_FILL}\s*)+){_ALL}(?P<verb>{RELEASE_VERB.pattern})")
+# "그 조건은 빼줘": 지시어도 해제 동사가 받을 때만 대상이다("그 조건은 유지하고 무서운 장면은 빼줘"는 아니다)
+DEMONSTRATIVE_TARGET = re.compile(
+    rf"(?:그|해당|이|저)\s*(?:조건|제한|제외|것|거|건)(?:은|는|을|를|만)?\s*{_ALL}(?P<verb>{RELEASE_STRICT.pattern})"
+)
+CONDITION_WORD_END = re.compile(r"(?:제한|조건|제외|지정)\s*$")
+# 제목으로 제외하는 조건을 가리키는 말(일반 "제목"만으로는 제외 조건이 아니다)
+EXCLUDE_CONDITION = re.compile(r"제외|제목\s*(?:조건|지정|제한)")
 
-    실제 모델 20건 확인 결과(모델은 이어가기를 안정적으로 하고, 종류를 직접 말한 해제도 정확했다)에 따라, 코드는
-    모델이 확실히 틀리기 쉬운 곳에만 개입한다.
-    - "hold": 짧은 동의·재요청이거나 해제 대상이 불분명한 해제. 이전 미지원 조건을 모두 유지한다.
-    - "type": "그 조건은 빼줘"처럼 대상을 말하지 않은 해제. 직전 안내 코드의 종류만 풀고 나머지는 유지한다.
-    - "model": 그 밖의 문장(종류를 직접 말한 해제 포함)과 재시작. 모델 출력을 그대로 따른다.
+
+def _release_matches(pattern: re.Pattern, query: str):
+    """해제 동사가 받는 대상을 찾는다. "빼지 말고"처럼 그 동사가 부정이면 제외한다."""
+    for match in pattern.finditer(query):
+        if NEGATED_RELEASE.match(query, match.start("verb")):
+            continue  # 이 동사는 풀지 말라는 말이다
+        if (
+            match.group("verb") == "없이"
+            and pattern is RELEASE_TARGET
+            and not CONDITION_WORD_END.search(match.group("objs"))
+        ):
+            continue  # "제목 없이 줄거리만"처럼 조건을 푼다는 말이 아니다
+        yield match
+
+
+def named_targets(query: str) -> tuple[set[str], bool]:
+    """해제 동사가 받는 미지원 조건의 종류와 인물 조건(지원 조건) 해제 여부."""
+    kinds: set[str] = set()
+    people = False
+    for match in _release_matches(RELEASE_TARGET, query):
+        objs = match.group("objs")
+        found = {kind for kind, pattern in TYPE_WORDS.items() if pattern.search(objs)}
+        if not EXCLUDE_CONDITION.search(objs):
+            found.discard("EXCLUDE_TITLE_UNSUPPORTED")  # "제목은 빼고 줄거리만 보고"의 제목은 제외 조건이 아니다
+        kinds |= found
+        people = people or bool(PEOPLE_WORDS.search(objs))
+    return kinds, people
+
+
+def release_plan(request: RagRequest) -> tuple[str, set[str], bool]:
+    """직전 안내를 이어받는 요청에서 코드가 무엇을 푸는가: (방식, 풀 미지원 조건 종류, 인물 조건을 풀지).
+
+    코드는 풀겠다는 것이 확실할 때만 풀고, 그 밖에는 이전 조건을 모두 유지한다(5.1절 156·159행). 모델이 이전 조건을
+    빠뜨려도 되돌린다. 대상·지시어·부정은 모두 같은 해제 동사에 묶어 판정한다.
+    - "model": 코드가 없는 요청과 재시작. 모델 출력을 그대로 따른다.
+    - "hold": 풀겠다는 말이 없거나("응", "코미디로 추천해 줘"), 풀지 말라고 했거나, 대상이 불분명하다. 이전 조건을
+      모두 유지한다.
+    - "type": "그 조건은 빼줘". 직전 안내 코드의 종류만 푼다.
+    - "named": 해제 동사가 받는 대상을 직접 말했다. 그 종류만 푼다(같은 문장에서 유지하겠다고 한 조건은 풀지 않는다).
     """
     query = unicodedata.normalize("NFKC", request.query or "").strip()
-    if request.previousConditionNoticeCode is None or restarts(request):
-        return "model"
+    code = request.previousConditionNoticeCode
+    if code is None or restarts(request):
+        return "model", set(), False
     if CONTINUATION.fullmatch(query):
-        return "hold"
-    if RELEASE_VERB.search(query) and NEGATED_RELEASE.search(query):
-        return "hold"  # "빼지 말고"처럼 풀지 말라고 분명히 말했다: 이전 조건을 유지한다
-    if RELEASE_STRICT.search(query):
-        if any(pattern.search(query) for pattern in TYPE_WORDS.values()):
-            return "model"  # 종류를 직접 말했다: 모델이 그 범위를 정확히 풀었다(복합 문장 포함)
-        if DEMONSTRATIVE.search(query):
-            return "type"  # "그 조건은 빼줘": 같은 문장에 새 조건(배우 등)을 더해도 직전 안내 종류만 푼다
-        return "model" if PEOPLE_WORDS.search(query) else "hold"  # 인물 조건 해제는 모델이 정확했다
-    return "model"
+        return "hold", set(), False
+    kinds, people = named_targets(query)
+    demonstrative = any(True for _ in _release_matches(DEMONSTRATIVE_TARGET, query))
+    if demonstrative:
+        kinds = kinds | {code}  # "그 조건은 빼고 시간 제한도 빼줘": 지시어가 가리킨 직전 안내 종류도 푼다
+    if kinds or people:
+        mode = "type" if demonstrative and kinds == {code} and not people else "named"
+        return mode, kinds, people  # "시간 제한은 유지하고 제목 제외만 빼줘"도 동사가 받는 제목 제외만 푼다
+    return "hold", set(), False
 
 
-def drop_released_kinds(request: RagRequest, filters: dict, saved: dict) -> dict:
-    """문장이 직접 말하거나 "그 조건"으로 가리킨 미지원 조건 한 종류를 지운다(되묻기를 이어갈 때만 쓴다).
+def follow_up_mode(request: RagRequest) -> str:
+    return release_plan(request)[0]
 
-    종류가 둘 이상 섞인 복합 문장은 코드가 범위를 알 수 없으므로 풀지 않는다(조건을 임의로 풀지 않는다).
-    목록은 이전 값만 지우고, 이번에 새로 말한 값은 남긴다.
-    """
-    kinds = released_types(request)
-    if len(kinds) != 1:
-        return filters
-    keys = {
-        "EPISODE_TARGET_UNSUPPORTED": ("scopeNote",),
-        "REFERENCE_TITLE_UNSUPPORTED": ("referenceTitles",),
-        "EXCLUDE_TITLE_UNSUPPORTED": ("excludeTitles",),
-        "TV_RUNTIME_UNSUPPORTED": tuple(camel for camel, _ in RUNTIME_PAIRS),
-    }[next(iter(kinds))]
-    kept = dict(filters)
-    for key in keys:
-        if isinstance(kept.get(key), list):
-            fresh = [value for value in kept[key] if value not in saved.get(key, [])]
-            if fresh:
-                kept[key] = fresh
-                continue
-        kept.pop(key, None)
-    return kept
+
+def _tv_times(before: dict, effective: dict) -> dict:
+    """직전 해석에 남은 TV 시간 경계(filters 또는 effectiveConditions). 값이 없으면 빈 값이다."""
+    return {camel: before.get(camel, effective.get(public)) for camel, public in RUNTIME_PAIRS}
+
+
+def _had_tv_time(before: dict, effective: dict) -> bool:
+    return before.get("media") == "tv" and any(value is not None for value in _tv_times(before, effective).values())
 
 
 def hold_unsupported(request: RagRequest, filters: dict) -> dict:
-    """직전 안내를 이어받는 요청의 미지원 조건을 코드가 바로잡는다(공통 스키마 5.1절, `follow_up_mode` 참고).
+    """직전 안내를 이어받는 요청의 미지원 조건을 코드가 바로잡는다(공통 스키마 5.1절, `release_plan` 참고).
 
-    "hold"에서는 이전 미지원 조건을 모두 유지하고(모델이 빠뜨렸으면 되돌린다), "type"에서는 직전 안내 종류만 풀고
-    나머지를 유지한다. 새로 말한 값은 풀지 않는다. "model"과 코드가 없는 요청은 모델 출력을 그대로 둔다.
+    풀겠다고 확실히 말한 종류만 풀고(이전 값만 지우고 이번에 새로 말한 값은 남긴다), 나머지 이전 조건은 모델이
+    빠뜨렸으면 되돌린다. "model"과 코드가 없는 요청은 모델 출력을 그대로 둔다.
     매체를 드라마·예능으로 바꾸면 시간 조건은 쓰지 않으므로 되돌리지 않고(정책), 영화로 바꾸면 시간은 영화에도 적용된다.
     """
     previous = request.previousInterpretation
-    mode = follow_up_mode(request)
+    mode, released, people_released = release_plan(request)
     if previous is None or mode == "model":
         return filters
-    released = {request.previousConditionNoticeCode} if mode == "type" else set()
     before = previous.filters.model_dump(exclude_unset=True)
     effective = previous.effectiveConditions.model_dump(exclude_unset=True)
     held = dict(filters)
@@ -471,14 +497,15 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
             # 모델이 목록의 일부만 돌려줘도 저장된 값은 풀겠다는 말이 없으면 유지한다(새로 말한 값은 더한다)
             # 저장된 값을 앞에 두고 상한까지만 둔다(상한을 넘기면 502가 되므로 새 값부터 자른다)
             held[key] = list(dict.fromkeys([*before[key], *held[key]]))[:TITLE_LIST_MAX]
-    # 지원 조건인 인물은 이어가기에서 모델이 빠뜨렸으면 되돌린다(5.1절: 지원 조건은 기존 규칙대로 유지)
-    if "people" in before and "people" not in held:
-        held["people"] = before["people"]
-    times = {camel: before.get(camel, effective.get(public)) for camel, public in RUNTIME_PAIRS}
-    if before.get("media") == "tv" and any(value is not None for value in times.values()):
+    # 지원 조건인 인물은 풀겠다는 말이 없으면 모델이 빠뜨렸어도 되돌린다(5.1절: 지원 조건은 기존 규칙대로 유지)
+    if "people" in before and "people" not in held and not people_released:
+        held["people"] = before["people"]  # 인물 해제는 일부만 풀 수 있어(배우 한 명만) 모델 출력을 따른다
+    times = _tv_times(before, effective)
+    if _had_tv_time(before, effective):
         if "TV_RUNTIME_UNSUPPORTED" in released:
-            for camel in times:
-                held.pop(camel, None)
+            for camel, value in times.items():
+                if held.get(camel) == value:
+                    held.pop(camel, None)  # 이전 시간 경계만 푼다. 이번에 새로 말한 시간은 남긴다
         elif held.get("media") in (None, "tv", "movie"):
             if held.get("media") is None:
                 held["media"] = "tv"
@@ -486,6 +513,16 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
                 if value is not None and camel not in held:
                     held[camel] = value
     return held
+
+
+# 회차 지정 표현("3화", "제3회", "에피소드 2", "회차"). 해제한 표현이 이전 의미 검색 문장에서 되살아나지 않게 한다
+EPISODE_EXPRESSION = re.compile(r"제?\s*[0-9]+\s*(?:화|회차|회)|에피소드\s*[0-9]*|회차")
+
+
+def strip_episode(semantic: str) -> str:
+    cleaned = EPISODE_EXPRESSION.sub(" ", semantic)
+    cleaned = re.sub(rf"(?:^|\s)[{PARTICLES}](?=\s|$)", " ", cleaned)  # 표현을 지우고 남은 조사
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def released_titles(request: RagRequest, filters: dict) -> list[str]:
@@ -640,12 +677,12 @@ async def interpret(
             {**saved, **filters},  # 모델이 뽑은 현재 조건이 우선
             previous.semanticQuery,
         )
-        # 되묻기에서는 모델이 상태를 내지 않았으므로, 종류를 직접 말한 해제는 코드가 반영한다
-        filters = drop_released_kinds(request, filters, saved)
     if intent in ("recommend", "refine"):
         filters = hold_unsupported(request, filters)
     released = released_titles(request, filters)
     semantic = strip_titles(semantic, released)
+    if "EPISODE_TARGET_UNSUPPORTED" in released_types(request):
+        semantic = strip_episode(semantic)
     if intent in ("recommend", "refine") and not semantic:
         # 해제한 조건 표현이 다시 들어가지 않게, 이어받는 요청의 빈 문장은 이전 문장(제목 제거)으로 채운다
         fallback = strip_titles(previous.semanticQuery, released) if released and previous else ""
