@@ -1643,3 +1643,49 @@ def test_long_sentence_with_a_demonstrative_release_also_keeps_everything():
     )
     assert follow_up_mode(short) == "type"
     assert follow_up_mode(long_) == "hold"  # 너무 긴 문장은 해제로 읽지 않는다
+
+
+# 새 문장 실제 확인에서 나온 오해: 기준 작품을 풀겠다는 말을 모델이 그 작품의 제외로 읽었다 ---------------
+
+
+def inception_follow_up(query):
+    previous = interpretation(filters={"referenceTitles": ["인셉션"]})
+    return body(query=query, previousInterpretation=previous, previousConditionNoticeCode=REFERENCE)
+
+
+def reference_misread_output(**changes):
+    # 실제 모델이 낸 출력과 같은 모양: 기준 작품 "인셉션"을 풀라는 말을 제외 제목으로 바꿔 냈다
+    return model_output(intent="refine", exclude_titles=["인셉션"], filters={"genres_any": ["드라마"]}, **changes)
+
+
+@pytest.mark.parametrize("query", ["기준 작품은 빼 줘", "비슷한 작품을 찾는 조건은 빼고 잔잔한 드라마로 추천해 줘"])
+def test_released_reference_is_not_turned_into_an_exclusion(real, query):  # noqa: F811
+    # 모델이 풀린 기준 작품을 새 제외 제목으로 바꿔도, 사용자가 그 제목을 쓰지 않았으면 제외로 보지 않는다
+    _, response = run_real(real, reference_misread_output(), inception_follow_up(query), condition_notice_enabled=True)
+    assert response.status_code == 503  # 미지원 조건이 남지 않아 검색 단계로 간다
+
+
+def test_reference_title_named_by_the_user_stays_an_exclusion(real):  # noqa: F811
+    # 사용자가 "인셉션"을 직접 말했으니 진짜 제외다
+    query = "기준 작품은 빼고 인셉션은 제외해 줘"
+    _, response = run_real(real, reference_misread_output(), inception_follow_up(query), condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["인셉션"]
+
+
+def test_other_new_exclusion_is_kept_when_the_reference_is_released(real):  # noqa: F811
+    output = model_output(intent="refine", exclude_titles=["인셉션", "기생충"])
+    _, response = run_real(
+        real, output, inception_follow_up("기준 작품은 빼고 기생충은 제외해 줘"), condition_notice_enabled=True
+    )
+    data = response.json()
+    assert data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["기생충"]
+
+
+def test_reference_exclusion_without_a_release_stays(real):  # noqa: F811
+    # 기준 작품을 풀겠다는 말이 아니면(예: "인셉션은 빼고") 모델이 낸 제외 제목을 건드리지 않는다
+    output = model_output(intent="refine", reference_titles=["인셉션"], exclude_titles=["인셉션"])
+    _, response = run_real(real, output, inception_follow_up("인셉션은 빼고 추천해 줘"), condition_notice_enabled=True)
+    assert response.json()["interpretation"]["filters"]["excludeTitles"] == ["인셉션"]

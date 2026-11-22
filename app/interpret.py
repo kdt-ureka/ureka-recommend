@@ -506,6 +506,20 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
             # 모델이 목록의 일부만 돌려줘도 저장된 값은 풀겠다는 말이 없으면 유지한다(새로 말한 값은 더한다)
             # 저장된 값을 앞에 두고 상한까지만 둔다(상한을 넘기면 502가 되므로 새 값부터 자른다)
             held[key] = list(dict.fromkeys([*before[key], *held[key]]))[:TITLE_LIST_MAX]
+    if "REFERENCE_TITLE_UNSUPPORTED" in released and isinstance(held.get("excludeTitles"), list):
+        # 기준 작품을 풀겠다고 했는데 모델이 그 작품을 새 제외 제목으로 바꿔 냈다("빼"를 제외로 읽은 오해).
+        # 사용자가 문장에 그 제목을 직접 쓰지 않았다면 새 제외로 보지 않는다. 제목을 썼거나 원래 제외였다면 남긴다.
+        spoken = unicodedata.normalize("NFKC", request.query or "")
+        reference = before.get("referenceTitles", [])
+        kept = [
+            t
+            for t in held["excludeTitles"]
+            if t in before.get("excludeTitles", []) or t not in reference or t in spoken
+        ]
+        if kept:
+            held["excludeTitles"] = kept
+        else:
+            held.pop("excludeTitles", None)
     # 지원 조건인 인물은 풀겠다는 말이 없으면 모델이 빠뜨렸어도 되돌린다(5.1절: 지원 조건은 기존 규칙대로 유지)
     if "people" in before and "people" not in held and not people_released:
         held["people"] = before["people"]  # 인물 해제는 일부만 풀 수 있어(배우 한 명만) 모델 출력을 따른다
