@@ -385,10 +385,12 @@ def continues_notice(request: RagRequest) -> bool:
 _TYPE_ANY = "(?:" + "|".join(f"(?:{p.pattern})" for p in (*TYPE_WORDS.values(), PEOPLE_WORDS)) + ")"
 _OBJECT_FILL = (
     r"(?:\s*(?:제한|조건|지정|제외|표현|작품|영화|드라마|찾는|하는|했던|있는|에\s*대한|에\s*관한|으로|로"
-    r"|만|은|는|을|를|도|이랑|랑|와|과|하고|및|이|가|,))*"
+    r"|만|은|는|을|를|도|이랑|랑|와|과|하고|및|이|가|,))*+"
 )
 _ALL = r"(?:(?:둘|모두|전부)\s*(?:다)?\s*)?"
-RELEASE_TARGET = re.compile(rf"(?P<objs>(?:{_TYPE_ANY}{_OBJECT_FILL}\s*)+){_ALL}(?P<verb>{RELEASE_VERB.pattern})")
+# 대상 낱말과 채우는 낱말("제외", "작품" 등)이 겹쳐서 되돌아가며 다시 읽으면 입력 길이에 지수로 늘어난다.
+# 소유 한정자(`*+`, `++`)로 한 번 읽은 것을 다시 나누지 않아 입력 길이에 비례하는 시간만 쓴다.
+RELEASE_TARGET = re.compile(rf"(?P<objs>(?:{_TYPE_ANY}{_OBJECT_FILL}\s*)++){_ALL}(?P<verb>{RELEASE_VERB.pattern})")
 # "그 조건은 빼줘": 지시어도 해제 동사가 받을 때만 대상이다("그 조건은 유지하고 무서운 장면은 빼줘"는 아니다)
 DEMONSTRATIVE_TARGET = re.compile(
     rf"(?:그|해당|이|저)\s*(?:조건|제한|제외|것|거|건)(?:은|는|을|를|만)?\s*{_ALL}(?P<verb>{RELEASE_STRICT.pattern})"
@@ -400,6 +402,8 @@ EXCLUDE_CONDITION = re.compile(r"제외|제목\s*(?:조건|지정|제한)")
 
 def _release_matches(pattern: re.Pattern, query: str):
     """해제 동사가 받는 대상을 찾는다. "빼지 말고"처럼 그 동사가 부정이면 제외한다."""
+    if len(query) > RELEASE_QUERY_MAX:
+        return
     for match in pattern.finditer(query):
         if NEGATED_RELEASE.match(query, match.start("verb")):
             continue  # 이 동사는 풀지 말라는 말이다
@@ -412,10 +416,15 @@ def _release_matches(pattern: re.Pattern, query: str):
         yield match
 
 
+RELEASE_QUERY_MAX = 300  # 해제를 말하는 문장은 짧다. 이보다 긴 문장은 해제로 읽지 않고 이전 조건을 모두 유지한다
+
+
 def named_targets(query: str) -> tuple[set[str], bool]:
     """해제 동사가 받는 미지원 조건의 종류와 인물 조건(지원 조건) 해제 여부."""
     kinds: set[str] = set()
     people = False
+    if len(query) > RELEASE_QUERY_MAX or not RELEASE_VERB.search(query):
+        return kinds, people
     for match in _release_matches(RELEASE_TARGET, query):
         objs = match.group("objs")
         found = {kind for kind, pattern in TYPE_WORDS.items() if pattern.search(objs)}

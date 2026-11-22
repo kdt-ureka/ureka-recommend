@@ -1589,3 +1589,57 @@ def test_released_types_combines_the_demonstrative_and_named_targets(query, kind
 
     req = request(query=query, previousInterpretation=both_conditions(), previousConditionNoticeCode=EXCLUDE)
     assert released_types(req) == kinds
+
+
+# 보안 검토 반영: 해제 판정 정규식의 되돌아가기 폭발 방지 -----------------------------------------------------------
+
+
+def test_release_target_regex_stays_fast_on_adversarial_input():
+    # 대상 낱말과 채우는 낱말이 겹치는 입력(요청의 query는 2000자까지)에서도 시간이 입력 길이에 비례해야 한다.
+    # 별도 프로세스에서 시간 제한을 두어, 되돌아가기가 되살아나면 시험이 걸려 있지 않고 실패한다.
+    import subprocess
+    import sys
+
+    code = """
+from app.interpret import RELEASE_TARGET, DEMONSTRATIVE_TARGET
+inputs = [
+    "제외" * 100 + "x",
+    "제외 작품 영화 드라마 " * 40 + "x",
+    "비슷한 작품을 같은 영화 " * 40 + "x",
+    "그 조건은 " * 200,
+]
+for query in inputs:
+    for pattern in (RELEASE_TARGET, DEMONSTRATIVE_TARGET):
+        list(pattern.finditer(query))
+print("ok")
+"""
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20)
+    assert done.returncode == 0 and done.stdout.strip() == "ok", done.stderr
+
+
+def test_long_sentences_are_not_read_as_release_and_keep_everything():
+    from app.interpret import RELEASE_QUERY_MAX, named_targets
+
+    short = "제목 제외는 빼줘"
+    assert named_targets(short) == ({EXCLUDE}, False)
+    assert named_targets(short + " " + "가" * RELEASE_QUERY_MAX) == (set(), False)  # 너무 긴 문장은 해제로 읽지 않는다
+
+
+def test_sentence_without_a_release_verb_is_not_parsed():
+    from app.interpret import named_targets
+
+    assert named_targets("제외" * 150 + "x") == (set(), False)
+
+
+def test_long_sentence_with_a_demonstrative_release_also_keeps_everything():
+    from app.interpret import RELEASE_QUERY_MAX, follow_up_mode
+
+    both = both_conditions()
+    short = request(query="그 조건은 빼줘", previousInterpretation=both, previousConditionNoticeCode=EXCLUDE)
+    long_ = request(
+        query="그 조건은 빼줘 " + "가" * RELEASE_QUERY_MAX,
+        previousInterpretation=both,
+        previousConditionNoticeCode=EXCLUDE,
+    )
+    assert follow_up_mode(short) == "type"
+    assert follow_up_mode(long_) == "hold"  # 너무 긴 문장은 해제로 읽지 않는다
