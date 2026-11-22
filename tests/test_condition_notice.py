@@ -1674,14 +1674,35 @@ def test_reference_title_named_by_the_user_stays_an_exclusion(real):  # noqa: F8
     assert data["interpretation"]["filters"]["excludeTitles"] == ["인셉션"]
 
 
-def test_other_new_exclusion_is_kept_when_the_reference_is_released(real):  # noqa: F811
+def test_explicit_exclusion_word_keeps_every_exclusion_the_model_gave(real):  # noqa: F811
+    # "제외해 줘"가 있으면 모델이 낸 제외가 진짜 요청일 수 있어 하나도 버리지 않는다(조건을 조용히 잃지 않는다)
     output = model_output(intent="refine", exclude_titles=["인셉션", "기생충"])
     _, response = run_real(
         real, output, inception_follow_up("기준 작품은 빼고 기생충은 제외해 줘"), condition_notice_enabled=True
     )
     data = response.json()
     assert data["messageCode"] == EXCLUDE
-    assert data["interpretation"]["filters"]["excludeTitles"] == ["기생충"]
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["인셉션", "기생충"]
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["기준 작품은 빼고 처음에 말한 그 영화는 후보에서 제외해 줘", "기준 작품은 빼고 인셉션 말고 다른 거 추천해 줘"],
+)
+def test_exclusion_wording_without_the_title_is_not_discarded(real, query):  # noqa: F811
+    # 제목이 문장에 없어도(지시어, 표기 차이) 제외를 말하는 낱말이 있으면 새 제외를 버려 검색으로 보내지 않는다
+    _, response = run_real(real, reference_misread_output(), inception_follow_up(query), condition_notice_enabled=True)
+    assert response.json()["messageCode"] == EXCLUDE
+
+
+def test_title_mentioned_with_a_release_verb_only_is_still_the_misread(real):  # noqa: F811
+    _, response = run_real(
+        real,
+        reference_misread_output(),
+        inception_follow_up("인셉션 같은 작품을 찾는 조건은 빼줘"),
+        condition_notice_enabled=True,
+    )
+    assert response.status_code == 503  # 제외를 말하는 낱말이 없다: 모델이 만든 제외는 오해로 본다
 
 
 def test_reference_exclusion_without_a_release_stays(real):  # noqa: F811
@@ -1689,3 +1710,34 @@ def test_reference_exclusion_without_a_release_stays(real):  # noqa: F811
     output = model_output(intent="refine", reference_titles=["인셉션"], exclude_titles=["인셉션"])
     _, response = run_real(real, output, inception_follow_up("인셉션은 빼고 추천해 줘"), condition_notice_enabled=True)
     assert response.json()["interpretation"]["filters"]["excludeTitles"] == ["인셉션"]
+
+
+# 최종 점검 반영: 부정, 대체 의미 검색 문장 ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "query", ["시간 제한은 필요 없지 않아요. 그대로 추천해 줘", "시간 제한은 상관없지 않아. 그대로"]
+)
+def test_negated_need_and_care_phrases_keep_the_conditions(real, query):  # noqa: F811
+    from app.interpret import named_targets
+
+    assert named_targets(query) == (set(), False)
+    output = model_output(intent="refine", exclude_titles=["나"], filters={"media": "tv", "runtime_max": 40})
+    data = outcome(real, query, output).json()
+    assert data["messageCode"] == EXCLUDE
+    assert data["interpretation"]["filters"]["runtimeMax"] == 40  # 모델이 보존한 조건을 코드가 지우지 않는다
+
+
+def test_blank_search_sentence_fallback_does_not_bring_back_the_released_episode(real):  # noqa: F811
+    previous = interpretation(
+        filters={"scopeNote": "episode", "excludeTitles": ["나"], "media": "tv", "runtimeMax": 40},
+        semanticQuery="3화",
+    )
+    payload = body(
+        query="회차 조건이랑 제목 제외 둘 다 빼줘", previousInterpretation=previous, previousConditionNoticeCode=EPISODE
+    )
+    output = model_output(intent="refine", semantic_query="")  # 모델이 빈 문장을 냈다
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert "3화" not in data["interpretation"]["semanticQuery"]

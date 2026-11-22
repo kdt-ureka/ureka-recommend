@@ -316,7 +316,12 @@ def zero_runtime_keys(request: RagRequest) -> frozenset[str]:
 # --- 직전 안내를 이어받는 후속 요청에서 "무엇을 풀었는가" -------------------------------------------------
 # 해제 대상이 문장에서 분명히 확인될 때만 푼다. 확인되지 않으면 모두 유지한다(틀려도 조건을 임의로 빼지 않는 쪽).
 RELEASE_VERB = re.compile(r"빼|해제|취소|풀어|풀고|지워|지우|없애|없이|무시|상관\s*없|필요\s*없")
-NEGATED_RELEASE = re.compile(r"(빼|해제|취소|풀|지우|지워|없애|무시)\S{0,3}\s*(지\s*마|지\s*말|지\s*않|면\s*안)")
+# 해제 동사(RELEASE_VERB)와 같은 낱말 집합이어야 한다("필요 없지 않아요", "없애지 말고")
+NEGATED_RELEASE = re.compile(
+    r"(빼|해제|취소|풀|지우|지워|없애|무시|필요\s*없|상관\s*없)\S{0,3}\s*(지\s*마|지\s*말|지\s*않|면\s*안)"
+)
+# 제외를 말하는 낱말. 기준 작품 해제 문장에 이 낱말이 있으면 모델이 낸 제외는 진짜 요청일 수 있다
+EXCLUSION_WORDS = re.compile(r"제외|말고|걸러")
 DEMONSTRATIVE = re.compile(r"(그|해당|이|저)\s*(조건|제한|제외|것|거|건)")
 # 문장에 이 낱말이 있으면 그 종류의 조건을 가리킨다
 TYPE_WORDS = {
@@ -389,7 +394,7 @@ _OBJECT_FILL = (
 )
 _ALL = r"(?:(?:둘|모두|전부)\s*(?:다)?\s*)?"
 # 대상 낱말과 채우는 낱말("제외", "작품" 등)이 겹쳐서 되돌아가며 다시 읽으면 입력 길이에 지수로 늘어난다.
-# 소유 한정자(`*+`, `++`)로 한 번 읽은 것을 다시 나누지 않아 입력 길이에 비례하는 시간만 쓴다.
+# 소유 한정자(`*+`, `++`)로 한 번 읽은 것을 한 시작 위치에서 다시 나누지 않는다(시간은 시험으로 확인했다).
 RELEASE_TARGET = re.compile(rf"(?P<objs>(?:{_TYPE_ANY}{_OBJECT_FILL}\s*)++){_ALL}(?P<verb>{RELEASE_VERB.pattern})")
 # "그 조건은 빼줘": 지시어도 해제 동사가 받을 때만 대상이다("그 조건은 유지하고 무서운 장면은 빼줘"는 아니다)
 DEMONSTRATIVE_TARGET = re.compile(
@@ -506,16 +511,15 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
             # 모델이 목록의 일부만 돌려줘도 저장된 값은 풀겠다는 말이 없으면 유지한다(새로 말한 값은 더한다)
             # 저장된 값을 앞에 두고 상한까지만 둔다(상한을 넘기면 502가 되므로 새 값부터 자른다)
             held[key] = list(dict.fromkeys([*before[key], *held[key]]))[:TITLE_LIST_MAX]
-    if "REFERENCE_TITLE_UNSUPPORTED" in released and isinstance(held.get("excludeTitles"), list):
+    if (
+        "REFERENCE_TITLE_UNSUPPORTED" in released
+        and isinstance(held.get("excludeTitles"), list)
+        and not EXCLUSION_WORDS.search(unicodedata.normalize("NFKC", request.query or ""))
+    ):
         # 기준 작품을 풀겠다고 했는데 모델이 그 작품을 새 제외 제목으로 바꿔 냈다("빼"를 제외로 읽은 오해).
-        # 사용자가 문장에 그 제목을 직접 쓰지 않았다면 새 제외로 보지 않는다. 제목을 썼거나 원래 제외였다면 남긴다.
-        spoken = unicodedata.normalize("NFKC", request.query or "")
+        # 문장에 제외를 말하는 낱말("제외", "말고", "걸러")이 없을 때만 보정한다. 있으면 진짜 제외 요청일 수 있어 둔다.
         reference = before.get("referenceTitles", [])
-        kept = [
-            t
-            for t in held["excludeTitles"]
-            if t in before.get("excludeTitles", []) or t not in reference or t in spoken
-        ]
+        kept = [t for t in held["excludeTitles"] if t in before.get("excludeTitles", []) or t not in reference]
         if kept:
             held["excludeTitles"] = kept
         else:
@@ -708,8 +712,12 @@ async def interpret(
         semantic = strip_episode(semantic)
     if intent in ("recommend", "refine") and not semantic:
         # 해제한 조건 표현이 다시 들어가지 않게, 이어받는 요청의 빈 문장은 이전 문장(제목 제거)으로 채운다
-        fallback = strip_titles(previous.semanticQuery, released) if released and previous else ""
-        semantic = fallback or (DEFAULT_SEMANTIC if released else request.query or "")
+        episode_released = "EPISODE_TARGET_UNSUPPORTED" in released_types(request)
+        fallback = ""
+        if previous and (released or episode_released):
+            fallback = strip_titles(previous.semanticQuery, released)
+            fallback = strip_episode(fallback) if episode_released else fallback
+        semantic = fallback or (DEFAULT_SEMANTIC if (released or episode_released) else request.query or "")
     filters, effective, sources, ignored = combine(request, intent, filters)
     interpretation = {
         "schemaVersion": "interpretation-v1",
