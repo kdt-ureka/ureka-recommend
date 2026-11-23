@@ -3,7 +3,7 @@ from datetime import datetime
 from fastapi import FastAPI
 from pydantic import ValidationError
 
-from app import catalog, mock
+from app import catalog, condition_notice, mock
 from app.config import Settings
 from app.embedding import remaining
 from app.errors import SearchError
@@ -22,6 +22,36 @@ def checked(response: dict, deadline: datetime) -> dict:
     # 응답을 만들고 검증하는 동안 마감이 지났으면 늦은 성공 대신 504로 끝낸다.
     remaining(deadline)
     return response
+
+
+def condition_notice_response(settings: Settings, result: Interpreted, code: str) -> dict:
+    """지원하지 않는 조건이 남아 검색 없이 안내로 끝나는 분기(공통 스키마 5.1절).
+
+    notice는 null이다(chat이 코드로 고정 문구를 조립). 남은 조건은 해석에 보존하고, 정책으로 적용하지 못한
+    조건은 ignoredConditions에 남긴다. 검색을 하지 않았으므로 실행한 interpret만 기록한다.
+    """
+    return {
+        "contractVersion": "recommend-rag-v1",
+        "responseType": "CONDITION_NOTICE",
+        "recommendations": None,
+        "notice": None,
+        "messageCode": code,
+        "aiGenerated": False,
+        "shortage": False,
+        "suggestedGenres": [],
+        "interpretation": result.interpretation,
+        "metadata": {
+            "resultCount": 0,
+            "promptVersions": {"interpret": PROMPT_VERSION, "generate": None, "backfill": None},
+            "modelVersion": settings.generation_model,
+            "mappingVersion": None,
+            "policyVersion": None,
+            "embeddingProfile": None,
+            "mock": False,
+            "execution": {"interpret": result.metrics},
+            "ignoredConditions": result.ignored,
+        },
+    }
 
 
 def non_search_response(settings: Settings, result: Interpreted) -> dict:
@@ -78,6 +108,11 @@ async def run(app: FastAPI, settings: Settings, request: RagRequest, deadline: d
     labels = await catalog.labels(app, settings, deadline)
     result = await interpret(app, settings, request, labels, deadline)
     if result.interpretation["intent"] in ("recommend", "refine"):
+        # 최종 조건에 미지원 조건이 남았으면 검색하지 않고 안내로 끝낸다. 스위치가 꺼져 있으면 안내를 만들지 않는다.
+        # 실제 검색이 연결되어도 미지원 조건이 있는 요청은 검색하지 않는다(조건을 임의로 빼지 않는다).
+        code = condition_notice.first_code(result.interpretation)
+        if code is not None and settings.condition_notice_enabled:
+            return checked(condition_notice_response(settings, result, code), deadline)
         # 후보 검색·선택·이유 생성(gen-v4.1)과 확장 검색이 준비되기 전에는 실제 추천을 열지 않는다(docs#48 6절).
         raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
     return checked(non_search_response(settings, result), deadline)

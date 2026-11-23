@@ -42,6 +42,7 @@
 | `[mock:clarify]` | CLARIFY 되묻기 |
 | `[mock:out]` | OUT_OF_SCOPE, M3 |
 | `[mock:title]` | OUT_OF_SCOPE, TITLE_SEARCH_UNAVAILABLE |
+| `[mock:notice]` | CONDITION_NOTICE, `REFERENCE_TITLE_UNSUPPORTED`. 요청에 `previousConditionNoticeCode`가 있고 표시어가 없으면 그 코드의 같은 안내를 되풀이합니다 |
 
 - 추천 작품은 `MOCK_CONTENT_IDS`(기본 지어낸 UUID 3개)에서 제외 목록을 뺀 순서대로 고릅니다. 제외 목록은 `excludedContentIds`(항상)와 `watchedContentIds`(선택 필드, 최종 `excludeWatched`가 true일 때만)를 합친 것입니다. 두 목록의 합집합이 1,000개를 넘으면 400입니다. 남은 수가 모자라면 부족(shortage)으로 표시합니다.
 - 조건은 최종 수정 > 화면 선택 > 이전 해석 순으로 합치고 `conditionSources`에 출처를 남깁니다. 누락은 유지, 빈 배열은 해제입니다. mock은 문장을 해석하지 않으므로 '현재 문장' 단계와 filters는 비어 있습니다.
@@ -84,6 +85,7 @@ chat의 모의 content는 유지하고 추천 요청만 **실제 recommend 컨�
 | 설정 | 의미 |
 |---|---|
 | MOCK_MODE | 기본 true. false(실제 모드)는 준비 전이라 503 |
+| CONDITION_NOTICE_ENABLED | 기본 false. 실제 모드에서 미지원 조건 안내(`CONDITION_NOTICE`) 응답을 만들지 정합니다. 모든 인스턴스가 `previousConditionNoticeCode`를 받고 chat의 전송과 복원 시험을 확인한 뒤 켭니다(공통 스키마 5.1절). 꺼져 있으면 미지원 조건이 있는 추천은 기존처럼 503입니다 |
 | MOCK_CONTENT_IDS | mock 추천 작품 ID 목록(JSON, 소문자 UUID). 기본 지어낸 값 3개 |
 | INTERNAL_SERVICE_TOKEN | 내부 요청 토큰. 미설정/불일치이면 검색 요청401 |
 | GEMINI_API_KEY | Gemini 키(임베딩·해석 공용), SecretStr 처리 |
