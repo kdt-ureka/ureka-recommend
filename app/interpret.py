@@ -48,6 +48,7 @@ CAMEL = {
 }
 TV_MEDIA = ("series", "variety")
 DEFAULT_SEMANTIC = "선택한 조건에 맞는 작품"
+SEMANTIC_MAX = 2000  # 해석 상태 스키마(schemas.Interpretation.semanticQuery)의 상한과 같다
 
 
 def _strings() -> dict:
@@ -294,7 +295,10 @@ def clean(raw: dict, zero_ok: frozenset[str] = frozenset()) -> tuple[str, dict, 
     if raw.get("scope_note") == "episode":
         filters["scopeNote"] = "episode"
     query = raw.get("semantic_query")
-    semantic = unicodedata.normalize("NFC", query).strip()[:2000] if isinstance(query, str) else ""
+    semantic = unicodedata.normalize("NFC", query).strip() if isinstance(query, str) else ""
+    if len(semantic) > SEMANTIC_MAX:
+        # 잘린 뒷부분에 핵심 요청·부정 조건이 있으면 검색 의도가 달라진다. 자르지 않고 형식 오류로 끝낸다.
+        raise SearchError(502, "AI_UPSTREAM_ERROR")
     question = raw.get("clarify_question")
     question = question.strip() if isinstance(question, str) else ""
     return intent, filters, semantic, question
