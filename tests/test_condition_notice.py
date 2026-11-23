@@ -1837,6 +1837,23 @@ def test_tv_time_change_keeps_tv_even_if_the_model_drops_the_media(real):  # noq
     assert data["interpretation"]["filters"]["media"] == "tv" and data["interpretation"]["filters"]["runtimeMax"] == 60
 
 
+@pytest.mark.parametrize("query", ["한 시간 반 이내로만 보여줘", "시간은 90분 이하로 바꿔서 다시 추천해 줘"])
+def test_tv_time_change_keeps_tv_when_the_model_switches_to_movie_on_its_own(real, query):  # noqa: F811
+    # 실제 Gemini에서 나온 경우: 시간만 바꿨는데 모델이 매체를 movie로 바꿔 냈다. 영화를 말하지 않았으니 TV를 유지한다
+    output = drop_everything_but(filters={"media": "movie", "runtime_max": 90})
+    _, response = run_real(real, output, follow_up(TV_RUNTIME, query=query), condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert data["interpretation"]["filters"]["media"] == "tv" and data["interpretation"]["filters"]["runtimeMax"] == 90
+
+
+@pytest.mark.parametrize("query", ["영화로 바꿔서 90분 이하로 추천해 줘", "극장에서 볼 만한 걸로 90분 이하로 골라줘"])
+def test_saying_movie_switches_the_media_and_the_time_applies_to_movies(real, query):  # noqa: F811
+    output = drop_everything_but(filters={"media": "movie", "runtime_max": 90})
+    _, response = run_real(real, output, follow_up(TV_RUNTIME, query=query), condition_notice_enabled=True)
+    assert response.status_code == 503  # 영화로 바꿨으니 시간 조건은 영화에 적용되고 검색 단계로 간다
+
+
 @pytest.mark.parametrize("model_keeps_scope", [True, False])
 @pytest.mark.parametrize(
     "query", ["이전 회차는 빼고 이번엔 5화로 추천해 줘", "회차 조건은 빼고 에피소드 2로 추천해 줘"]

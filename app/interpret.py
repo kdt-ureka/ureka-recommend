@@ -484,6 +484,8 @@ def _had_tv_time(before: dict, effective: dict) -> bool:
     return before.get("media") == "tv" and any(value is not None for value in _tv_times(before, effective).values())
 
 
+# 사용자가 매체를 영화로 바꾸겠다고 말한 것으로 볼 낱말
+MOVIE_WORDS = re.compile(r"영화|극장|무비|movie|film", re.IGNORECASE)
 GENRE_KEYS = ("genresAny", "genresAll", "genresNone")
 GENRE_WORD = re.compile(r"장르")
 
@@ -593,7 +595,8 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
                 if held.get(camel) == value:
                     held.pop(camel, None)  # 이전 시간 경계만 푼다. 이번에 새로 말한 시간은 남긴다
         elif held.get("media") in (None, "tv", "movie"):
-            if held.get("media") is None:
+            if held.get("media") is None or (held["media"] == "movie" and not MOVIE_WORDS.search(request.query or "")):
+                # 매체를 빠뜨렸거나, 영화를 말하지 않았는데 모델이 영화로 바꿔 냈다(시간만 바꾼 문장). TV를 유지한다
                 held["media"] = "tv"
             for camel, value in times.items():
                 if value is not None and camel not in held:
