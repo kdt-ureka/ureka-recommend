@@ -524,7 +524,8 @@ _AFTER_NAME = (
 
 def name_released(query: str, name: str) -> bool:
     """문장이 이 이름의 조건을 풀겠다고 분명히 말했는가. 확실하지 않으면 False(조건은 유지한다)."""
-    for match in re.finditer(re.escape(name) + _AFTER_NAME, query):
+    # 이름이 더 긴 이름의 일부면("윤가람"의 "가람") 그 이름을 푼 것이 아니다
+    for match in re.finditer(rf"(?<![{HANGUL_WORD}])" + re.escape(name) + _AFTER_NAME, query):
         if not NEGATED_RELEASE.match(query, match.start("verb")):
             return True
     return False

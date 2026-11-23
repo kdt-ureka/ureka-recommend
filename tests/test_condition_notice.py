@@ -1988,3 +1988,27 @@ def test_a_value_is_released_only_when_the_release_verb_takes_it(query, name, re
     from app.interpret import name_released
 
     assert name_released(query, name) is released
+
+
+def test_releasing_a_longer_name_does_not_release_the_shorter_name_inside_it(real):  # noqa: F811
+    # 이전 인물 "윤가람"과 "가람": "윤가람은 빼고"는 윤가람만 푼다. 모델이 둘 다 남기거나 둘 다 빠뜨려도 가람은 남는다
+    for model_people in (["윤가람", "가람"], []):
+        output = drop_everything_but(
+            exclude_titles=["나"], people=model_people, filters={"media": "tv", "runtime_max": 40}
+        )
+        data = run_mixed(real, "윤가람은 빼고 추천해 줘", output, people=["윤가람", "가람"]).json()
+        assert data["interpretation"]["filters"]["people"] == ["가람"]
+
+
+@pytest.mark.parametrize(
+    ("query", "name", "released"),
+    [
+        ("윤가람은 빼고 추천해 줘", "가람", False),
+        ("윤가람은 빼고 추천해 줘", "윤가람", True),
+        ("가람은 빼고 추천해 줘", "가람", True),
+    ],
+)
+def test_a_name_inside_a_longer_name_is_not_a_release(query, name, released):
+    from app.interpret import name_released
+
+    assert name_released(query, name) is released
