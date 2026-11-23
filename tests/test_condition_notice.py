@@ -1881,3 +1881,110 @@ def test_existing_requests_still_work_with_notice_off_and_no_new_fields(real):  
     # 안내 생성과 이어받기 필드가 없는 요청(구 chat)은 기능을 끈 상태에서 기존처럼 처리한다
     _, response = run_real(real, model_output(intent="recommend"), body(query="잔잔한 영화 추천해 줘"))
     assert response.status_code == 503  # 검색은 아직 연결되지 않았다. 안내 응답으로 바뀌지 않는다
+
+
+# Codex 점검(2026-11-23) 반례: 해제는 해제 동사가 받는 이름만, 새 회차·영화 전환은 부정과 횟수를 구분 -----------
+
+
+def mixed_previous(**extra):
+    return interpretation(
+        filters={"excludeTitles": ["나"], "media": "tv", "runtimeMax": 40, "genresAny": [18, 35], **extra}
+    )
+
+
+def run_mixed(real, query, output, **extra):  # noqa: F811
+    payload = body(query=query, previousInterpretation=mixed_previous(**extra), previousConditionNoticeCode=EXCLUDE)
+    return run_real(real, output, payload, condition_notice_enabled=True)[1]
+
+
+def test_keeping_the_genres_while_releasing_the_title_exclusion_keeps_the_dropped_genre(real):  # noqa: F811
+    # "장르"와 해제어가 한 문장에 있어도 장르를 푼다는 말이 아니다. 모델이 코미디를 빠뜨려도 돌아온다
+    output = drop_everything_but(filters={"genres_any": ["드라마"], "media": "tv", "runtime_max": 40})
+    data = run_mixed(real, "장르는 그대로 두고 제목 제외만 빼줘", output).json()
+    assert data["messageCode"] == TV_RUNTIME and "excludeTitles" not in data["interpretation"]["filters"]
+    assert {18, 35} <= set(data["interpretation"]["filters"]["genresAny"])
+
+
+def test_a_person_named_but_kept_comes_back_when_the_model_drops_everyone(real):  # noqa: F811
+    output = drop_everything_but(filters={"media": "tv", "runtime_max": 40})
+    data = run_mixed(real, "배우 가는 계속 넣고 제목 제외만 빼줘", output, people=["배우 가", "배우 나"]).json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert sorted(data["interpretation"]["filters"]["people"]) == ["배우 가", "배우 나"]
+
+
+def test_a_named_release_removes_the_value_even_if_the_model_kept_it(real):  # noqa: F811
+    output = drop_everything_but(
+        exclude_titles=["나"], people=["배우 가", "배우 나"], filters={"genres_any": ["드라마", "코미디"]}
+    )
+    data = run_mixed(real, "배우 가는 빼고 코미디는 빼고 추천해 줘", output, people=["배우 가", "배우 나"]).json()
+    assert data["interpretation"]["filters"]["people"] == ["배우 나"]
+    genres = data["interpretation"]["filters"]["genresAny"]
+    assert 18 in genres and 35 not in genres
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["이전 회차는 빼고 5회 이상 본 작품은 제외해 줘", "이전 회차는 빼고, 이번엔 5화 말고 시즌 전체로 추천해 줘"],
+)
+def test_counts_and_negated_episodes_are_not_a_new_episode(real, query):  # noqa: F811
+    output = model_output(intent="refine", filters={"media": "series"})
+    _, response = run_real(real, output, follow_up(EPISODE, query=query), condition_notice_enabled=True)
+    assert response.status_code == 503  # 새 회차 지정이 아니므로 회차만 풀리고 검색 단계로 간다
+
+
+@pytest.mark.parametrize(
+    "query", ["이전 회차는 빼고 이번엔 최신화로 골라줘", "이전 회차는 빼고 이번엔 마지막 화로 골라줘"]
+)
+def test_latest_episode_after_releasing_the_old_one_is_a_new_episode(real, query):  # noqa: F811
+    output = model_output(intent="refine", scope_note="episode", filters={"media": "series"})
+    _, response = run_real(real, output, follow_up(EPISODE, query=query), condition_notice_enabled=True)
+    assert response.json()["messageCode"] == EPISODE
+
+
+def test_a_new_episode_stays_in_the_saved_semantic_query(real):  # noqa: F811
+    output = model_output(
+        intent="refine", scope_note="episode", semantic_query="5화 분위기 좋은 드라마", filters={"media": "series"}
+    )
+    payload = follow_up(EPISODE, query="이전 회차는 빼고 이번엔 5화로 추천해 줘")
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    assert "5화" in response.json()["interpretation"]["semanticQuery"]
+
+
+def test_replacing_tv_with_cinema_is_a_switch_to_movie(real):  # noqa: F811
+    output = drop_everything_but(filters={"media": "movie", "runtime_max": 90})
+    payload = follow_up(TV_RUNTIME, query="TV 말고 시네마 작품으로 바꿔서 90분 이하로 골라줘")
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    assert response.status_code == 503  # 영화로 바꿨으니 시간 조건은 영화에 적용되고 검색 단계로 간다
+
+
+def test_excluding_movies_keeps_tv_even_if_the_model_says_movie(real):  # noqa: F811
+    output = drop_everything_but(filters={"media": "movie", "runtime_max": 60})
+    payload = follow_up(TV_RUNTIME, query="영화는 빼고 TV에서 60분 이하로 추천해 줘")
+    data = run_real(real, output, payload, condition_notice_enabled=True)[1].json()
+    assert data["messageCode"] == TV_RUNTIME and data["interpretation"]["filters"]["media"] == "tv"
+
+
+def test_unsupported_genre_names_do_not_count_toward_the_list_limit(real):  # noqa: F811
+    # 허용값 밖 장르명 100개와 유효한 장르 하나: 사용자 조건이 잘리는 일이 아니라서 오류가 아니다
+    output = model_output(intent="recommend", filters={"genres_any": ["코미디", *[f"없는장르{n}" for n in range(100)]]})
+    _, response = run_real(real, output, body(query="코미디 추천해 줘"), condition_notice_enabled=True)
+    assert response.status_code == 503  # 검색 단계(아직 미연결)까지 간다
+
+
+@pytest.mark.parametrize(
+    ("query", "name", "released"),
+    [
+        ("코미디는 빼고 추천해 줘", "코미디", True),
+        ("코미디는 이제 빼고 추천해 줘", "코미디", True),
+        ("배우 가는 빼줘", "배우 가", True),
+        ("장르 조건은 전부 빼고 다시 추천해 줘", "장르", True),
+        ("장르는 그대로 두고 제목 제외만 빼줘", "장르", False),
+        ("배우 가는 계속 넣고 제목 제외만 빼줘", "배우 가", False),
+        ("코미디는 빼지 말고 추천해 줘", "코미디", False),
+        ("코미디로 다시 추천해 줘", "코미디", False),
+    ],
+)
+def test_a_value_is_released_only_when_the_release_verb_takes_it(query, name, released):
+    from app.interpret import name_released
+
+    assert name_released(query, name) is released

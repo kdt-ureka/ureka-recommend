@@ -185,15 +185,20 @@ def user_input(request: RagRequest, labels: dict[str, dict[str, str]]) -> str:
     return "\n".join(lines)
 
 
-def _names(values: object) -> list[str]:
+def _within_limit(values: list) -> list:
+    """상한(100개)을 넘은 목록을 자르면 사용자가 말한 값 일부가 알림 없이 사라진다. 검색 전에 오류로 끝낸다."""
+    if len(values) > TITLE_LIST_MAX:
+        raise SearchError(502, "AI_UPSTREAM_ERROR")
+    return values
+
+
+def _names(values: object, limit: bool = True) -> list[str]:
+    """문자열 목록을 정리한다. `limit=False`는 허용값 필터를 거친 뒤 `_within_limit`로 직접 검사할 때 쓴다."""
     if not isinstance(values, list):
         return []
     out = [unicodedata.normalize("NFC", value).strip() for value in values if isinstance(value, str)]
     names = list(dict.fromkeys(x for x in out if x))
-    if len(names) > TITLE_LIST_MAX:
-        # 상한을 넘은 목록을 100개로 자르면 사용자가 말한 값 일부가 알림 없이 사라진다. 검색 전에 오류로 끝낸다
-        raise SearchError(502, "AI_UPSTREAM_ERROR")
-    return names
+    return _within_limit(names) if limit else names
 
 
 def _is_int(value: object) -> bool:
@@ -244,7 +249,7 @@ def clean(raw: dict, zero_ok: frozenset[str] = frozenset()) -> tuple[str, dict, 
         ("genres_all", "genresAll", genres.all_ids),
         ("genres_none", "genresNone", genres.any_ids),
     ):
-        names = [x for x in _names(source.get(key)) if x in genres.COMMON_GENRES]
+        names = _within_limit([x for x in _names(source.get(key), limit=False) if x in genres.COMMON_GENRES])
         if names:
             filters[camel] = convert(names, tv=media in TV_MEDIA or media == "tv")
     this_year = datetime.now(UTC).year
@@ -268,8 +273,12 @@ def clean(raw: dict, zero_ok: frozenset[str] = frozenset()) -> tuple[str, dict, 
         filters["kidsSafe"] = True
     if source.get("rating_max") in RATINGS:
         filters["ratingMax"] = source["rating_max"]
-    countries = [x.upper() for x in _names(source.get("country")) if len(x) == 2 and x.isascii() and x.isalpha()]
-    languages = [x.lower() for x in _names(source.get("lang")) if len(x) == 2 and x.isascii() and x.isalpha()]
+    countries = _within_limit(
+        [x.upper() for x in _names(source.get("country"), limit=False) if len(x) == 2 and x.isascii() and x.isalpha()]
+    )
+    languages = _within_limit(
+        [x.lower() for x in _names(source.get("lang"), limit=False) if len(x) == 2 and x.isascii() and x.isalpha()]
+    )
     if countries:
         filters["countries"] = list(dict.fromkeys(countries))
     if languages:
@@ -484,10 +493,41 @@ def _had_tv_time(before: dict, effective: dict) -> bool:
     return before.get("media") == "tv" and any(value is not None for value in _tv_times(before, effective).values())
 
 
-# 사용자가 매체를 영화로 바꾸겠다고 말한 것으로 볼 낱말
-MOVIE_WORDS = re.compile(r"영화|극장|무비|movie|film", re.IGNORECASE)
+# 사용자가 매체를 영화로 바꾸겠다고 말한 것으로 볼 낱말과 부정("영화는 빼고", "TV 말고")
+MOVIE_WORDS = re.compile(r"영화|극장|무비|시네마|movie|film", re.IGNORECASE)
+NEGATED_AFTER_WORD = re.compile(r"[은는을를도만]?\s*(?:빼|말고|제외|아니|싫|제하)")
+NOT_TV = re.compile(
+    r"(?:tv|티비|텔레비전|드라마|시리즈|예능)\s*[은는을를]?\s*(?:말고|빼고|제외|아니고|아닌)", re.IGNORECASE
+)
+
+
+def says_movie(query: str) -> bool:
+    """문장이 매체를 영화로 바꾸겠다고 분명히 말했는가("영화로 바꿔서", "TV 말고 …"). "영화는 빼고"는 아니다.
+
+    불확실하면 False이고, 호출한 쪽은 TV를 유지한다(조건을 유지하는 쪽).
+    """
+    query = unicodedata.normalize("NFKC", query or "")
+    if NOT_TV.search(query):
+        return True
+    return any(not NEGATED_AFTER_WORD.match(query, match.end()) for match in MOVIE_WORDS.finditer(query))
+
+
 GENRE_KEYS = ("genresAny", "genresAll", "genresNone")
-GENRE_WORD = re.compile(r"장르")
+# 값 이름 바로 뒤에서 그 값을 풀겠다고 하는 말("코미디는 이제 빼고", "배우 가는 빼줘", "장르 조건은 전부 빼고").
+# 이름과 해제 동사 사이에는 조사·"조건/제한/지정"·부사·"전부/모두"만 올 수 있다.
+# "계속 넣고"처럼 유지하는 말이 끼면 해제가 아니다
+_AFTER_NAME = (
+    r"(?:\s*[은는이가을를도만]|\s*(?:조건|제한|지정))*(?:\s*(?:이제|이젠|그만|더는|더\s*이상|좀|그냥))*"
+    r"(?:\s*(?:전부|모두|다|싹))?\s*(?P<verb>" + RELEASE_STRICT.pattern + ")"
+)
+
+
+def name_released(query: str, name: str) -> bool:
+    """문장이 이 이름의 조건을 풀겠다고 분명히 말했는가. 확실하지 않으면 False(조건은 유지한다)."""
+    for match in re.finditer(re.escape(name) + _AFTER_NAME, query):
+        if not NEGATED_RELEASE.match(query, match.start("verb")):
+            return True
+    return False
 
 
 def _genre_name(genre_id: int) -> str | None:
@@ -496,42 +536,49 @@ def _genre_name(genre_id: int) -> str | None:
 
 
 def restore_dropped(request: RagRequest, before: dict, held: dict, people_released: bool) -> None:
-    """이전 해석의 인물·장르 중 모델이 빠뜨린 값을, 이번 문장이 그 값을 말하며 풀지 않았다면 되돌린다.
+    """이전 해석의 인물·장르를, 이번 문장이 풀겠다고 분명히 말한 것만 풀고 나머지는 모델이 빠뜨렸어도 되돌린다.
 
-    값을 풀었다고 보는 경우: 문장에 그 값(인물 이름, 장르 이름)이 나온다("스릴러 말고 로맨스", "배우 가는 빼줘").
-    장르는 "장르는 빼줘"처럼 장르 전체를 풀겠다고 한 경우, 인물은 "배우 조건은 빼줘"(people_released)도 푼 것이다.
+    푼다고 보는 경우는 이름 바로 뒤에 해제 동사가 오는 때뿐이다("코미디는 빼고", "배우 가는 빼줘"). 이때는 모델이 남겨
+    냈어도 그 값을 뺀다. 이름만 문장에 나오거나("배우 가는 계속 넣고 제목 제외만 빼줘") 해제인지 불확실하면 되돌린다.
+    "장르 조건은 빼고"는 장르 전체를, "배우 조건은 빼줘"(people_released)는 인물 전체를 푼 것으로 보고
+    모델 출력을 따른다.
     """
     query = unicodedata.normalize("NFKC", request.query or "")
-    genre_released = bool(
-        GENRE_WORD.search(query) and RELEASE_STRICT.search(query) and not NEGATED_RELEASE.search(query)
-    )
+    genre_all_released = name_released(query, "장르")
+    released_genres = {name for name in genres.COMMON_GENRES if name_released(query, name)}
     for key in GENRE_KEYS:
         saved = before.get(key)
-        if not isinstance(saved, list) or not saved or genre_released:
-            continue
-        have = held.get(key, [])
-        have_names = {name for name in map(_genre_name, have) if name}
-        lost = [
-            genre
-            for genre in saved
-            if genre not in have
-            and (_genre_name(genre) is None or _genre_name(genre) not in have_names)
-            and (_genre_name(genre) is None or _genre_name(genre) not in query)
-        ]
-        if lost:
-            merged = list(dict.fromkeys([*have, *lost]))
-            if len(merged) > TITLE_LIST_MAX:
-                raise SearchError(502, "AI_UPSTREAM_ERROR")
-            held[key] = merged
+        have = [
+            g for g in held.get(key, []) if _genre_name(g) not in released_genres
+        ]  # 명시한 장르는 모델이 남겨도 뺀다
+        if isinstance(saved, list) and saved and not genre_all_released:
+            have_names = {name for name in map(_genre_name, have) if name}
+            lost = [
+                genre
+                for genre in saved
+                if genre not in have
+                and (_genre_name(genre) is None or _genre_name(genre) not in have_names)
+                and _genre_name(genre) not in released_genres
+            ]
+            have = list(dict.fromkeys([*have, *lost]))
+        have = _within_limit(have)
+        if have:
+            held[key] = have
+        else:
+            held.pop(key, None)
     saved_people = before.get("people")
-    if isinstance(saved_people, list) and saved_people and not people_released:
-        have = held.get("people", [])
-        lost = [name for name in saved_people if name not in have and name not in query]
-        if lost:
-            merged = list(dict.fromkeys([*[n for n in saved_people if n in have or n in lost], *have]))
-            if len(merged) > TITLE_LIST_MAX:
-                raise SearchError(502, "AI_UPSTREAM_ERROR")
-            held["people"] = merged
+    named = [
+        name for name in dict.fromkeys([*(saved_people or []), *held.get("people", [])]) if name_released(query, name)
+    ]
+    have = [name for name in held.get("people", []) if name not in named]
+    if isinstance(saved_people, list) and saved_people and not (people_released and not named):
+        lost = [name for name in saved_people if name not in have and name not in named]
+        have = [*[n for n in saved_people if n in have or n in lost], *have]
+    have = _within_limit(list(dict.fromkeys(have)))
+    if have:
+        held["people"] = have
+    elif "people" in held or named:
+        held.pop("people", None)
 
 
 def hold_unsupported(request: RagRequest, filters: dict) -> dict:
@@ -595,7 +642,7 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
                 if held.get(camel) == value:
                     held.pop(camel, None)  # 이전 시간 경계만 푼다. 이번에 새로 말한 시간은 남긴다
         elif held.get("media") in (None, "tv", "movie"):
-            if held.get("media") is None or (held["media"] == "movie" and not MOVIE_WORDS.search(request.query or "")):
+            if held.get("media") is None or (held["media"] == "movie" and not says_movie(request.query)):
                 # 매체를 빠뜨렸거나, 영화를 말하지 않았는데 모델이 영화로 바꿔 냈다(시간만 바꾼 문장). TV를 유지한다
                 held["media"] = "tv"
             for camel, value in times.items():
@@ -608,8 +655,12 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
 EPISODE_EXPRESSION = re.compile(r"제?\s*[0-9]+\s*(?:화|회차|회)|에피소드\s*[0-9]*|회차")
 
 
-# 풀겠다고 한 회차 표현을 뺀 나머지 문장에서 새 회차를 지정하는 말("5화", "제3회", "에피소드 2", "다음 회차")
-NEW_EPISODE = re.compile(r"[0-9]+\s*(?:화|회차|회)|에피소드\s*[0-9]+|(?:첫|마지막|최신|다음|이번)\s*(?:회차|에피소드)")
+# 풀겠다고 한 회차 표현을 뺀 나머지 문장에서 새 회차를 지정하는 말("5화", "제3회", "에피소드 2", "다음 회차", "최신화")
+NEW_EPISODE = re.compile(
+    r"[0-9]+\s*(?:화|회차)|제\s*[0-9]+\s*회|에피소드\s*[0-9]+|(?:첫|마지막|최신|다음|이번)\s*(?:회차|에피소드)|(?:첫|마지막|최신|다음)\s*화(?!면)"
+)
+# 회차 표현 바로 뒤에 붙어 새 회차를 고르는 말이 아니게 하는 말("5화 이상 본 작품", "5화 말고 시즌 전체")
+NOT_AN_EPISODE_PICK = re.compile(r"\s*(?:이상|이하|이내|넘|째|미만)|[은는을를이가]?\s*(?:말고|제외|빼|아니)")
 
 
 def new_episode_requested(request: RagRequest) -> bool:
@@ -625,7 +676,7 @@ def new_episode_requested(request: RagRequest) -> bool:
     rest = query
     for start, end in sorted(spans, reverse=True):
         rest = rest[:start] + " " + rest[end:]
-    return bool(NEW_EPISODE.search(rest))
+    return any(not NOT_AN_EPISODE_PICK.match(rest, match.end()) for match in NEW_EPISODE.finditer(rest))
 
 
 def strip_episode(semantic: str) -> str:
@@ -755,8 +806,8 @@ async def interpret(
         filters = hold_unsupported(request, filters)
     released = released_titles(request, filters)
     semantic = strip_titles(semantic, released)
-    if "EPISODE_TARGET_UNSUPPORTED" in released_types(request):
-        semantic = strip_episode(semantic)
+    if "EPISODE_TARGET_UNSUPPORTED" in released_types(request) and not new_episode_requested(request):
+        semantic = strip_episode(semantic)  # 새로 지정한 회차는 저장 문장에서도 지우지 않는다
     if intent in ("recommend", "refine") and not semantic:
         # 해제한 조건 표현이 다시 들어가지 않게, 이어받는 요청의 빈 문장은 이전 문장(제목 제거)으로 채운다
         episode_released = "EPISODE_TARGET_UNSUPPORTED" in released_types(request)
