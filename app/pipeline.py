@@ -3,7 +3,7 @@ from datetime import datetime
 from fastapi import FastAPI
 from pydantic import ValidationError
 
-from app import catalog, condition_notice, mock
+from app import catalog, condition_notice, mock, retrieval
 from app.config import Settings
 from app.embedding import remaining
 from app.errors import SearchError
@@ -103,16 +103,26 @@ async def run(app: FastAPI, settings: Settings, request: RagRequest, deadline: d
     if settings.mock_mode:
         return checked(mock.respond(settings, request), deadline)
     if request.requestKind == "GENRE":
-        # 장르 추천은 해석을 건너뛰고 바로 검색한다. 검색·생성 단계가 붙기 전까지는 열지 않는다.
-        raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+        # 장르 추천은 해석을 건너뛰고 화면 선택으로 바로 검색한다. 검색 스위치가 꺼져 있으면 열지 않는다.
+        if not settings.search_enabled:
+            raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+        labels = await catalog.labels(app, settings, deadline)
+        interpreted = retrieval.genre_interpreted(request, labels)
+        return checked(
+            await retrieval.search_and_recommend(app, settings, request, interpreted, labels, deadline), deadline
+        )
     labels = await catalog.labels(app, settings, deadline)
     result = await interpret(app, settings, request, labels, deadline)
     if result.interpretation["intent"] in ("recommend", "refine"):
         # 최종 조건에 미지원 조건이 남았으면 검색하지 않고 안내로 끝낸다. 스위치가 꺼져 있으면 안내를 만들지 않는다.
-        # 실제 검색이 연결되어도 미지원 조건이 있는 요청은 검색하지 않는다(조건을 임의로 빼지 않는다).
+        # 이 검사는 검색 스위치와 상관없이 항상 검색보다 앞이다(조건을 임의로 빼고 검색하지 않는다).
         code = condition_notice.first_code(result.interpretation)
-        if code is not None and settings.condition_notice_enabled:
-            return checked(condition_notice_response(settings, result, code), deadline)
-        # 후보 검색·선택·이유 생성(gen-v4.1)과 확장 검색이 준비되기 전에는 실제 추천을 열지 않는다(docs#48 6절).
-        raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+        if code is not None:
+            if settings.condition_notice_enabled:
+                return checked(condition_notice_response(settings, result, code), deadline)
+            raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+        # 검색 스위치가 꺼져 있으면 지금처럼 503이다(docs#48 6절). 켜져 있으면 v2 검색 → 선택 → 이유.
+        if not settings.search_enabled:
+            raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+        return checked(await retrieval.search_and_recommend(app, settings, request, result, labels, deadline), deadline)
     return checked(non_search_response(settings, result), deadline)

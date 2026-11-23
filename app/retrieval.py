@@ -1,0 +1,168 @@
+"""실제 검색 연결 (이슈 #50).
+
+해석 결과(대화 추천) 또는 화면 선택(장르 추천)으로 v2 검색 요청을 만들고, content에서 받은 후보를 기존 후보 선택·
+추천 이유·보충(`recommend()`)에 넘긴다. `SEARCH_ENABLED`가 꺼져 있으면 호출하지 않는다(pipeline.py).
+
+미지원 조건(기준 작품·제목 제외·특정 회차·TV 시간)이 남은 요청은 이 모듈에 오기 전에 pipeline이 걸러 낸다. 그래도
+남아 있으면 어댑터(search_v2.py)가 임베딩·DB 호출 전에 503으로 끝낸다.
+"""
+
+import unicodedata
+from datetime import datetime
+
+from fastapi import FastAPI
+
+from app import conditions
+from app.candidates import SearchSpec
+from app.config import Settings
+from app.errors import SearchError
+from app.genres import MOVIE_IDS, TV_EXTRA_IDS
+from app.interpret import Interpreted
+from app.recommend import recommend
+from app.schemas import Interpretation, RagRequest
+from app.search_v2 import SearchV2Source
+
+GENRE_MIN = 3  # 장르 추천은 유효한 장르를 최소 3개 고른다(정본 "사용자 선택 장르 최소3 규칙")
+SEMANTIC_MAX = 2000
+GENRE_FILTERS = ("genresAny", "genresAll", "genresNone")
+YEAR_FILTERS = ("releaseYearMin", "releaseYearMax")
+EXPLICIT_SOURCES = ("FINAL_OVERRIDE", "SCREEN_SELECTION")  # 지금 화면에서 고르거나 직접 고친 값(이어받은 값이 아님)
+
+
+def _names_by_id() -> dict[int, frozenset[str]]:
+    """TMDB 장르 번호 → 장르 이름. 영화와 TV는 같은 장르의 번호가 다르다(SF는 영화 878, TV 10765)."""
+    table: dict[int, set[str]] = {}
+    for name, genre_id in MOVIE_IDS.items():
+        table.setdefault(genre_id, set()).add(name)
+    for name, ids in TV_EXTRA_IDS.items():
+        for genre_id in ids:
+            table.setdefault(genre_id, set()).add(name)
+    return {genre_id: frozenset(names) for genre_id, names in table.items()}
+
+
+GENRE_NAMES = _names_by_id()
+
+
+def genre_names(genre_id: int) -> frozenset[str]:
+    """번호를 모르면 그 번호 자체를 이름으로 본다(다른 장르와 같다고 판정하지 않는다)."""
+    return GENRE_NAMES.get(genre_id, frozenset({f"#{genre_id}"}))
+
+
+# ---------------------------------------------------------------- 명시 여부 (검색 v2 정의서 3.2절)
+
+
+def explicit_flags(request: RagRequest, state: dict) -> tuple[bool, bool]:
+    """(장르 명시, 시대 명시). 이번 질문이 직접 말한 장르·시대면 그 취향 항목은 점수에 반영하지 않는다.
+
+    해석 결과의 출처 기록만으로는 "이번 문장이 직접 말했는가"를 정확히 알 수 없어 다음 근사를 쓴다.
+    - 새 요청(intent=recommend)이면 해석에 나온 장르·연도는 모두 명시다.
+    - 이어 묻는 요청(refine)은 이전 해석의 **같은 종류 필터**(하나라도·모두·제외) 안의 같은 장르
+      (이름 기준이라 영화·TV 번호가 달라도 같다)·같은 연도면
+      이어받은 것으로 본다. 결과에서 사라진 조건은 새 명시로 세지 않는다.
+    - 화면에서 지금 고른 장르·최종 수정(`effectiveConditions.genreIds`의 출처가 화면 선택·최종 수정)은 명시다.
+    알려진 한계: 이어 묻는 요청에서 같은 값을 다시 말해도 이어받은 것으로 본다. 운영 개방 전에 팀과 규칙을 합의한다.
+    """
+    filters = state["filters"]
+    previous = request.previousInterpretation
+    inherits = state["intent"] == "refine" and previous is not None and previous.intent in ("recommend", "refine")
+    before = previous.filters.model_dump(exclude_unset=True) if inherits else {}
+    # 같은 종류(하나라도/모두/제외)의 필터 안에서만 이어받음을 판정한다. 포함↔제외 전환은 새 명시다.
+    genre = any(
+        not (
+            inherits
+            and genre_names(genre_id)
+            & {name for previous_id in before.get(key) or [] for name in genre_names(previous_id)}
+        )
+        for key in GENRE_FILTERS
+        for genre_id in filters.get(key) or []
+    )
+    if state.get("conditionSources", {}).get("effectiveConditions.genreIds") in EXPLICIT_SOURCES:
+        genre = True
+    era = any(
+        filters.get(key) is not None and not (inherits and before.get(key) == filters[key]) for key in YEAR_FILTERS
+    )
+    return genre, era
+
+
+# ---------------------------------------------------------------- 장르 추천 (해석 생략)
+
+
+def genre_interpreted(request: RagRequest, labels: dict[str, dict[str, str]]) -> Interpreted:
+    """장르 추천의 해석 상태. 해석(Gemini)을 하지 않고 최종 수정 > 화면 선택 순서로 조건을 정한다(이전 해석 미사용).
+
+    화면 목록과 최종 목록을 각각 카탈로그로 검증하고(모르는 장르를 조용히 빼지 않는다), 최종 유효 장르가 3개 미만이면
+    장르 조건 없는 검색으로 흘리지 않고 400으로 끝낸다. 검색 문장은 "{장르 이름} 작품"에 최종 상황·기분을 덧붙인다.
+    """
+    screen = request.conditions.model_dump(exclude_unset=True)
+    overrides = request.finalOverrides.model_dump(exclude_unset=True)
+    known = {kind: labels.get(kind, {}) for kind in ("genres", "situations", "moods")}
+    if any(genre_id not in known["genres"] for genre_id in screen.get("genreIds", [])):
+        raise SearchError(400, "COMMON_INVALID_INPUT")
+    effective, sources = conditions.merge([(screen, "SCREEN_SELECTION"), (overrides, "FINAL_OVERRIDE")])
+    final = effective.get("genreIds", [])
+    if len(final) < GENRE_MIN or any(genre_id not in known["genres"] for genre_id in final):
+        raise SearchError(400, "COMMON_INVALID_INPUT")
+    parts = [", ".join(known["genres"][genre_id] for genre_id in final) + " 작품"]
+    for key, kind, title in (("situationIds", "situations", "상황"), ("moodIds", "moods", "기분")):
+        ids = effective.get(key, [])
+        if any(identity not in known[kind] for identity in ids):
+            raise SearchError(400, "COMMON_INVALID_INPUT")
+        if ids:
+            parts.append(f"{title}: {', '.join(known[kind][identity] for identity in ids)}")
+    sentence = unicodedata.normalize("NFC", ". ".join(parts))
+    if len(sentence) > SEMANTIC_MAX:
+        raise SearchError(400, "COMMON_INVALID_INPUT")  # 임베딩 전에 끝낸다
+    filters: dict = {}
+    for camel, public in (("runtimeMin", "minRuntimeMinutes"), ("runtimeMax", "maxRuntimeMinutes")):
+        if public in effective:  # 어댑터는 시간 조건이 filters와 effectiveConditions 양쪽에 같게 있어야 받는다
+            filters[camel] = effective[public]
+            sources[f"filters.{camel}"] = sources[f"effectiveConditions.{public}"]
+    state = {
+        "schemaVersion": "interpretation-v1",
+        "intent": "recommend",
+        "filters": filters,
+        "semanticQuery": sentence,
+        "effectiveConditions": effective,
+        "conditionSources": sources,
+    }
+    try:
+        Interpretation.model_validate(state)  # 해석 상태 크기 상한(32KiB) 등 응답 계약 규칙을 검색 전에 확인한다
+    except ValueError:
+        raise SearchError(400, "COMMON_INVALID_INPUT") from None
+    return Interpreted(interpretation=state, clarify_question="", ignored=[], metrics=None)
+
+
+# ---------------------------------------------------------------- 검색 → 선택·이유·보충
+
+
+def build_spec(request: RagRequest, interpreted: Interpreted) -> SearchSpec:
+    state = interpreted.interpretation
+    effective = state["effectiveConditions"]
+    if request.requestKind == "GENRE":
+        genre_explicit, era_explicit = True, False  # 화면에서 고른 장르는 명시, 시대는 말하지 않았다
+    else:
+        genre_explicit, era_explicit = explicit_flags(request, state)
+    return SearchSpec(
+        query=state["semanticQuery"],
+        filters=dict(state["filters"]),
+        conditions=dict(effective),
+        # 검색과 보충(recommend())이 같은 함수·같은 입력으로 만든 하나의 제외 목록을 쓴다(docs#55)
+        excluded_ids=conditions.exclusion_ids(request.excludedContentIds, request.watchedContentIds, effective),
+        preferences=request.preferences,
+        genre_explicit=genre_explicit,
+        era_explicit=era_explicit,
+        trace=request.requestId,
+    )
+
+
+async def search_and_recommend(
+    app: FastAPI,
+    settings: Settings,
+    request: RagRequest,
+    interpreted: Interpreted,
+    labels: dict[str, dict[str, str]],
+    deadline: datetime,
+) -> dict:
+    """v2 검색으로 후보를 받아 기존 선택·이유·보충에 넘긴다(계약 검증·마감 확인은 pipeline.checked)."""
+    candidates = await SearchV2Source(app, settings).fetch(build_spec(request, interpreted), deadline)
+    return await recommend(app, settings, request, interpreted, candidates, deadline, labels)

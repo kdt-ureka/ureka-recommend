@@ -91,7 +91,7 @@ class Interpreted:
     interpretation: dict
     clarify_question: str
     ignored: list[dict]
-    metrics: dict
+    metrics: dict | None  # 해석(Gemini)을 하지 않은 요청(장르 추천)은 None. 응답에 interpret 기록을 남기지 않는다
 
 
 def screen_text(selected: dict, labels: dict[str, dict[str, str]]) -> str:

@@ -38,7 +38,7 @@ from app.generate import (
     parse_generation,
 )
 from app.interpret import PROMPT_VERSION, Interpreted
-from app.messages import IGNORED_RUNTIME_NOTICE, PEOPLE_ZERO_NOTICE, ZERO_NOTICE, shortage_notice
+from app.messages import IGNORED_RUNTIME_NOTICE, PEOPLE_ZERO_NOTICE, TV_EXCLUDED_NOTICE, ZERO_NOTICE, shortage_notice
 from app.schemas import RagRequest
 from app.select import (
     MAX_PICKS,
@@ -77,7 +77,9 @@ async def recommend(
             "famous": [c for c in candidates.famous if c.content_id not in excluded],
         }
     )
-    execution: dict[str, dict] = {**candidates.execution, "interpret": interpreted.metrics}
+    execution: dict[str, dict] = dict(candidates.execution)
+    if interpreted.metrics is not None:  # 해석을 하지 않은 요청(장르 추천)은 실행하지 않은 단계를 기록하지 않는다
+        execution["interpret"] = interpreted.metrics
     versions: dict[str, str | None] = {"generate": None, "backfill": None}
     query = request.query or state.get("semanticQuery") or "선택한 장르에 맞는 작품"
     summary = conditions_summary(state, labels)
@@ -204,7 +206,15 @@ def assemble(
     # 미적용 조건(예: 드라마·예능의 러닝타임)이 있으면 결과 편수와 상관없이 그 사실을 알린다.
     # AI 안내가 이를 덮지 않는다.
     policy = IGNORED_RUNTIME_NOTICE if interpreted.ignored else None
-    notice = " ".join(part for part in (base, policy) if part) or None
+    # 매체를 지정하지 않고 시간 조건만 있으면 함수가 TV를 제외한다. 편수와 관계없이 그 사실을 한 번 알린다.
+    # 드라마·예능의 시간 조건 정책 안내(media가 series·variety일 때)와는 조건이 달라 겹치지 않는다.
+    filters = state["filters"]
+    tv_excluded = (
+        TV_EXCLUDED_NOTICE
+        if not filters.get("media") and (filters.get("runtimeMin") is not None or filters.get("runtimeMax") is not None)
+        else None
+    )
+    notice = " ".join(part for part in (base, policy, tv_excluded) if part) or None
     return {
         "contractVersion": "recommend-rag-v1",
         "responseType": "RECOMMEND",
@@ -217,7 +227,7 @@ def assemble(
         "interpretation": state,
         "metadata": {
             "resultCount": count,
-            "promptVersions": {"interpret": PROMPT_VERSION, **versions},
+            "promptVersions": {"interpret": PROMPT_VERSION if interpreted.metrics is not None else None, **versions},
             "modelVersion": settings.generation_model,
             "mappingVersion": candidates.mapping_version,
             "policyVersion": candidates.policy_version,

@@ -698,9 +698,13 @@ class SearchV2Source:
         self.app = app
         self.settings = settings
 
+    def rules(self) -> dict:
+        """readiness 점검이 고정한 매핑 스냅샷이 있으면 그것을, 없으면 파일을 읽는다."""
+        return getattr(self.app.state, "mapping_rules", None) or load_rules(self.settings)
+
     async def fetch(self, spec: SearchSpec, deadline: datetime) -> CandidateSet:
         remaining(deadline)  # 이미 지났으면 504
-        body = build_search_spec(spec, load_rules(self.settings))  # 계약에 맞지 않으면 임베딩·DB 호출 전에 끝난다
+        body = build_search_spec(spec, self.rules())  # 계약에 맞지 않으면 임베딩·DB 호출 전에 끝난다
         started = time.monotonic()
         vector, attempts = await embed(self.app, self.settings, spec.query, deadline, spec.trace)
         embedding = stage(started, attempts)

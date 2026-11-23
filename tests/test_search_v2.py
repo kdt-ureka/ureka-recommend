@@ -370,7 +370,7 @@ def make_result(body: dict, relevance: int = 2, famous: int = 2, preference: flo
             "semantic_pool_size": max(relevance, 3),
             "mapping_version": body["mapping_version"],
             "policy_version": "rag-rerank-v2",
-            "embedding_profile": PROFILE,
+            "embedding_profile": dict(PROFILE),  # 시험이 고쳐도 전역 PROFILE이 바뀌지 않게 복사한다
             "capabilities": {"filters": sorted(SNAKE | {"filter_groups", "ott_provider_ids", "excluded_content_ids",
                                                          "release_date_ranges"}), "applied_filters": sorted(applied)},
         },
@@ -406,7 +406,7 @@ def test_preserved_fields_do_not_reach_the_http_response():
     result = parse_result(make_result(body), body)
     state = {"intent": "recommend", "filters": {}}  # assemble()은 0건 안내를 정할 때 filters를 읽는다
     response = assemble(
-        Settings(_env_file=None), state, SimpleNamespace(ignored=[]), result, [], None,
+        Settings(_env_file=None), state, SimpleNamespace(ignored=[], metrics={"attempts": 1}), result, [], None,
         {"search": {"attempts": 1}}, {"generate": None, "backfill": None},
     )  # fmt: skip
     text = json.dumps(response, ensure_ascii=False)
