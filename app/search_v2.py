@@ -1,0 +1,712 @@
+"""content 확장 검색 `rag.search_contents_v2`의 후보 공급자 (이슈 #50, 1단계).
+
+정본: ureka-docs `db/erd-v1.1/17_검색함수_v2_인터페이스_정의서.md`(입력 3절, 점수 4절, 반환 5절, 오류 6절).
+이 모듈은 요청 경로에 연결하지 않는다(실제 모드 추천은 계속 503). 연결은 실제 데이터·준비 확인이 끝난 뒤 2단계에서 한다.
+
+원칙
+- 입력은 조건을 조용히 버리거나 잘라 보내지 않는다. 계약에 맞지 않으면 임베딩·DB를 부르기 전에 503으로 끝낸다.
+- 응답은 일부만 쓰지 않는다. 계약·요청과 어긋나는 값이 하나라도 있으면 전체를 503으로 끝낸다.
+- 정상 0건은 오류가 아니라 빈 후보 묶음이다.
+
+지원하지 않는 것(필요해지면 결과 근거 검사와 함께 추가한다)
+- 최상위 `release_date_ranges`(시대를 필수 필터로 쓰는 조건). 취향 가산점의 `preference.release_date_ranges`는 지원한다.
+- 기준 작품·제목 제외·특정 회차 조건(해석 단계가 안내로 끝낸다), TV의 러닝타임 조건.
+"""
+
+import json
+import logging
+import math
+import re
+import time
+from datetime import date, datetime
+
+from fastapi import FastAPI
+from pydantic import ValidationError
+
+from app.candidates import Candidate, CandidateSet, SearchSpec
+from app.config import Settings
+from app.database import search_v2
+from app.embedding import embed, remaining
+from app.errors import SearchError
+from app.mapping import PROFILE, load_rules
+from app.schemas import Filters, PublicConditions, canonical_ids
+
+logger = logging.getLogger(__name__)
+
+CONTRACT_VERSION = "rag-search-v2"
+POLICY_VERSION = "rag-rerank-v2"  # 로컬 매핑 파일의 policyVersion(v1)은 쓰지 않는다. v2 호출은 이 값을 명시한다
+RELEVANCE_LIMIT = 10  # 제품이 쓰는 값(정의서 3절). v1의 candidate_limit 설정과 별개다
+FAMOUS_LIMIT = 5
+SPEC_MAX_BYTES = 65536  # p_spec 전체. DB 기준은 octet_length(p_spec::text)라 최종 판정은 DB가 한다
+GENRE_ID_MAX = 999_999_999
+# 점수 합·부분 점수 범위·취향 값 비교에 쓰는 구현값이다(정의서에 수치가 없다). 순서 비교에는 쓰지 않는다.
+# 정규화 분모 하한(1e-12·1e-9)과 무관하다.
+TOLERANCE = 1e-9
+
+# 해석 결과 Filters(camelCase) → 검색 함수 filters(snake_case). 정의서 3.1절의 17개 키다.
+FILTER_FIELDS = {
+    "media": "media",
+    "genresAny": "genres_any",
+    "genresAll": "genres_all",
+    "genresNone": "genres_none",
+    "runtimeMin": "runtime_min",
+    "runtimeMax": "runtime_max",
+    "ratingMax": "rating_max",
+    "kidsSafe": "kids_safe",
+    "countries": "countries",
+    "languages": "languages",
+    "releaseYearMin": "release_year_min",
+    "releaseYearMax": "release_year_max",
+    "seasonsMin": "seasons_min",
+    "seasonsMax": "seasons_max",
+    "episodesMin": "episodes_min",
+    "episodesMax": "episodes_max",
+    "people": "people",
+}
+# v2가 받지 않는 조건. 값이 남아 있으면 검색하지 않는다(조건을 임의로 빼지 않는다).
+# 정상 경로에서는 해석 단계가 먼저 거른다.
+UNSUPPORTED_FIELDS = ("referenceTitles", "excludeTitles", "scopeNote")
+INT_RANGES = {  # (하한, 상한). 정의서 3.3절과 V19의 정수 조건 범위
+    "runtime_min": (0, 600),
+    "runtime_max": (0, 600),
+    "release_year_min": (1, 9999),
+    "release_year_max": (1, 9999),
+    "seasons_min": (0, 100),
+    "seasons_max": (0, 100),
+    "episodes_min": (0, 10000),
+    "episodes_max": (0, 10000),
+}
+RANGE_PAIRS = (
+    ("runtime_min", "runtime_max"),
+    ("release_year_min", "release_year_max"),
+    ("seasons_min", "seasons_max"),
+    ("episodes_min", "episodes_max"),
+)
+GENRE_FILTERS = ("genres_any", "genres_all", "genres_none")
+LIST_FILTERS = (*GENRE_FILTERS, "countries", "languages", "people")  # 빈 배열이면 조건이 없는 것으로 보고 생략한다
+MEDIA_VALUES = ("movie", "tv", "series", "variety")
+UUID_FORMAT = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+DATE_FORMAT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+COUNTRY_FORMAT = re.compile(r"[A-Z]{2}")
+LANGUAGE_FORMAT = re.compile(r"[a-z]{2}")
+SNAKE_FILTERS = frozenset(FILTER_FIELDS.values())
+TV_MEDIA = ("tv", "series", "variety")
+RATING_RANK = {"ALL": 0, "12": 1, "15": 2, "19": 3}
+ROW_KEYS = frozenset(
+    {
+        "content_id", "content_key", "slot", "media_type", "tv_kind", "title", "year", "genres", "overview", "tags",
+        "situations", "runtime_minutes", "seasons", "episodes", "rating", "otts", "cast", "crew", "collection_id",
+        "original_language", "vote_count", "score", "score_parts", "filter_evidence", "document_id",
+        "document_version", "embedding_id", "embedding_version",
+    }
+)  # fmt: skip
+PRESERVED = ("score_parts", "document_id", "document_version", "embedding_id", "embedding_version")
+CANDIDATE_FIELDS = tuple(ROW_KEYS - set(PRESERVED))
+TOP_KEYS = ("contract_version", "status", "relevance", "famous", "metadata")
+METADATA_KEYS = ("result_count", "semantic_pool_size", "mapping_version", "policy_version", "embedding_profile",
+                 "capabilities")  # fmt: skip
+
+
+def violation(reason: str) -> SearchError:
+    """어댑터와 DB 사이의 계약 불일치. 사용자 입력이나 후보 값을 로그에 남기지 않고 고정 사유 코드만 남긴다."""
+    logger.error("Search v2 contract violation: %s", reason)
+    return SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+
+
+def is_int(value: object) -> bool:
+    return type(value) is int
+
+
+def is_number(value: object) -> bool:
+    if type(value) is float:
+        return math.isfinite(value)
+    return (
+        type(value) is int and abs(value) < 10**9
+    )  # 점수·부분 점수로 쓸 수 있는 크기만 받는다(큰 정수는 float 변환에서 넘친다)
+
+
+# ---------------------------------------------------------------- 입력 조립
+
+
+def build_filters(spec: SearchSpec) -> dict:
+    """검색 전 조건을 만든다. 빈 목록 조건과 kids_safe=false만 생략하고 0인 경계값은 보존한다.
+
+    조건을 없애는 일은 하지 않는다: 명시한 null·자료형이 틀린 값·모르는 키는 거절한다. 값 검사는 `validate_body`가
+    최종 spec 전체에 대해 한 번 더 한다.
+    """
+    source = spec.filters
+    try:  # 해석 결과와 최종 공개 조건의 원래 모델 규칙(명시 null 불가·자료형·형식·범위)으로 먼저 검사한다
+        Filters.model_validate(source)
+        PublicConditions.model_validate(spec.conditions)
+    except ValidationError:
+        raise violation("SOURCE_INVALID") from None
+    if any(value is None for value in source.values()):
+        raise violation("NULL_FILTER")  # 명시한 null은 해제가 아니다
+    for name in UNSUPPORTED_FIELDS:
+        value = source.get(name)
+        if value is not None and value != []:
+            raise violation("UNSUPPORTED_CONDITION_PRESENT")
+    unknown = set(source) - set(FILTER_FIELDS) - set(UNSUPPORTED_FIELDS)
+    if unknown:
+        raise violation("UNKNOWN_FILTER_KEY")
+
+    conditions = spec.conditions
+    runtime_filters = {key: source.get(key) for key in ("runtimeMin", "runtimeMax")}
+    runtime_conditions = {key: conditions.get(key) for key in ("minRuntimeMinutes", "maxRuntimeMinutes")}
+    if any(v is not None and not is_int(v) for v in runtime_conditions.values()):
+        raise violation("RUNTIME_CONDITION_TYPE")
+    if runtime_filters["runtimeMin"] != runtime_conditions["minRuntimeMinutes"] or (
+        runtime_filters["runtimeMax"] != runtime_conditions["maxRuntimeMinutes"]
+    ):
+        raise violation("RUNTIME_PATHS_DIFFER")  # 두 시간 경로가 다르면 어느 쪽이 최종인지 알 수 없다
+    media = source.get("media")
+    if media in TV_MEDIA and any(
+        value is not None for value in (*runtime_filters.values(), *runtime_conditions.values())
+    ):
+        # tv는 러닝타임 데이터가 없어 안내로 끝낼 대상이고, series·variety는 해석 단계가 시간을 없앴어야 한다.
+        # 여기서 시간을 몰래 버리지 않고 임베딩·DB 전에 막는다(0도 시간 조건이다).
+        raise violation("TV_RUNTIME_PRESENT")
+
+    filters: dict = {}
+    for camel, snake in FILTER_FIELDS.items():
+        if camel not in source:
+            continue
+        value = source[camel]
+        if snake in LIST_FILTERS and value == []:
+            continue  # 빈 목록은 조건이 없는 것이다(함수는 빈 배열을 거절하므로 보내지 않는다)
+        if snake == "kids_safe" and value is False:
+            continue  # false는 조건을 적용하지 않은 것이다(보내지 않는다)
+        filters[snake] = value
+    return filters
+
+
+def unique(values: list) -> bool:
+    """원소가 모두 같은 종류의 단순 값일 때 중복이 없는지 본다(unhashable 값은 먼저 거른 뒤 부른다)."""
+    return len(set(values)) == len(values)
+
+
+def valid_ints(values: object, limit: int, lo: int = 1, hi: int = GENRE_ID_MAX, minimum: int = 0) -> bool:
+    return (
+        isinstance(values, list)
+        and minimum <= len(values) <= limit
+        and all(is_int(x) and lo <= x <= hi for x in values)
+        and unique(values)
+    )
+
+
+def valid_strings(values: object, limit: int, pattern: re.Pattern | None = None, max_length: int | None = None) -> bool:
+    def ok(x: object) -> bool:
+        if not isinstance(x, str) or not x:
+            return False
+        if pattern is not None:
+            return bool(pattern.fullmatch(x))
+        return max_length is None or len(x) <= max_length
+
+    return isinstance(values, list) and 1 <= len(values) <= limit and all(ok(x) for x in values) and unique(values)
+
+
+def valid_uuids(values: object, limit: int, minimum: int = 0) -> bool:
+    return (
+        isinstance(values, list)
+        and minimum <= len(values) <= limit
+        and all(isinstance(x, str) and UUID_FORMAT.fullmatch(x) for x in values)
+        and len({x.lower() for x in values}) == len(values)
+    )
+
+
+def valid_date_range(era: object) -> bool:
+    if not isinstance(era, dict) or set(era) != {"from", "to"}:
+        return False
+    if not all(isinstance(era[k], str) and DATE_FORMAT.fullmatch(era[k]) for k in ("from", "to")):
+        return False
+    try:
+        return date.fromisoformat(era["from"]) <= date.fromisoformat(era["to"])
+    except ValueError:
+        return False
+
+
+def validate_body(body: dict) -> None:
+    """최종 p_spec이 v2 입력 계약(정의서 3절, V19의 입력 검사)에 맞는지 본다. 조립 경로와 무관하게 전체를 본다.
+
+    맞지 않으면 임베딩·DB를 부르지 않고 끝낸다(DB의 `INVALID_SEARCH_INPUT`을 기다리지 않는다).
+    """
+    required = {
+        "contract_version", "mapping_version", "policy_version", "embedding_profile", "filter_groups", "filters",
+        "ott_provider_ids", "excluded_content_ids", "preference", "region", "offer_type", "relevance_limit",
+        "famous_limit",
+    }  # fmt: skip
+    if not isinstance(body, dict) or set(body) != required:
+        # 최상위 release_date_ranges(시대를 필수 필터로 쓰는 조건)는 이 어댑터가 지원하지 않는다. 결과의 날짜
+        # 근거 검사가 없어서 보내면 정상 후보도 503이 된다. 필요해질 때 근거 검사와 함께 추가한다(이슈 #50 후속)
+        raise violation("BODY_KEYS")
+    if (
+        body["contract_version"] != CONTRACT_VERSION
+        or body["policy_version"] != POLICY_VERSION
+        or body["embedding_profile"] != PROFILE
+        or body["region"] != "KR"
+        or body["offer_type"] != "flatrate"
+    ):
+        raise violation("BODY_CONSTANTS")
+    if not (is_int(body["relevance_limit"]) and 1 <= body["relevance_limit"] <= 100) or not (
+        is_int(body["famous_limit"]) and 0 <= body["famous_limit"] <= 100
+    ):
+        raise violation("LIMIT_RANGE")
+    version = body["mapping_version"]
+    if not isinstance(version, str) or not version.strip() or len(version) > 100:
+        raise violation("VERSION_LENGTH")
+    f = body["filters"]
+    if not isinstance(f, dict) or set(f) - SNAKE_FILTERS:
+        raise violation("FILTER_KEYS")
+    if "media" in f and f["media"] not in MEDIA_VALUES:
+        raise violation("MEDIA_VALUE")
+    for key in GENRE_FILTERS:
+        if key in f and not valid_ints(f[key], 100, minimum=1):
+            raise violation("GENRE_FILTER")
+    for key, (lo, hi) in INT_RANGES.items():
+        if key in f and not (is_int(f[key]) and lo <= f[key] <= hi):
+            raise violation("INT_FILTER_RANGE")
+    for low, high in RANGE_PAIRS:
+        if low in f and high in f and f[low] > f[high]:
+            raise violation("RANGE_ORDER")
+    if "rating_max" in f and not (isinstance(f["rating_max"], str) and f["rating_max"] in RATING_RANK):
+        raise violation("RATING_VALUE")
+    if "kids_safe" in f and f["kids_safe"] is not True:
+        raise violation("KIDS_SAFE_VALUE")
+    if "countries" in f and not valid_strings(f["countries"], 100, COUNTRY_FORMAT):
+        raise violation("COUNTRY_FILTER")
+    if "languages" in f and not valid_strings(f["languages"], 100, LANGUAGE_FORMAT):
+        raise violation("LANGUAGE_FILTER")
+    if "people" in f and not valid_strings(f["people"], 100, max_length=100):
+        raise violation("PEOPLE_FILTER")
+
+    groups = body["filter_groups"]
+    if not isinstance(groups, list) or len(groups) > 20:
+        raise violation("GROUPS")
+    for group in groups:
+        if (
+            not isinstance(group, dict)
+            or set(group)
+            != {"group_option_id", "selected_option_ids", "media_types", "must_genre_ids", "any_genre_ids"}
+            or not valid_uuids([group["group_option_id"]], 1, 1)
+            or not valid_uuids(group["selected_option_ids"], 100, 1)
+            or not valid_strings(group["media_types"], 2)
+            or not set(group["media_types"]) <= {"movie", "tv"}
+            or not valid_ints(group["must_genre_ids"], 50)
+            or not valid_ints(group["any_genre_ids"], 50, minimum=1)
+        ):
+            raise violation("GROUP_VALUE")
+
+    if not valid_uuids(body["ott_provider_ids"], 100) or not valid_uuids(body["excluded_content_ids"], 1000):
+        raise violation("ID_LISTS")
+    pref = body["preference"]
+    if (
+        not isinstance(pref, dict)
+        or set(pref) != {"genre_ids", "release_date_ranges", "genre_enabled", "era_enabled"}
+        or not valid_ints(pref["genre_ids"], 100)
+        or not isinstance(pref["release_date_ranges"], list)
+        or len(pref["release_date_ranges"]) > 100
+        or not all(valid_date_range(era) for era in pref["release_date_ranges"])
+        or type(pref["genre_enabled"]) is not bool
+        or type(pref["era_enabled"]) is not bool
+    ):
+        raise violation("PREFERENCE_VALUE_SHAPE")
+
+
+def build_groups(identities: list[str], rules: dict) -> list[dict]:
+    """화면이 확정한 장르(effectiveConditions.genreIds)만 필수 그룹으로 만든다. 선호 장르는 쓰지 않는다.
+
+    값의 형식·상한은 `validate_body`가 최종 spec 전체에 대해 검사한다. 여기서는 매핑을 읽다가 구조가 틀리면 끝낸다.
+    """
+    groups: dict[str, dict] = {}
+    try:
+        for identity in identities:
+            entry = rules["genres"][identity]
+            group = entry["groupOptionId"]
+            required, any_genres = entry["mustGenreIds"], entry["anyGenreIds"]
+            if not isinstance(required, list) or not isinstance(any_genres, list):
+                raise ValueError()  # 문자열·객체가 조용히 빈 목록이 되지 않게 한다
+            if not any_genres or not all(is_int(x) for x in [*required, *any_genres]):
+                raise ValueError()  # True가 1과 같은 값으로 합쳐지거나 빈 목록이 조용히 지나가지 않게 병합 전에 본다
+            required = list(required)  # DB의 매핑 스냅샷과 순서까지 대조하므로 정렬하지 않는다
+            media = entry["mediaTypes"]
+            current = groups.setdefault(
+                group,
+                {
+                    "group_option_id": group,
+                    "selected_option_ids": [],
+                    "media_types": media,
+                    "must_genre_ids": required,
+                    "any_genre_ids": [],
+                },
+            )
+            if current["media_types"] != media or current["must_genre_ids"] != required:
+                raise ValueError()  # 같은 그룹의 선택지는 매체·필수 장르가 같아야 합칠 수 있다
+            current["selected_option_ids"] = list(
+                dict.fromkeys([*current["selected_option_ids"], entry["selectedOptionId"]])
+            )
+            current["any_genre_ids"] = sorted(set(current["any_genre_ids"] + any_genres))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise violation("GENRE_MAPPING") from None
+    return list(groups.values())
+
+
+def build_providers(spec: SearchSpec, rules: dict) -> list[str]:
+    requested = list(dict.fromkeys(spec.preferences.ottProviderIds)) if spec.preferences else []
+    active = rules["activeOttProviderIds"]
+    providers = [x for x in requested if x in active]
+    if requested and not providers:
+        raise SearchError(400, "COMMON_INVALID_INPUT")  # 선택한 OTT가 모두 비활성이다(사용자 선택 문제)
+    if len(providers) > 100:
+        raise violation("OTT_LIMIT")
+    return providers
+
+
+def build_preference(spec: SearchSpec, rules: dict) -> dict:
+    """취향 가산점의 입력(정의서 3.2절). 필터가 아니라 점수다.
+
+    선호 장르는 선택지에 매핑한 개별 장르(`anyGenreIds`)만 쓴다. `mustGenreIds`는 상위 분류의 필수 장르라서 넣으면
+    그 장르 하나만 가진 작품도 취향이 일치한 것으로 계산된다(함수는 겹침 하나로 0.7을 준다). 선호 시대는 매핑한 날짜
+    구간이다. 등록되지 않은 선택지는 빈 취향으로 바꾸지 않고 구성 실패로 끝낸다.
+    """
+    genre_ids: list[int] = []
+    ranges: list[dict] = []
+    if spec.preferences:
+        try:
+            for identity in spec.preferences.genreIds:
+                option_genres = rules["genres"][identity]["anyGenreIds"]
+                if (
+                    not isinstance(option_genres, list)
+                    or not option_genres
+                    or not all(is_int(x) for x in option_genres)
+                ):
+                    raise ValueError()  # 장르가 없는 선호 선택지는 조용히 끄지 않고 매핑 결함으로 끝낸다
+                genre_ids.extend(option_genres)
+            for identity in spec.preferences.eraIds:
+                era = rules["eras"][identity]
+                if set(era) != {"from", "to"}:
+                    raise ValueError()  # 모르는 키를 조용히 버리지 않는다
+                value = {"from": era["from"], "to": era["to"]}
+                if value not in ranges:  # 같은 구간으로 매핑된 여러 선택지는 한 번만 보낸다
+                    ranges.append(value)
+        except (KeyError, TypeError, ValueError):
+            raise violation("PREFERENCE_MAPPING") from None
+    try:
+        genre_ids = sorted(set(genre_ids))
+    except TypeError:
+        raise violation("PREFERENCE_MAPPING") from None
+    return {
+        "genre_ids": genre_ids,
+        "release_date_ranges": ranges,
+        "genre_enabled": bool(genre_ids) and not spec.genre_explicit,
+        "era_enabled": bool(ranges) and not spec.era_explicit,
+    }
+
+
+def build_search_spec(spec: SearchSpec, rules: dict) -> dict:
+    """rag-search-v2의 p_spec. 임베딩·DB를 부르기 전에 만들어 계약에 맞지 않으면 거기서 끝낸다."""
+    try:
+        return _build_search_spec(spec, rules)
+    except (TypeError, KeyError, ValueError, AttributeError, IndexError, OverflowError):
+        raise violation("INPUT_UNEXPECTED") from None  # 예상 밖 입력도 미처리 예외가 아니라 계약 위반이다
+
+
+def _build_search_spec(spec: SearchSpec, rules: dict) -> dict:
+    excluded = list(dict.fromkeys(spec.excluded_ids))
+    try:
+        canonical_ids(excluded)
+    except ValueError:
+        raise violation("EXCLUDED_IDS") from None
+    if len(excluded) > 1000:
+        raise violation("EXCLUDED_LIMIT")
+    genre_identities = spec.conditions.get("genreIds") or []
+    mapping_version = rules["mappingVersion"]
+    body = {
+        "contract_version": CONTRACT_VERSION,
+        "mapping_version": mapping_version,
+        "policy_version": POLICY_VERSION,
+        "embedding_profile": PROFILE,
+        "filter_groups": build_groups(genre_identities, rules),
+        "filters": build_filters(spec),
+        # 최상위 release_date_ranges(시대를 필수 필터로 쓰는 조건)는 현재 공개 조건에 시대 선택이 없어 보내지 않는다.
+        "ott_provider_ids": build_providers(spec, rules),
+        "excluded_content_ids": excluded,
+        "preference": build_preference(spec, rules),
+        "region": "KR",
+        "offer_type": "flatrate",
+        "relevance_limit": RELEVANCE_LIMIT,
+        "famous_limit": FAMOUS_LIMIT,
+    }
+    validate_body(body)  # 조립 경로와 무관하게 최종 spec 전체를 본다. 어긋나면 임베딩·DB 호출 전에 끝난다
+    # DB의 기준은 octet_length(p_spec::text)다. jsonb 텍스트와 같은 구분자·비ASCII 표기로 센다(최종 판정은 DB)
+    if len(json.dumps(body, ensure_ascii=False).encode()) > SPEC_MAX_BYTES:
+        raise violation("SPEC_TOO_LARGE")
+    return body
+
+
+# ---------------------------------------------------------------- 응답 검증
+
+
+def expected_applied(body: dict) -> set[str]:
+    names = set(body["filters"])
+    for key in ("filter_groups", "ott_provider_ids", "excluded_content_ids"):
+        if body.get(key):
+            names.add(key)
+    return names
+
+
+def allowed_preferences(preference: dict) -> list[float]:
+    """취향 = 0.7 × 장르 일치 + 0.3 × 시대 일치(꺼진 항목은 0). 가능한 값은 일치 여부의 조합뿐이다."""
+    genre_on = preference["genre_enabled"] and bool(preference["genre_ids"])
+    era_on = preference["era_enabled"] and bool(preference["release_date_ranges"])
+    return [0.7 * g + 0.3 * e for g in ((0, 1) if genre_on else (0,)) for e in ((0, 1) if era_on else (0,))]
+
+
+def int_list(value: object) -> bool:
+    return isinstance(value, list) and all(is_int(x) for x in value) and unique(value)
+
+
+def str_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(x, str) and x for x in value) and unique(value)  # minLength 1
+
+
+def check_evidence(key: str, value: object, row: dict, body: dict) -> bool:
+    """적용한 조건마다 이 작품의 실제 값이 요청 조건을 만족하는지 본다(정의서 5절 표). 자료형이 틀리면 불일치다."""
+    f = body["filters"]
+    if key == "media":
+        if f["media"] in TV_MEDIA[1:]:
+            return row["media_type"] == "tv" and row["tv_kind"] == f["media"] and value == row["tv_kind"]
+        return row["media_type"] == f["media"] and value == row["media_type"]
+    if key == "genres_any":
+        return int_list(value) and bool(value) and set(value) <= set(f[key])
+    if key == "genres_all":
+        return int_list(value) and sorted(value) == sorted(f[key])
+    if key == "genres_none":
+        return value == []
+    if key in ("runtime_min", "runtime_max"):
+        return is_int(value) and value == row["runtime_minutes"] and _bound(key, value, f[key])
+    if key in ("seasons_min", "seasons_max"):
+        return is_int(value) and value == row["seasons"] and _bound(key, value, f[key])
+    if key in ("episodes_min", "episodes_max"):
+        return is_int(value) and value == row["episodes"] and _bound(key, value, f[key])
+    if key in ("release_year_min", "release_year_max"):
+        # 후보의 year는 공개일의 연도다. 근거와 같은 값이어야 하고 요청의 양쪽 경계 중 이 경계를 만족해야 한다
+        return is_int(value) and value == row["year"] and _bound(key, value, f[key])
+    if key == "rating_max":
+        return (
+            isinstance(value, str)
+            and value == row["rating"]
+            and value in RATING_RANK
+            and RATING_RANK[value] <= RATING_RANK[f[key]]
+        )
+    if key == "kids_safe":
+        return value == "ALL" and row["rating"] == "ALL"
+    if key == "languages":
+        return value == [row["original_language"]] and row["original_language"] in f[key]  # 작품의 원어와 같은 값만
+    if key in ("countries", "people"):
+        return str_list(value) and bool(value) and set(value) <= set(f[key])
+    if key == "ott_provider_ids":
+        return str_list(value) and bool(value) and set(value) <= set(body["ott_provider_ids"])
+    if key == "excluded_content_ids":
+        return value is False and row["content_id"] not in body["excluded_content_ids"]
+    if key == "filter_groups":
+        wanted = {g["group_option_id"] for g in body["filter_groups"]}
+        return str_list(value) and bool(value) and set(value) <= wanted
+    return False  # 요청하지 않은 조건의 근거(release_date_ranges 포함)는 받지 않는다
+
+
+def _bound(key: str, value: int, limit: int) -> bool:
+    return value >= limit if key.endswith("_min") else value <= limit
+
+
+def check_row(row: object, slot: str, body: dict, applied: set[str]) -> Candidate:
+    if not isinstance(row, dict) or set(row) != ROW_KEYS or row["slot"] != slot:
+        raise violation("ROW_SHAPE")
+    parts = row["score_parts"]
+    if (
+        not isinstance(parts, dict)
+        or set(parts) != {"semantic", "popularity", "preference"}
+        or not is_number(row["score"])
+        or not is_number(parts["semantic"])
+        or not is_number(parts["preference"])
+    ):
+        raise violation("SCORE_SHAPE")
+    semantic, preference, score = parts["semantic"], parts["preference"], row["score"]
+    if not -TOLERANCE <= semantic <= 1 + TOLERANCE:
+        raise violation("SEMANTIC_RANGE")
+    if not any(
+        math.isclose(preference, ok, abs_tol=TOLERANCE, rel_tol=0) for ok in allowed_preferences(body["preference"])
+    ):
+        raise violation("PREFERENCE_VALUE")
+    if slot == "relevance":
+        popularity = parts["popularity"]
+        if not is_number(popularity) or not -TOLERANCE <= popularity <= 1 + TOLERANCE:
+            raise violation("POPULARITY_RANGE")
+        expected = 0.85 * semantic + 0.15 * popularity + 0.20 * preference
+    else:
+        if parts["popularity"] is not None:
+            raise violation("FAMOUS_POPULARITY")
+        expected = semantic + 0.20 * preference
+    if not math.isclose(score, expected, abs_tol=TOLERANCE, rel_tol=0):
+        raise violation("SCORE_SUM")
+    for key in ("document_id", "embedding_id"):
+        if not isinstance(row[key], str) or not row[key].isascii() or not row[key].isdigit() or row[key][0] == "0":
+            raise violation("TRACE_ID")
+    for key in ("document_version", "embedding_version"):
+        if not is_int(row[key]) or row[key] < 1:
+            raise violation("TRACE_VERSION")
+    evidence = row["filter_evidence"]
+    if not isinstance(evidence, dict) or set(evidence) != applied:
+        raise violation("EVIDENCE_KEYS")
+    if not all(check_evidence(key, evidence[key], row, body) for key in applied):
+        raise violation("EVIDENCE_VALUE")
+    if (row["media_type"] == "tv") != (row["tv_kind"] is not None):
+        raise violation("TV_KIND")
+    fields = {key: row[key] for key in CANDIDATE_FIELDS}
+    fields["score"] = float(score)
+    try:
+        candidate = Candidate(**fields)  # 출연자 전체를 계약 형식으로 검증한다
+    except (ValidationError, ValueError, TypeError):
+        raise violation("CANDIDATE_MODEL") from None
+    return candidate.model_copy(update={"cast": candidate.cast[:3]})  # recommend는 앞의 3명만 쓴다(정의서 5절)
+
+
+def check_order(rows: list[dict]) -> None:
+    """점수 내림차순, 같으면 vote_count 많은 쪽, 그래도 같으면 content_id가 작은 쪽(정의서 4절)."""
+    for before, after in zip(rows, rows[1:], strict=False):
+        if after["score"] > before["score"]:  # 허용 오차는 점수 합 비교에만 쓴다. 순서는 반환된 값 그대로 본다
+            raise violation("ORDER")
+        if after["score"] == before["score"]:
+            first, second = (before["vote_count"] or 0), (after["vote_count"] or 0)
+            if second > first or (second == first and after["content_id"] < before["content_id"]):
+                raise violation("TIE_ORDER")
+
+
+def check_metadata(raw: dict, body: dict, applied: set[str]) -> dict:
+    metadata = raw["metadata"]
+    if not isinstance(metadata, dict) or set(metadata) != set(METADATA_KEYS):
+        raise violation("METADATA_SHAPE")  # result.schema.json: additionalProperties false
+    if (
+        metadata["mapping_version"] != body["mapping_version"]
+        or metadata["policy_version"] != POLICY_VERSION
+        or metadata["embedding_profile"] != PROFILE
+    ):
+        raise violation("METADATA_VERSION")
+    count, pool = metadata["result_count"], metadata["semantic_pool_size"]
+    relevance, famous = raw["relevance"], raw["famous"]
+    if (
+        not isinstance(count, dict)
+        or set(count) != {"relevance", "famous"}
+        or not is_int(count["relevance"])
+        or not is_int(count["famous"])
+        or count != {"relevance": len(relevance), "famous": len(famous)}
+    ):
+        raise violation("RESULT_COUNT")
+    if not is_int(pool) or not len(relevance) <= pool <= 100:
+        raise violation("POOL_SIZE")
+    capabilities = metadata["capabilities"]
+    if (
+        not isinstance(capabilities, dict)
+        or set(capabilities) != {"filters", "applied_filters"}
+        or not str_list(capabilities["filters"])
+        or not str_list(capabilities["applied_filters"])
+    ):
+        raise violation("CAPABILITIES_SHAPE")
+    if set(capabilities["applied_filters"]) != applied:
+        raise violation("APPLIED_FILTERS")  # 요청에 적은 조건과 함수가 적용했다고 한 조건이 같아야 한다(0건도 같다)
+    if not applied <= set(capabilities["filters"]):
+        raise violation("CAPABILITIES_FILTERS")
+    return metadata
+
+
+def parse_result(raw: object, body: dict) -> CandidateSet:
+    """검색 함수의 반환을 검증해 후보 묶음으로 바꾼다. 하나라도 어긋나면 전체를 503으로 끝낸다."""
+    try:
+        return _parse_result(raw, body)
+    except (TypeError, KeyError, ValueError, AttributeError, IndexError, OverflowError):
+        raise violation("RESULT_UNEXPECTED") from None  # 예상 밖 구조도 미처리 예외가 아니라 계약 위반이다
+
+
+def _parse_result(raw: object, body: dict) -> CandidateSet:
+    if (
+        not isinstance(raw, dict)
+        or set(raw) != set(TOP_KEYS)
+        or raw["contract_version"] != CONTRACT_VERSION
+        or raw["status"] != "OK"
+        or not isinstance(raw["relevance"], list)
+        or not isinstance(raw["famous"], list)
+    ):
+        raise violation("RESULT_SHAPE")
+    if len(raw["relevance"]) > body["relevance_limit"] or len(raw["famous"]) > body["famous_limit"]:
+        raise violation("LIMIT_EXCEEDED")
+    applied = expected_applied(body)
+    metadata = check_metadata(raw, body, applied)
+    rows = [(slot, row) for slot in ("relevance", "famous") for row in raw[slot]]
+    candidates = {"relevance": [], "famous": []}
+    for slot, row in rows:
+        candidates[slot].append(check_row(row, slot, body, applied))
+    check_order(raw["relevance"])
+    check_order(raw["famous"])
+    for slot in ("relevance", "famous"):
+        collections = [c.collection_id for c in candidates[slot] if c.collection_id is not None]
+        if len(set(collections)) != len(collections):
+            raise violation("COLLECTION_DUPLICATE")  # 같은 영화 시리즈는 한 편만
+    for key in ("document_id", "embedding_id"):
+        ids = [row[key] for _, row in rows]
+        if len(set(ids)) != len(ids):
+            raise violation("TRACE_DUPLICATE")
+    excluded = set(body["excluded_content_ids"])
+    if any(c.content_id in excluded for slot in candidates.values() for c in slot):
+        raise violation("EXCLUDED_RETURNED")
+    record = {
+        "semantic_pool_size": metadata["semantic_pool_size"],
+        "applied_filters": sorted(applied),
+        "candidates": [
+            {"content_id": row["content_id"], "slot": slot, **{key: row[key] for key in PRESERVED}}
+            for slot, row in rows
+        ],
+    }
+    try:
+        return CandidateSet(
+            relevance=candidates["relevance"],
+            famous=candidates["famous"],
+            mapping_version=metadata["mapping_version"],
+            policy_version=metadata["policy_version"],
+            embedding_profile=metadata["embedding_profile"],
+            search_record=record,
+        )
+    except (ValidationError, ValueError):
+        raise violation("CANDIDATE_SET") from None
+
+
+# ---------------------------------------------------------------- 공급자
+
+
+def stage(started: float, attempts: int) -> dict:
+    return {
+        "attempts": attempts,
+        "latencyMs": round((time.monotonic() - started) * 1000, 1),
+        "inputTokens": None,
+        "outputTokens": None,
+        "estimatedCostUsd": None,
+    }
+
+
+class SearchV2Source:
+    """CandidateSource 구현. 임베딩 → v2 호출 → 검증·변환. 마감은 호출한 쪽이 정한 값을 그대로 쓴다."""
+
+    def __init__(self, app: FastAPI, settings: Settings) -> None:
+        self.app = app
+        self.settings = settings
+
+    async def fetch(self, spec: SearchSpec, deadline: datetime) -> CandidateSet:
+        remaining(deadline)  # 이미 지났으면 504
+        body = build_search_spec(spec, load_rules(self.settings))  # 계약에 맞지 않으면 임베딩·DB 호출 전에 끝난다
+        started = time.monotonic()
+        vector, attempts = await embed(self.app, self.settings, spec.query, deadline, spec.trace)
+        embedding = stage(started, attempts)
+        started = time.monotonic()
+        raw = await search_v2(self.settings, vector, body, deadline)
+        searched = stage(started, 1)
+        result = parse_result(raw, body)
+        remaining(deadline)  # 검증하는 동안 마감이 지났으면 정상 후보(또는 정상 0건)로 돌려주지 않고 504로 끝낸다
+        return result.model_copy(update={"execution": {"embedding": embedding, "search": searched}})

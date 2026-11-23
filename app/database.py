@@ -24,7 +24,11 @@ CONFIGURATION_DOMAIN_CODES = frozenset(
 )
 
 
-def database_error(exc: psycopg.Error) -> SearchError:
+# v2 함수의 계약 위반 코드. 사용자 입력 문제가 아니라 어댑터와 DB 사이의 계약 불일치이므로 400이 아니라 503이다.
+CONTRACT_VIOLATION_CODES = frozenset({"INVALID_SEARCH_INPUT", "UNSUPPORTED_FILTER"})
+
+
+def database_error(exc: psycopg.Error, version: int = 1) -> SearchError:
     """Only allowlisted domain codes may cross the database boundary; never copy raw diagnostics."""
     if exc.sqlstate == "22023":
         detail = exc.diag.message_detail
@@ -34,6 +38,9 @@ def database_error(exc: psycopg.Error) -> SearchError:
             parsed = None
         code = parsed.get("domain_code") if isinstance(parsed, dict) else None
         if isinstance(code, str):
+            if version == 2 and code in CONTRACT_VIOLATION_CODES:
+                logger.error("Search v2 contract violation: %s", code)  # 허용 목록의 코드만 기록한다
+                return SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
             if code in INPUT_DOMAIN_CODES:
                 return SearchError(400, code)
             if code in CONFIGURATION_DOMAIN_CODES:
@@ -43,7 +50,9 @@ def database_error(exc: psycopg.Error) -> SearchError:
     return SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
 
 
-async def search(settings: Settings, vector: list[float], spec: dict, deadline: datetime) -> dict:
+async def _call(
+    settings: Settings, function: str, vector: list[float], spec: dict, deadline: datetime, version: int
+) -> dict:
     if not settings.pg_dsn.get_secret_value():
         raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
     try:
@@ -54,8 +63,8 @@ async def search(settings: Settings, vector: list[float], spec: dict, deadline: 
                 await conn.execute(
                     "SELECT set_config('statement_timeout',%s,true)", (str(max(1, int(remaining(deadline) * 1000))),)
                 )
-                query = sql.SQL("SELECT rag.search_contents_v1(%s::{},%s::jsonb)").format(
-                    sql.Identifier(settings.vector_schema, "vector")
+                query = sql.SQL("SELECT rag.{}(%s::{},%s::jsonb)").format(
+                    sql.Identifier(function), sql.Identifier(settings.vector_schema, "vector")
                 )
                 cursor = await conn.execute(query, (json.dumps(vector), json.dumps(spec)))
                 row = await cursor.fetchone()
@@ -65,7 +74,16 @@ async def search(settings: Settings, vector: list[float], spec: dict, deadline: 
     except (TimeoutError, psycopg.errors.QueryCanceled):
         raise SearchError(504, "AI_TIMEOUT") from None
     except psycopg.Error as exc:
-        raise database_error(exc) from None
+        raise database_error(exc, version) from None
+
+
+async def search(settings: Settings, vector: list[float], spec: dict, deadline: datetime) -> dict:
+    return await _call(settings, "search_contents_v1", vector, spec, deadline, 1)
+
+
+async def search_v2(settings: Settings, vector: list[float], spec: dict, deadline: datetime) -> dict:
+    """rag.search_contents_v2. statement_timeout은 v1과 같이 남은 시간으로 정한다(CN 요청)."""
+    return await _call(settings, "search_contents_v2", vector, spec, deadline, 2)
 
 
 async def ready(settings: Settings) -> bool:
