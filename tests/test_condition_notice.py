@@ -2036,3 +2036,37 @@ def test_releasing_a_name_that_ends_like_a_particle_keeps_the_shorter_one(real):
     )
     data = run_mixed(real, "윤서은은 빼고 추천해 줘", output, people=["윤서", "윤서은"]).json()
     assert data["interpretation"]["filters"]["people"] == ["윤서"]
+
+
+@pytest.mark.parametrize(
+    ("query", "released"),
+    [
+        ("윤서은 빼고 추천해 줘", {"윤서은"}),  # 조사 없이 말해도 같은 자리에서 더 긴 이름 하나만 푼다
+        ("윤서은은 빼고 추천해 줘", {"윤서은"}),
+        ("윤서는 빼고 추천해 줘", {"윤서"}),
+        ("윤서 빼고 추천해 줘", {"윤서"}),
+    ],
+)
+def test_only_the_longest_name_at_the_same_spot_is_released(query, released):
+    from app.interpret import released_names
+
+    assert released_names(query, ["윤서", "윤서은"]) == released
+
+
+def test_releasing_a_long_name_without_a_particle_keeps_the_shorter_one(real):  # noqa: F811
+    for model_people in (["윤서", "윤서은"], []):
+        output = drop_everything_but(
+            exclude_titles=["나"], people=model_people, filters={"media": "tv", "runtime_max": 40}
+        )
+        data = run_mixed(real, "윤서은 빼고 추천해 줘", output, people=["윤서", "윤서은"]).json()
+        assert data["interpretation"]["filters"]["people"] == ["윤서"]
+
+
+@pytest.mark.parametrize("query", ["코미디만은 빼고 추천해 줘", "코미디만 빼고 추천해 줘"])
+def test_a_genre_released_with_a_compound_particle_is_released(real, query):  # noqa: F811
+    output = drop_everything_but(
+        exclude_titles=["나"], filters={"genres_any": ["드라마"], "media": "tv", "runtime_max": 40}
+    )
+    data = run_mixed(real, query, output).json()
+    genres = data["interpretation"]["filters"]["genresAny"]
+    assert 18 in genres and 35 not in genres

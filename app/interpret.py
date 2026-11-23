@@ -517,21 +517,43 @@ GENRE_KEYS = ("genresAny", "genresAll", "genresNone")
 # 이름과 해제 동사 사이에는 조사·"조건/제한/지정"·부사·"전부/모두"만 올 수 있다.
 # "계속 넣고"처럼 유지하는 말이 끼면 해제가 아니다
 _AFTER_NAME = (
-    r"(?:\s*[은는이가을를도만])?(?:\s*(?:조건|제한|지정)(?:\s*[은는이가을를도만])?)?"
+    r"(?:\s*(?:만[은는이을를도]|[은는이가을를도만]))?(?:\s*(?:조건|제한|지정)(?:\s*(?:만[은는이을를도]|[은는이가을를도만]))?)?"
     r"(?:\s*(?:이제|이젠|그만|더는|더\s*이상|좀|그냥))*"
     r"(?:\s*(?:전부|모두|다|싹))?\s*(?P<verb>" + RELEASE_STRICT.pattern + ")"
 )
 
 
-def name_released(query: str, name: str) -> bool:
-    """문장이 이 이름의 조건을 풀겠다고 분명히 말했는가. 확실하지 않으면 False(조건은 유지한다)."""
+def _release_starts(query: str, name: str) -> set[int]:
+    """문장에서 이 이름을 풀겠다고 말한 자리(이름이 시작하는 위치)들. 없으면 빈 집합(조건은 유지한다)."""
     # 이름이 더 긴 이름의 일부면("윤가람"의 "가람") 그 이름을 푼 것이 아니다.
     # 띄어 쓰지 않은 직함("배우윤가람")은 허용한다
     start = rf"(?:(?<![{HANGUL_WORD}])|(?<=배우)|(?<=감독)|(?<=출연))"
-    for match in re.finditer(start + re.escape(name) + _AFTER_NAME, query):
-        if not NEGATED_RELEASE.match(query, match.start("verb")):
-            return True
-    return False
+    return {
+        match.start()
+        for match in re.finditer(start + re.escape(name) + _AFTER_NAME, query)
+        if not NEGATED_RELEASE.match(query, match.start("verb"))
+    }
+
+
+def name_released(query: str, name: str) -> bool:
+    """문장이 이 이름의 조건을 풀겠다고 분명히 말했는가. 확실하지 않으면 False(조건은 유지한다)."""
+    return bool(_release_starts(query, name))
+
+
+def released_names(query: str, names) -> set[str]:
+    """이름들 중 문장이 풀겠다고 말한 것. 같은 자리에서 더 긴 이름이 함께 읽히면 그 긴 이름만 푼 것이다.
+
+    "윤서은 빼고"는 "윤서"에 조사 "은"이 붙은 말로도 읽히지만 같은 자리에서 "윤서은"이 읽히면 긴 이름 하나만 푼다.
+    """
+    starts = {name: _release_starts(query, name) for name in dict.fromkeys(names)}
+    found = {name for name, spots in starts.items() if spots}
+    return {
+        name
+        for name in found
+        if not any(
+            len(other) > len(name) and other.startswith(name) and starts[name] & starts[other] for other in found
+        )
+    }
 
 
 def _genre_name(genre_id: int) -> str | None:
@@ -549,7 +571,7 @@ def restore_dropped(request: RagRequest, before: dict, held: dict, people_releas
     """
     query = unicodedata.normalize("NFKC", request.query or "")
     genre_all_released = name_released(query, "장르")
-    released_genres = {name for name in genres.COMMON_GENRES if name_released(query, name)}
+    released_genres = released_names(query, genres.COMMON_GENRES)
     for key in GENRE_KEYS:
         saved = before.get(key)
         have = [
@@ -571,9 +593,7 @@ def restore_dropped(request: RagRequest, before: dict, held: dict, people_releas
         else:
             held.pop(key, None)
     saved_people = before.get("people")
-    named = [
-        name for name in dict.fromkeys([*(saved_people or []), *held.get("people", [])]) if name_released(query, name)
-    ]
+    named = released_names(query, [*(saved_people or []), *held.get("people", [])])
     have = [name for name in held.get("people", []) if name not in named]
     if isinstance(saved_people, list) and saved_people and not (people_released and not named):
         lost = [name for name in saved_people if name not in have and name not in named]
