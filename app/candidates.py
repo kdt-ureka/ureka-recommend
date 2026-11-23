@@ -1,12 +1,12 @@
-"""후보 작품 모델과 후보 공급 인터페이스 (이슈 #39, PR 3a).
+"""후보 작품 모델과 후보 공급 인터페이스 (이슈 #39, #50).
 
-확장 검색(content `search_contents_v2`, 가칭)이 아직 없어서 실제 공급 구현은 없다. 3a는 "후보가 주어졌을 때"
-선택·이유·검증·보충을 하는 부분만 만들고, 후보는 이 인터페이스로 받는다. 가짜 공급 구현은 tests/에만 둔다
-(가짜 후보가 실제 요청 경로에 섞이지 않게).
+후보 선택·이유·검증·보충(`recommend.py`)은 이 인터페이스로 후보를 받는다. 실제 공급 구현은 content 확장 검색
+`rag.search_contents_v2`를 부르는 `app/search_v2.py`의 `SearchV2Source`이며, 아직 실제 요청 경로에는 연결하지 않았다.
+가짜 공급 구현은 tests/에만 둔다(가짜 후보가 실제 요청 경로에 섞이지 않게).
 
-필드는 ureka-docs db/erd-v1.1/05 "후보마다 ... 반환한다"의 목록을 따른다. 최종 DB JSON 형식과 재정렬 점수
-정규화는 content와 3b에서 정하므로, 여기서는 점수와 순서를 입력 그대로 받고 `filter_evidence`는 의미를
-해석하지 않고 보존만 한다.
+필드는 ureka-docs db/erd-v1.1/05 "후보마다 ... 반환한다"의 목록과 v2 정의서 5절을 따른다. 점수와 순서는 함수가
+계산한 값을 입력 그대로 받고(정규화·재정렬은 하지 않는다), `filter_evidence`는 후보 모델에서 의미를 해석하지 않고
+보존만 한다. 요청과의 대조는 공급자(`search_v2.py`)가 한다.
 """
 
 import re
@@ -15,7 +15,7 @@ from typing import Literal, Protocol
 
 from pydantic import Field, field_validator, model_validator
 
-from app.schemas import Evidence, Nonblank, StrictModel, canonical_ids
+from app.schemas import Evidence, Nonblank, Preferences, StrictModel, canonical_ids
 
 CONTENT_KEY = re.compile(r"^(movie|tv):[0-9]+$")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -96,12 +96,22 @@ EVIDENCE_ORDER: tuple[Evidence, ...] = ("overview", "tags", "situations", "genre
 
 
 class SearchSpec(StrictModel):
-    """후보 공급자에게 넘기는 검색 요청. 제외 목록은 `conditions.exclusion_ids`로 만든 하나의 목록이다(docs#55)."""
+    """후보 공급자에게 넘기는 검색 요청. 제외 목록은 `conditions.exclusion_ids`로 만든 하나의 목록이다(docs#55).
+
+    `query`는 임베딩에 쓰는 최종 해석 검색 문장(semanticQuery)이다. `filters`는 해석 결과의 필터(camelCase),
+    `conditions`는 최종 공개 조건(effectiveConditions)이다. 아래 세 필드는 v2 검색 공급자가 쓴다.
+    """
 
     query: str
     filters: dict
     conditions: dict
     excluded_ids: list[str]
+    preferences: Preferences | None = None  # 화면에서 고른 선호(장르·OTT·시대). 장르·시대는 필터가 아니라 취향이다
+    # 이번 질문이 장르(시대)를 직접 말했는가. 이어받은 조건이 아니라 "이번 문장"의 명시 여부다(검색 v2 3.2절).
+    # 명시했으면 그 취향 항목은 점수에 반영하지 않는다. 값을 정하는 방법은 요청 경로를 연결할 때 확정한다.
+    genre_explicit: bool = False
+    era_explicit: bool = False
+    trace: str = ""  # 요청 식별자(requestId)
 
 
 class CandidateSet(StrictModel):
@@ -111,6 +121,9 @@ class CandidateSet(StrictModel):
     policy_version: Nonblank | None = None
     embedding_profile: dict | None = None
     execution: dict[Literal["embedding", "search"], dict] = Field(default_factory=dict)  # 공급 단계의 실행 기록
+    # 검색 함수가 돌려준 보존용 값(score_parts, 문서·임베딩 ID·버전, 적용 조건). 내부 검증·추적용이며
+    # HTTP 응답과 프롬프트에는 넣지 않는다(recommend()가 응답 metadata를 명시적으로 조립한다).
+    search_record: dict | None = None
 
     @model_validator(mode="after")
     def consistent(self) -> "CandidateSet":
@@ -128,6 +141,6 @@ class CandidateSet(StrictModel):
 
 
 class CandidateSource(Protocol):
-    """후보를 공급한다. 실제 구현(content 확장 검색)은 PR 3b. 마감은 호출한 쪽이 정한다."""
+    """후보를 공급한다. 구현은 `search_v2.py`의 `SearchV2Source`(실제 요청에는 미연결). 마감은 호출한 쪽이 정한다."""
 
     async def fetch(self, spec: SearchSpec, deadline: datetime) -> CandidateSet: ...
