@@ -2012,3 +2012,27 @@ def test_a_name_inside_a_longer_name_is_not_a_release(query, name, released):
     from app.interpret import name_released
 
     assert name_released(query, name) is released
+
+
+@pytest.mark.parametrize(
+    ("query", "name", "released"),
+    [
+        ("윤서은은 빼고 추천해 줘", "윤서", False),  # "은"은 이름 끝이다. 윤서에 조사 "은"과 또 "은"이 붙은 말이 아니다
+        ("윤서은은 빼고 추천해 줘", "윤서은", True),
+        ("윤서는 빼고 추천해 줘", "윤서", True),
+        ("배우윤가람은 빼고 추천해 줘", "윤가람", True),  # 띄어 쓰지 않은 직함
+        ("배우 가는 조건은 빼고 추천해 줘", "배우 가", True),
+    ],
+)
+def test_a_name_ending_in_a_particle_letter_is_read_as_the_longer_name(query, name, released):
+    from app.interpret import name_released
+
+    assert name_released(query, name) is released
+
+
+def test_releasing_a_name_that_ends_like_a_particle_keeps_the_shorter_one(real):  # noqa: F811
+    output = drop_everything_but(
+        exclude_titles=["나"], people=["윤서", "윤서은"], filters={"media": "tv", "runtime_max": 40}
+    )
+    data = run_mixed(real, "윤서은은 빼고 추천해 줘", output, people=["윤서", "윤서은"]).json()
+    assert data["interpretation"]["filters"]["people"] == ["윤서"]

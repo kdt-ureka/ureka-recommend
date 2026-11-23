@@ -517,15 +517,18 @@ GENRE_KEYS = ("genresAny", "genresAll", "genresNone")
 # 이름과 해제 동사 사이에는 조사·"조건/제한/지정"·부사·"전부/모두"만 올 수 있다.
 # "계속 넣고"처럼 유지하는 말이 끼면 해제가 아니다
 _AFTER_NAME = (
-    r"(?:\s*[은는이가을를도만]|\s*(?:조건|제한|지정))*(?:\s*(?:이제|이젠|그만|더는|더\s*이상|좀|그냥))*"
+    r"(?:\s*[은는이가을를도만])?(?:\s*(?:조건|제한|지정)(?:\s*[은는이가을를도만])?)?"
+    r"(?:\s*(?:이제|이젠|그만|더는|더\s*이상|좀|그냥))*"
     r"(?:\s*(?:전부|모두|다|싹))?\s*(?P<verb>" + RELEASE_STRICT.pattern + ")"
 )
 
 
 def name_released(query: str, name: str) -> bool:
     """문장이 이 이름의 조건을 풀겠다고 분명히 말했는가. 확실하지 않으면 False(조건은 유지한다)."""
-    # 이름이 더 긴 이름의 일부면("윤가람"의 "가람") 그 이름을 푼 것이 아니다
-    for match in re.finditer(rf"(?<![{HANGUL_WORD}])" + re.escape(name) + _AFTER_NAME, query):
+    # 이름이 더 긴 이름의 일부면("윤가람"의 "가람") 그 이름을 푼 것이 아니다.
+    # 띄어 쓰지 않은 직함("배우윤가람")은 허용한다
+    start = rf"(?:(?<![{HANGUL_WORD}])|(?<=배우)|(?<=감독)|(?<=출연))"
+    for match in re.finditer(start + re.escape(name) + _AFTER_NAME, query):
         if not NEGATED_RELEASE.match(query, match.start("verb")):
             return True
     return False
