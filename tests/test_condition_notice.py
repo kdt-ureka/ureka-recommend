@@ -855,15 +855,50 @@ def test_new_sentence_that_needs_a_question_still_gets_clarify(real, query):  # 
     assert data["responseType"] == "CLARIFY" and data["notice"] == "어떤 분위기세요?"
 
 
-def test_saved_titles_at_the_limit_plus_a_new_one_do_not_break_the_response(real):  # noqa: F811
-    saved = [f"작품{n:03d}" for n in range(100)]
+@pytest.mark.parametrize(("saved_count", "expected"), [(99, 200), (100, 502)])
+def test_saved_titles_plus_a_new_one_pass_at_100_and_end_with_an_error_at_101(real, saved_count, expected):  # noqa: F811
+    # 박준우 님 리뷰: 상한을 넘으면 일부만 반영하지 않고 검색 전에 오류로 끝낸다(100개는 통과, 101개는 오류)
+    saved = [f"작품{n:03d}" for n in range(saved_count)]
     previous = interpretation(filters={"excludeTitles": saved})
     payload = body(query="하나 더 빼고 추천해 줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
     output = model_output(intent="refine", exclude_titles=["새작품"])
-    _, response = run_real(real, output, payload, condition_notice_enabled=True)
-    data = response.json()
-    assert response.status_code == 200 and data["messageCode"] == EXCLUDE
-    assert data["interpretation"]["filters"]["excludeTitles"] == saved  # 저장된 값은 버리지 않는다
+    fakes, response = run_real(real, output, payload, condition_notice_enabled=True)
+    assert response.status_code == expected
+    if expected == 200:
+        data = response.json()
+        assert data["messageCode"] == EXCLUDE
+        assert data["interpretation"]["filters"]["excludeTitles"] == [*saved, "새작품"]  # 저장된 값과 새 값 모두 남는다
+
+
+@pytest.mark.parametrize(("count", "expected"), [(100, 200), (101, 502)])
+def test_model_titles_pass_at_100_and_end_with_an_error_at_101(real, count, expected):  # noqa: F811
+    # 모델이 한 번에 내놓은 제외 제목도 100개로 자르지 않는다
+    titles = [f"작품{n:03d}" for n in range(count)]
+    _, response = run_real(
+        real,
+        model_output(intent="recommend", exclude_titles=titles),
+        body(query="이것들은 빼고 추천해 줘"),
+        condition_notice_enabled=True,
+    )
+    assert response.status_code == expected
+    if expected == 200:
+        assert response.json()["interpretation"]["filters"]["excludeTitles"] == titles
+
+
+def interpretation_bytes(data):
+    return len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def test_interpretation_size_passes_at_32768_bytes_and_ends_with_an_error_at_32769(real):  # noqa: F811
+    def run(length):
+        output = model_output(intent="recommend", exclude_titles=["a" * length])
+        return run_real(real, output, body(query="이건 빼고 추천해 줘"), condition_notice_enabled=True)[1]
+
+    base = run(100).json()["interpretation"]
+    fit = 100 + 32768 - interpretation_bytes(base)  # 해석 전체가 정확히 32,768바이트가 되는 제목 길이
+    at_limit = run(fit)
+    assert at_limit.status_code == 200 and interpretation_bytes(at_limit.json()["interpretation"]) == 32768
+    assert run(fit + 1).status_code == 502
 
 
 # 재점검 반영: 이어가기 판별 엄격화, 인물·제목은 이전 값만 풀기, 크기 상한 ------------------------------------
@@ -944,19 +979,15 @@ def test_new_title_survives_when_the_old_ones_are_released(real):  # noqa: F811
     assert response.json()["interpretation"]["filters"]["excludeTitles"] == ["인셉션"]
 
 
-def test_oversized_merge_keeps_saved_values_instead_of_502(real):  # noqa: F811
+def test_oversized_merge_ends_with_an_error_instead_of_dropping_new_values(real):  # noqa: F811
+    # 박준우 님 리뷰: 해석 크기를 넘으면 새 값을 버리고 이어가지 않고 검색 전에 오류로 끝낸다
     saved = [f"{n:02d}" + "가" * 198 for n in range(40)]
     new = [f"{n:02d}" + "나" * 198 for n in range(20)]
     previous = interpretation(filters={"excludeTitles": saved})
     payload = body(query="더 빼고 추천해 줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
     output = model_output(intent="refine", exclude_titles=[*saved, *new])
     _, response = run_real(real, output, payload, condition_notice_enabled=True)
-    data = response.json()
-    assert response.status_code == 200 and data["messageCode"] == EXCLUDE
-    titles = data["interpretation"]["filters"]["excludeTitles"]
-    assert titles[: len(saved)] == saved and len(titles) < len(saved) + len(
-        new
-    )  # 저장된 값은 모두 남고 새 값은 들어가는 만큼만
+    assert response.status_code == 502
 
 
 def test_restart_with_release_words_is_not_a_continuation(real):  # noqa: F811
@@ -996,7 +1027,7 @@ def test_new_reference_title_survives_a_release_of_another_condition(real):  # n
     assert data["interpretation"]["filters"]["referenceTitles"] == ["새 작품"]
 
 
-def test_size_fix_does_not_bring_back_a_released_title(real):  # noqa: F811
+def test_oversized_new_titles_after_a_release_end_with_an_error(real):  # noqa: F811
     saved = ["기존작"]
     new = [f"{n:02d}" + "나" * 598 for n in range(60)]  # 새 값만으로 32KiB를 넘는다
     previous = interpretation(filters={"excludeTitles": saved, "media": "tv", "runtimeMax": 40})
@@ -1007,21 +1038,15 @@ def test_size_fix_does_not_bring_back_a_released_title(real):  # noqa: F811
     )
     output = model_output(intent="refine", exclude_titles=new, filters={"media": "tv", "runtime_max": 40})
     _, response = run_real(real, output, payload, condition_notice_enabled=True)
-    data = response.json()
-    # 풀겠다고 한 기존 제목은 되살아나지 않고, 새로 말한 제목은 조건 종류가 사라지지 않게 일부가 남는다
-    assert response.status_code == 200 and data["messageCode"] == EXCLUDE
-    titles = data["interpretation"]["filters"]["excludeTitles"]
-    assert "기존작" not in titles and titles and set(titles) <= set(new)
+    assert response.status_code == 502  # 풀겠다고 한 기존 제목을 되살리거나 새 제목을 줄여서 통과시키지 않는다
 
 
-def test_oversized_reference_titles_do_not_end_in_502(real):  # noqa: F811
+def test_oversized_reference_titles_end_with_an_error(real):  # noqa: F811
     new = [f"{n:02d}" + "나" * 598 for n in range(60)]
     payload = follow_up(EXCLUDE, query="비슷한 작품도 찾아줘")
     output = model_output(intent="refine", exclude_titles=["나"], reference_titles=new)
     _, response = run_real(real, output, payload, condition_notice_enabled=True)
-    data = response.json()
-    assert response.status_code == 200 and data["messageCode"] == REFERENCE  # 조건 종류는 남기고 줄인다
-    assert 0 < len(data["interpretation"]["filters"]["referenceTitles"]) < len(new)
+    assert response.status_code == 502  # 조건 종류를 남기고 줄여서 통과시키지 않는다
 
 
 def test_recommend_word_with_a_free_suffix_is_not_a_continuation(real):  # noqa: F811
@@ -1073,7 +1098,7 @@ def test_size_fix_never_removes_a_whole_condition_kind(real):  # noqa: F811
     assert response.status_code == 502
 
 
-def test_size_fix_keeps_supported_people_instead_of_dropping_them(real):  # noqa: F811
+def test_oversized_new_titles_with_new_people_end_with_an_error(real):  # noqa: F811
     previous = interpretation(filters={"referenceTitles": ["기준"], "people": ["배우 가"]})
     new_titles = [f"{n:02d}" + "나" * 598 for n in range(60)]
     payload = body(
@@ -1081,12 +1106,7 @@ def test_size_fix_keeps_supported_people_instead_of_dropping_them(real):  # noqa
     )
     output = model_output(intent="refine", reference_titles=["기준", *new_titles], people=["배우 가", "배우 새"])
     _, response = run_real(real, output, payload, condition_notice_enabled=True)
-    data = response.json()
-    assert response.status_code == 200 and data["messageCode"] == REFERENCE
-    assert data["interpretation"]["filters"]["people"] == [
-        "배우 가",
-        "배우 새",
-    ]  # 새 인물은 크기 보정에 휘말리지 않는다
+    assert response.status_code == 502
 
 
 # 9차 점검 반영: 재시작 부정은 표현에 붙은 것만, 되묻기에서도 현재 조건 유지, 크기 보정의 위치·대상 -------------
@@ -1124,22 +1144,18 @@ def long_names(prefix, count, chars):
 
 
 @pytest.mark.parametrize("new_first", [True, False])
-def test_size_fix_trims_the_condition_that_caused_the_overflow(real, new_first):  # noqa: F811
-    # 저장된 인물(작음)에 짧은 새 인물을 더했고, 초과는 새 기준 작품이 일으켰다. 새 인물이 목록 어디에 있어도 남는다
+def test_overflow_ends_with_an_error_instead_of_trimming_new_values(real, new_first):  # noqa: F811
+    # 저장된 인물(작음)에 짧은 새 인물을 더했고, 초과는 새 기준 작품이 일으켰다. 일부를 조용히 빼지 않고 오류로 끝낸다
     saved = long_names("저장", 40, 100)
     previous = interpretation(filters={"referenceTitles": ["기준"], "people": saved})
     payload = body(query="더 찾아줘", previousInterpretation=previous, previousConditionNoticeCode=REFERENCE)
     people = ["짧은 새 배우", *saved] if new_first else [*saved, "짧은 새 배우"]
     output = model_output(intent="refine", reference_titles=["기준", *long_names("기준새", 30, 300)], people=people)
     _, response = run_real(real, output, payload, condition_notice_enabled=True)
-    data = response.json()
-    assert response.status_code == 200 and data["messageCode"] == REFERENCE
-    assert "짧은 새 배우" in data["interpretation"]["filters"]["people"]
-    assert len(data["interpretation"]["filters"]["referenceTitles"]) < 31  # 초과를 부른 기준 작품만 줄었다
+    assert response.status_code == 502
 
 
-def test_size_fix_picks_by_the_size_of_the_new_values_not_the_whole_list(real):  # noqa: F811
-    # 저장된 인물 목록이 더 크지만, 초과를 일으킨 것은 새 기준 작품이다. 인물의 새 값은 건드리지 않는다
+def test_overflow_by_new_values_ends_with_an_error_even_when_saved_values_are_larger(real):  # noqa: F811
     saved = long_names("저장", 80, 100)
     previous = interpretation(filters={"referenceTitles": ["기준"], "people": saved})
     payload = body(query="더 찾아줘", previousInterpretation=previous, previousConditionNoticeCode=REFERENCE)
@@ -1147,8 +1163,7 @@ def test_size_fix_picks_by_the_size_of_the_new_values_not_the_whole_list(real): 
         intent="refine", reference_titles=["기준", *long_names("기준새", 10, 300)], people=[*saved, "짧은 새 배우"]
     )
     _, response = run_real(real, output, payload, condition_notice_enabled=True)
-    data = response.json()
-    assert response.status_code == 200 and "짧은 새 배우" in data["interpretation"]["filters"]["people"]
+    assert response.status_code == 502
 
 
 # 실제 모델 20건 기반: 코드가 개입하는 곳과 모델을 따르는 곳 --------------------------------------------
@@ -1741,3 +1756,111 @@ def test_blank_search_sentence_fallback_does_not_bring_back_the_released_episode
     data = response.json()
     assert data["messageCode"] == TV_RUNTIME
     assert "3화" not in data["interpretation"]["semanticQuery"]
+
+
+# 박준우 님 재리뷰(2026-11-23): 활성화 전 확인 3가지. 모델이 값을 빠뜨린 출력을 주입해 확인한다 -----------------
+
+
+def drop_everything_but(**changes):
+    """모델이 이전 조건을 하나도 이어받지 않고 이번 문장의 것만 낸 출력."""
+    return model_output(intent="refine", **changes)
+
+
+@pytest.mark.parametrize(
+    ("query", "model_people"),
+    [
+        ("다른 3편 추천해 줘", ["배우 가"]),  # 두 명 중 한 명을 빠뜨림
+        ("다른 3편 추천해 줘", []),  # 인물 전체를 빠뜨림
+        ("조금 더 잔잔한 걸로 다시 추천해 줘", ["배우 나"]),  # 다른 한 명을 빠뜨림
+    ],
+)
+def test_people_the_model_dropped_come_back_unless_the_sentence_releases_them(real, query, model_people):  # noqa: F811
+    previous = interpretation(filters={"excludeTitles": ["나"], "people": ["배우 가", "배우 나"]})
+    payload = body(query=query, previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+    output = drop_everything_but(exclude_titles=["나"], people=model_people)
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == EXCLUDE
+    assert sorted(data["interpretation"]["filters"]["people"]) == ["배우 가", "배우 나"]
+
+
+def test_person_named_in_the_sentence_with_release_is_released(real):  # noqa: F811
+    previous = interpretation(filters={"excludeTitles": ["나"], "people": ["배우 가", "배우 나"]})
+    payload = body(
+        query="배우 가는 빼고 추천해 줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE
+    )
+    _, response = run_real(
+        real, drop_everything_but(exclude_titles=["나"], people=["배우 나"]), payload, condition_notice_enabled=True
+    )
+    data = response.json()
+    assert data["messageCode"] == EXCLUDE and data["interpretation"]["filters"]["people"] == ["배우 나"]
+
+
+@pytest.mark.parametrize("key", ["genres_any", "genres_all", "genres_none"])
+def test_genres_the_model_dropped_come_back(real, key):  # noqa: F811
+    camel = {"genres_any": "genresAny", "genres_all": "genresAll", "genres_none": "genresNone"}[key]
+    previous = interpretation(filters={"excludeTitles": ["나"], camel: [18, 35]})  # 드라마·코미디
+    payload = body(query="다른 3편 추천해 줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+    output = drop_everything_but(exclude_titles=["나"], filters={key: ["드라마"]})  # 코미디를 빠뜨림
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == EXCLUDE
+    assert {18, 35} <= set(data["interpretation"]["filters"][camel])  # 모델이 낸 드라마와 빠뜨린 코미디 모두
+
+
+def test_genre_named_in_the_sentence_is_not_brought_back(real):  # noqa: F811
+    previous = interpretation(filters={"excludeTitles": ["나"], "genresAny": [18, 35]})
+    payload = body(
+        query="코미디는 빼고 추천해 줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE
+    )
+    output = drop_everything_but(exclude_titles=["나"], filters={"genres_any": ["드라마"]})
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    genres = response.json()["interpretation"]["filters"]["genresAny"]
+    assert 18 in genres and 35 not in genres  # 코미디는 문장이 풀었다
+
+
+def test_whole_genre_release_follows_the_model(real):  # noqa: F811
+    previous = interpretation(filters={"excludeTitles": ["나"], "genresAny": [18, 35]})
+    payload = body(
+        query="장르 조건은 다 빼고 추천해 줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE
+    )
+    _, response = run_real(real, drop_everything_but(exclude_titles=["나"]), payload, condition_notice_enabled=True)
+    assert "genresAny" not in response.json()["interpretation"]["filters"]
+
+
+def test_tv_time_change_keeps_tv_even_if_the_model_drops_the_media(real):  # noqa: F811
+    payload = follow_up(TV_RUNTIME, query="시간은 60분 이하로 바꿔서 다시 추천해 줘")
+    output = drop_everything_but(filters={"runtime_max": 60})  # 매체를 빠뜨림
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["messageCode"] == TV_RUNTIME
+    assert data["interpretation"]["filters"]["media"] == "tv" and data["interpretation"]["filters"]["runtimeMax"] == 60
+
+
+@pytest.mark.parametrize("model_keeps_scope", [True, False])
+@pytest.mark.parametrize(
+    "query", ["이전 회차는 빼고 이번엔 5화로 추천해 줘", "회차 조건은 빼고 에피소드 2로 추천해 줘"]
+)
+def test_new_episode_after_releasing_the_old_one_still_ends_in_a_notice(real, query, model_keeps_scope):  # noqa: F811
+    output = model_output(
+        intent="refine", filters={"media": "series"}, **({"scope_note": "episode"} if model_keeps_scope else {})
+    )
+    _, response = run_real(real, output, follow_up(EPISODE, query=query), condition_notice_enabled=True)
+    data = response.json()
+    assert response.status_code == 200 and data["messageCode"] == EPISODE
+    assert data["interpretation"]["filters"]["scopeNote"] == "episode"
+
+
+@pytest.mark.parametrize(
+    "query", ["회차 조건은 빼고 시리즈 단위로 추천해 줘", "이전 회차는 빼고 다른 시리즈로 추천해 줘"]
+)
+def test_releasing_the_episode_without_a_new_one_goes_on_to_search_stage(real, query):  # noqa: F811
+    output = model_output(intent="refine", filters={"media": "series"})
+    _, response = run_real(real, output, follow_up(EPISODE, query=query), condition_notice_enabled=True)
+    assert response.status_code == 503  # 새 회차가 없어 미지원 조건이 남지 않고 검색 단계로 간다
+
+
+def test_existing_requests_still_work_with_notice_off_and_no_new_fields(real):  # noqa: F811
+    # 안내 생성과 이어받기 필드가 없는 요청(구 chat)은 기능을 끈 상태에서 기존처럼 처리한다
+    _, response = run_real(real, model_output(intent="recommend"), body(query="잔잔한 영화 추천해 줘"))
+    assert response.status_code == 503  # 검색은 아직 연결되지 않았다. 안내 응답으로 바뀌지 않는다

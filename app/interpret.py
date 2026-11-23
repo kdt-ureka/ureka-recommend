@@ -189,7 +189,11 @@ def _names(values: object) -> list[str]:
     if not isinstance(values, list):
         return []
     out = [unicodedata.normalize("NFC", value).strip() for value in values if isinstance(value, str)]
-    return list(dict.fromkeys(x for x in out if x))[:100]
+    names = list(dict.fromkeys(x for x in out if x))
+    if len(names) > TITLE_LIST_MAX:
+        # 상한을 넘은 목록을 100개로 자르면 사용자가 말한 값 일부가 알림 없이 사라진다. 검색 전에 오류로 끝낸다
+        raise SearchError(502, "AI_UPSTREAM_ERROR")
+    return names
 
 
 def _is_int(value: object) -> bool:
@@ -480,6 +484,54 @@ def _had_tv_time(before: dict, effective: dict) -> bool:
     return before.get("media") == "tv" and any(value is not None for value in _tv_times(before, effective).values())
 
 
+GENRE_KEYS = ("genresAny", "genresAll", "genresNone")
+GENRE_WORD = re.compile(r"장르")
+
+
+def _genre_name(genre_id: int) -> str | None:
+    names = genre_names([genre_id])
+    return names[0] if names else None
+
+
+def restore_dropped(request: RagRequest, before: dict, held: dict, people_released: bool) -> None:
+    """이전 해석의 인물·장르 중 모델이 빠뜨린 값을, 이번 문장이 그 값을 말하며 풀지 않았다면 되돌린다.
+
+    값을 풀었다고 보는 경우: 문장에 그 값(인물 이름, 장르 이름)이 나온다("스릴러 말고 로맨스", "배우 가는 빼줘").
+    장르는 "장르는 빼줘"처럼 장르 전체를 풀겠다고 한 경우, 인물은 "배우 조건은 빼줘"(people_released)도 푼 것이다.
+    """
+    query = unicodedata.normalize("NFKC", request.query or "")
+    genre_released = bool(
+        GENRE_WORD.search(query) and RELEASE_STRICT.search(query) and not NEGATED_RELEASE.search(query)
+    )
+    for key in GENRE_KEYS:
+        saved = before.get(key)
+        if not isinstance(saved, list) or not saved or genre_released:
+            continue
+        have = held.get(key, [])
+        have_names = {name for name in map(_genre_name, have) if name}
+        lost = [
+            genre
+            for genre in saved
+            if genre not in have
+            and (_genre_name(genre) is None or _genre_name(genre) not in have_names)
+            and (_genre_name(genre) is None or _genre_name(genre) not in query)
+        ]
+        if lost:
+            merged = list(dict.fromkeys([*have, *lost]))
+            if len(merged) > TITLE_LIST_MAX:
+                raise SearchError(502, "AI_UPSTREAM_ERROR")
+            held[key] = merged
+    saved_people = before.get("people")
+    if isinstance(saved_people, list) and saved_people and not people_released:
+        have = held.get("people", [])
+        lost = [name for name in saved_people if name not in have and name not in query]
+        if lost:
+            merged = list(dict.fromkeys([*[n for n in saved_people if n in have or n in lost], *have]))
+            if len(merged) > TITLE_LIST_MAX:
+                raise SearchError(502, "AI_UPSTREAM_ERROR")
+            held["people"] = merged
+
+
 def hold_unsupported(request: RagRequest, filters: dict) -> dict:
     """직전 안내를 이어받는 요청의 미지원 조건을 코드가 바로잡는다(공통 스키마 5.1절, `release_plan` 참고).
 
@@ -500,8 +552,13 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
         ("EXCLUDE_TITLE_UNSUPPORTED", "excludeTitles"),
     ):
         if kind in released:
-            fresh = [v for v in held.get(key, []) if v not in before.get(key, [])] if key != "scopeNote" else []
-            if fresh:
+            if key == "scopeNote":
+                fresh = ["episode"] if new_episode_requested(request) else []  # 새로 지정한 회차는 풀지 않는다
+            else:
+                fresh = [v for v in held.get(key, []) if v not in before.get(key, [])]
+            if fresh and key == "scopeNote":
+                held[key] = "episode"
+            elif fresh:
                 held[key] = fresh  # 이번에 새로 말한 값은 풀지 않는다
             else:
                 held.pop(key, None)
@@ -509,8 +566,10 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
             held[key] = before[key]
         elif key in before and isinstance(before[key], list):
             # 모델이 목록의 일부만 돌려줘도 저장된 값은 풀겠다는 말이 없으면 유지한다(새로 말한 값은 더한다)
-            # 저장된 값을 앞에 두고 상한까지만 둔다(상한을 넘기면 502가 되므로 새 값부터 자른다)
-            held[key] = list(dict.fromkeys([*before[key], *held[key]]))[:TITLE_LIST_MAX]
+            # 저장된 값을 앞에 둔다. 합친 목록이 상한을 넘으면 자르지 않고 검색 전에 오류로 끝낸다(아래 검증)
+            held[key] = list(dict.fromkeys([*before[key], *held[key]]))
+            if len(held[key]) > TITLE_LIST_MAX:
+                raise SearchError(502, "AI_UPSTREAM_ERROR")
     if (
         "REFERENCE_TITLE_UNSUPPORTED" in released
         and isinstance(held.get("excludeTitles"), list)
@@ -524,9 +583,9 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
             held["excludeTitles"] = kept
         else:
             held.pop("excludeTitles", None)
-    # 지원 조건인 인물은 풀겠다는 말이 없으면 모델이 빠뜨렸어도 되돌린다(5.1절: 지원 조건은 기존 규칙대로 유지)
-    if "people" in before and "people" not in held and not people_released:
-        held["people"] = before["people"]  # 인물 해제는 일부만 풀 수 있어(배우 한 명만) 모델 출력을 따른다
+    # 지원 조건인 인물·장르는 이전에 있던 값이 모델 출력에서 빠졌어도, 문장이 그 값을 가리키며 풀겠다고 하지 않았으면
+    # 되돌린다(5.1절: 지원 조건은 기존 규칙대로 유지). 인물 조건 전체를 풀겠다고 하면 모델 출력을 따른다
+    restore_dropped(request, before, held, people_released)
     times = _tv_times(before, effective)
     if _had_tv_time(before, effective):
         if "TV_RUNTIME_UNSUPPORTED" in released:
@@ -544,6 +603,26 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
 
 # 회차 지정 표현("3화", "제3회", "에피소드 2", "회차"). 해제한 표현이 이전 의미 검색 문장에서 되살아나지 않게 한다
 EPISODE_EXPRESSION = re.compile(r"제?\s*[0-9]+\s*(?:화|회차|회)|에피소드\s*[0-9]*|회차")
+
+
+# 풀겠다고 한 회차 표현을 뺀 나머지 문장에서 새 회차를 지정하는 말("5화", "제3회", "에피소드 2", "다음 회차")
+NEW_EPISODE = re.compile(r"[0-9]+\s*(?:화|회차|회)|에피소드\s*[0-9]+|(?:첫|마지막|최신|다음|이번)\s*(?:회차|에피소드)")
+
+
+def new_episode_requested(request: RagRequest) -> bool:
+    """이전 회차를 풀면서 새 회차를 지정했는가("이전 회차는 빼고 이번엔 5화로"). 새 회차 조건은 남아 안내로 이어진다."""
+    query = unicodedata.normalize("NFKC", request.query or "").strip()
+    if len(query) > RELEASE_QUERY_MAX:
+        return False
+    spans = [
+        match.span()
+        for match in _release_matches(RELEASE_TARGET, query)
+        if TYPE_WORDS["EPISODE_TARGET_UNSUPPORTED"].search(match.group("objs"))
+    ]
+    rest = query
+    for start, end in sorted(spans, reverse=True):
+        rest = rest[:start] + " " + rest[end:]
+    return bool(NEW_EPISODE.search(rest))
 
 
 def strip_episode(semantic: str) -> str:
@@ -648,41 +727,6 @@ def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict
     return filters, effective, sources, ignored
 
 
-def _shrink_to_saved(interpretation: dict, request: RagRequest) -> bool:
-    """직전 안내를 이어받아 합친 목록이 너무 크면 이번에 새로 더한 값을 뒤에서부터 줄인다. 맞지 않으면 False.
-
-    풀겠다고 한 값은 되살리지 않는다. 사용자가 말한 조건의 종류는 없애지 않는다(조건을 임의로 빼고 검색하지
-    않기 위해서다): 목록에 값이 하나만 남으면 더 줄이지 않고, 그래도 맞지 않으면 False로 오류가 되게 둔다.
-    """
-    previous = request.previousInterpretation
-    if request.previousConditionNoticeCode is None or previous is None:
-        return False
-    before = previous.filters.model_dump(exclude_unset=True)
-    filters = interpretation["filters"]
-    keys = [key for key in ("referenceTitles", "excludeTitles", "people") if key in filters]
-
-    def new_indexes(key: str) -> list[int]:
-        return [n for n, value in enumerate(filters[key]) if value not in before.get(key, [])]
-
-    for _ in range(sum(len(filters[key]) for key in keys) + 1):
-        try:
-            Interpretation.model_validate(interpretation)
-        except ValueError:
-            pass
-        else:
-            return True
-        # 새 값이 있고 줄여도 값이 하나는 남는 조건 중에서, 새 값의 크기가 가장 큰 조건의 마지막 새 값을 뺀다
-        trimmable = {key: new_indexes(key) for key in keys if len(filters[key]) > 1 and new_indexes(key)}
-        if not trimmable:
-            return False
-        biggest = max(
-            trimmable,
-            key=lambda key: sum(len(json.dumps(filters[key][n], ensure_ascii=False)) for n in trimmable[key]),
-        )
-        filters[biggest].pop(trimmable[biggest][-1])
-    return False
-
-
 async def interpret(
     app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime
 ) -> Interpreted:
@@ -730,7 +774,6 @@ async def interpret(
     try:
         Interpretation.model_validate(interpretation)
     except ValueError:
-        # 저장된 값과 새 값을 합쳐 해석 전체 크기 상한을 넘었다면 새 값을 버리고 저장된 값을 유지한다
-        if not _shrink_to_saved(interpretation, request):
-            raise SearchError(502, "AI_UPSTREAM_ERROR") from None
+        # 저장된 값과 새 값을 합쳐 해석 전체 크기 상한 등을 넘었다. 새 값을 버리고 이어가지 않고 검색 전에 오류로 끝낸다
+        raise SearchError(502, "AI_UPSTREAM_ERROR") from None
     return Interpreted(interpretation, question, ignored, metrics)
