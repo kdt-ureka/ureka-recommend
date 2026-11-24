@@ -28,6 +28,21 @@ CONFIGURATION_DOMAIN_CODES = frozenset(
 CONTRACT_VIOLATION_CODES = frozenset({"INVALID_SEARCH_INPUT", "UNSUPPORTED_FILTER"})
 
 
+# DB가 알려 준 재시도 가능한 상태만 일시적이다: 연결 없음·끊김, 종료 중·접속 불가, 접속 수 초과
+TRANSIENT_SQLSTATES = frozenset({"08003", "08006", "57P01", "57P02", "57P03", "53300"})
+
+
+def is_transient(exc: psycopg.Error) -> bool:
+    """DB가 재시도 가능하다고 알려 준 일시 장애이거나 드라이버가 보고한 연결 시간 초과인지.
+
+    원인을 확인할 수 없는 오류는 일시적이 아니다. SQLSTATE가 없는 연결 오류(잘못된 주소·소켓 경로, DNS, TLS, 인증 전
+    오류)와 프로토콜 위반(08P01), 권한·함수 없음·계약 위반은 모두 일시적이 아니라서 준비 점검이 바로 반영한다(이전
+    성공이 최근이어도 설정 오류를 숨기지 않는다). 내장 시간 초과는 `_call`이 따로 일시적으로 표시한다. 오류 문자열은
+    비교하지 않는다.
+    """
+    return isinstance(exc, psycopg.errors.ConnectionTimeout) or exc.sqlstate in TRANSIENT_SQLSTATES
+
+
 def database_error(exc: psycopg.Error, version: int = 1) -> SearchError:
     """Only allowlisted domain codes may cross the database boundary; never copy raw diagnostics."""
     if exc.sqlstate == "22023":
@@ -47,7 +62,7 @@ def database_error(exc: psycopg.Error, version: int = 1) -> SearchError:
                 return SearchError(503, code)
     if exc.sqlstate == "42501":
         logger.error("Search database failure: SEARCH_PERMISSION_DENIED")
-    return SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+    return SearchError(503, "COMMON_SERVICE_UNAVAILABLE", transient=is_transient(exc))
 
 
 async def _call(
@@ -72,7 +87,7 @@ async def _call(
                     raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
                 return row[0]
     except (TimeoutError, psycopg.errors.QueryCanceled):
-        raise SearchError(504, "AI_TIMEOUT") from None
+        raise SearchError(504, "AI_TIMEOUT", transient=True) from None
     except psycopg.Error as exc:
         raise database_error(exc, version) from None
 

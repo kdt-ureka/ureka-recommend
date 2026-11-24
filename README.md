@@ -101,9 +101,15 @@ chat의 모의 content는 유지하고 추천 요청만 **실제 recommend 컨�
 | BACKFILL_MIN_REMAINING_SECONDS | 보충 호출을 시작하기 전에 남아 있어야 하는 시간(초) 0~15 미만, 기본 0(시간이 남아 있으면 시도). 정본이 값을 정하지 않아 운영 실측 뒤 CN과 정합니다 |
 | CANDIDATE_LIMIT | DB 후보 상한3~100, 기본20; 최종 카드 수와 별개 |
 
-매핑 파일은 `mappingVersion`, `policyVersion`, `embeddingProfile`, `genres`, `eras`, `activeOttProviderIds`를 갖습니다. genres는 사용자 장르 UUID → `{groupOptionId,selectedOptionId,mediaTypes,mustGenreIds,anyGenreIds}`, eras는 UUID → `{from,to}`(ISO 날짜)입니다. embeddingProfile은 docs의 model/dimension/document_format/query_task/document_task를 그대로 사용합니다. 임의의 production UUID나 재정렬 정책을 생성하지 않습니다. 미확보/불일치 매핑은503으로 실패합니다.
+매핑 파일은 `mappingVersion`, `policyVersion`, `embeddingProfile`, `genres`, `eras`, `activeOttProviderIds`를 갖습니다. genres는 사용자 장르 UUID → `{groupOptionId,selectedOptionId,mediaTypes,mustGenreIds,anyGenreIds}`, eras는 시대 선택지 UUID → `{from,to}`(실제 날짜 `YYYY-MM-DD`, from <= to, 양끝 포함) 또는 `{"noPreference": true}`입니다. 후자는 "상관없어요"처럼 구간이 없는 선택지로, 날짜 구간을 만들지 않고 시대 가산점을 끕니다(ERD v1.1: 상관없어요는 조건 없음). 구체적인 시대와 함께 고르면 구체적인 시대만 반영합니다. 두 형식을 섞거나 모르는 키·true가 아닌 값(`1` 포함)·없는 날짜가 있으면 앱이 시작할 때 설정 오류로 드러나고(준비 안 됨), 요청에 매핑에 없는 시대가 오면 503입니다. 시대 선택을 쓰는 사용자(온보딩의 시기 선택)가 있으므로 운영 매핑에는 content의 ERA 선택지 5개가 모두 있어야 합니다. embeddingProfile은 docs의 model/dimension/document_format/query_task/document_task를 그대로 사용합니다. 임의의 production UUID나 재정렬 정책을 생성하지 않습니다. 미확보/불일치 매핑은503으로 실패합니다.
 
-`/readyz`는 mock 모드와 real 모드를 구분합니다. real 모드는 `SEARCH_ENABLED`가 켜져 있고 설정(DB 주소·Gemini 키·내부 토큰·content 주소·매핑 파일·임베딩 모델)이 맞고, 백그라운드 점검(고정 벡터로 v2 검색 함수를 최소 한도로 호출해 버전·정책·프로필·지원 조건 목록을 확인, 30초 주기·실패 시 5초 뒤 재점검)의 **가장 최근 결과가 성공**이고 그 시각이 90초 안일 때만 200입니다. 매핑 파일은 앱 시작 뒤 한 번 읽어 고정하고 점검과 실제 검색이 같은 내용을 쓰므로, 매핑을 바꾸면 재시작해야 합니다. `/readyz` 요청은 DB를 부르지 않고 점검 결과만 읽습니다. readiness가 외부 키의 실제 유료 호출·검색 품질 검증을 대신하지는 않습니다.
+`/readyz`는 mock 모드와 real 모드를 구분합니다. real 모드는 `SEARCH_ENABLED`가 켜져 있고 설정(DB 주소·Gemini 키·내부 토큰·content 주소·매핑 파일·임베딩 모델)이 맞고, 백그라운드 점검(고정 벡터로 v2 검색 함수를 최소 한도로 호출해 버전·정책·프로필·지원 조건 목록을 확인)이 아래 기준을 만족할 때만 200입니다. 매핑 파일은 앱 시작 뒤 한 번 읽어 고정하고 점검과 실제 검색이 같은 내용을 쓰므로, 매핑을 바꾸면 재시작해야 합니다. `/readyz` 요청은 DB를 부르지 않고 점검 결과만 읽습니다.
+
+- **점검 주기:** 성공하면 30초 뒤, 실패하면 5초에서 시작해 연속 실패마다 2배(5·10·20·30초, 30초 상한)로 늘려 다시 점검합니다. 모든 대기에 ±20% 편차를 주고 첫 점검도 0~5초 안에서 분산해, 여러 Pod가 같은 순간에 DB를 부르지 않게 합니다. 검색 함수는 후보를 1개만 달라고 해도 비용이 실제 검색과 거의 같아서(content V19), 아래 숫자는 서버 규모에서 시간을 재기 전의 임시 값입니다.
+- **실패의 두 종류:** 일시적 실패는 마지막 성공이 90초 안이면 연속 2회까지 봐주고 3회째에 준비 안 됨입니다. 일시적 실패는 시간 초과(내장 시간 초과와 드라이버가 보고한 연결 시간 초과)와 DB가 재시도 가능하다고 알린 상태(연결 없음·끊김, 종료 중, 접속 불가, 접속 수 초과)뿐입니다. 그 밖은 모두 확인하는 즉시 준비 안 됨이고 다음 성공까지 풀리지 않습니다: 기능 누락, 정책·매핑·임베딩 프로필 불일치, 잘못된 응답 형식, 실행 권한 상실, 원인을 확인할 수 없는 연결 오류(잘못된 주소·소켓 경로, DNS, TLS, 인증 전 오류, 연결 거부, 프로토콜 위반), 알 수 없는 오류. 그래서 DB가 완전히 내려가 연결이 거부되면 그 즉시 준비 안 됨입니다. 공개 응답은 어느 경우든 503 하나입니다.
+- **시간 기준(대략):** 점검 한 번이 3초(상한) 걸린다고 하면 첫 일시적 실패가 끝난 때부터 3회째 실패가 끝날 때까지 최대 약 24초, 마지막 성공부터는 최대 약 63초입니다. DB가 복구된 뒤 다음 점검까지는 대기 한 번의 상한인 최대 약 36초(편차 포함)를 기다리고, 이미 시작한 점검이 실패로 끝나면 그 남은 시간이 더해지며, 200은 성공한 점검이 끝나야 나옵니다. 마지막 성공이 90초를 넘으면 어떤 경우에도 준비 안 됨입니다.
+- 모든 Pod가 동시에 준비 안 됨이 되면 DB가 필요 없는 되묻기·서비스 밖 응답도 트래픽을 받지 못합니다. 이 운영 정책은 CN과 따로 정합니다.
+- readiness가 외부 키의 실제 유료 호출·검색 품질 검증을 대신하지는 않습니다.
 
 임베딩 REST 형식·1024차원 정규화는 [Gemini 공식 문서](https://ai.google.dev/gemini-api/docs/embeddings)를 따릅니다. 실제 키와 검색 데이터가 없어 라이브 임베딩·실제 RAG 품질은 아직 검증하지 않았습니다.
 

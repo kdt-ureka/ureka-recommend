@@ -18,7 +18,7 @@ from app import database, search_v2
 from app.candidates import CandidateSet, SearchSpec
 from app.config import Settings
 from app.errors import SearchError
-from app.mapping import PROFILE
+from app.mapping import PROFILE, load_rules
 from app.recommend import assemble
 from app.schemas import Preferences
 from app.search_v2 import SearchV2Source, build_search_spec, parse_result
@@ -30,7 +30,7 @@ def uid(n: int, version: int = 7) -> str:
 
 GENRE_DRAMA, GENRE_SF = uid(111), uid(112)
 OTT1, OTT2, OTT_OFF = uid(11), uid(12), uid(19)
-ERA_A, ERA_B, ERA_UNKNOWN = uid(31), uid(32), uid(39)
+ERA_A, ERA_B, ERA_ANY, ERA_UNKNOWN = uid(31), uid(32), uid(35), uid(39)
 EXCLUDED = uid(6)
 RULES = {
     "mappingVersion": "synthetic-map",
@@ -56,6 +56,7 @@ RULES = {
     "eras": {
         ERA_A: {"from": "2010-01-01", "to": "2019-12-31"},
         ERA_B: {"from": "2010-01-01", "to": "2019-12-31"},  # 다른 선택지가 같은 구간으로 매핑된다
+        ERA_ANY: {"noPreference": True},  # 상관없어요: 구간 없음
     },
     "activeOttProviderIds": [OTT1, OTT2],
 }
@@ -262,6 +263,68 @@ def test_registered_era_goes_to_preference_only_and_same_ranges_are_merged():
     assert body["preference"]["release_date_ranges"] == [{"from": "2010-01-01", "to": "2019-12-31"}]
     assert body["preference"]["era_enabled"] is True
     assert "release_date_ranges" not in body and "release_year_min" not in body["filters"]
+
+
+def test_no_preference_era_alone_sends_no_ranges_and_turns_the_era_score_off():
+    preference = build(make_spec(eras=[ERA_ANY]))["preference"]
+    assert preference["release_date_ranges"] == [] and preference["era_enabled"] is False
+    assert build(make_spec(genres=[GENRE_DRAMA], eras=[ERA_ANY]))["preference"]["genre_enabled"] is True  # 장르는 유지
+
+
+def test_a_specific_era_together_with_no_preference_reflects_only_the_specific_era():
+    for eras in ([ERA_A, ERA_ANY], [ERA_ANY, ERA_A]):
+        preference = build(make_spec(eras=eras))["preference"]
+        assert preference["release_date_ranges"] == [{"from": "2010-01-01", "to": "2019-12-31"}]
+        assert preference["era_enabled"] is True
+
+
+def test_no_preference_does_not_hide_a_missing_or_broken_other_era():
+    rejected(lambda: build(make_spec(eras=[ERA_ANY, ERA_UNKNOWN])))  # 등록되지 않은 다른 시대는 계속 503
+    rules = copy.deepcopy(RULES)
+    rules["eras"][ERA_A] = {"from": "2010-01-01"}
+    rejected(lambda: build(make_spec(eras=[ERA_ANY, ERA_A]), rules))
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"noPreference": 1},  # 파이썬에서 1 == True라서 동등 비교만 하면 받아 버린다
+        {"noPreference": False},
+        {"noPreference": "true"},
+        {"noPreference": None},
+        {"noPreference": True, "from": "2010-01-01", "to": "2019-12-31"},  # 두 형식 혼합
+        {"noPreference": True, "extra": 1},
+        {"nopreference": True},
+        {},
+        None,
+        "noPreference",
+        {"from": "2010-01-01"},
+        {"from": "2010-01-01", "to": "2019-12-31", "extra": 1},
+        {"from": "2010-1-1", "to": "2019-12-31"},
+        {"from": "20100101", "to": "20191231"},
+        {"from": "2019-02-30", "to": "2019-12-31"},  # 없는 날짜
+        {"from": "2020-01-01", "to": "2019-12-31"},  # from > to
+        {"from": 2010, "to": 2019},
+    ],
+)
+def test_invalid_era_entries_are_rejected_at_load_and_at_build(tmp_path, entry):
+    rules = copy.deepcopy(RULES)
+    rules["eras"][ERA_A] = entry
+    path = tmp_path / "map.json"
+    path.write_text(json.dumps(rules))
+    settings = Settings(_env_file=None, mapping_file=str(path))
+    rejected(lambda: load_rules(settings))  # 시작할 때 설정 오류로 드러난다
+    rejected(lambda: build(make_spec(eras=[ERA_A]), rules))  # 요청 때도 조용히 넘기지 않는다
+
+
+def test_valid_era_entries_load_and_an_empty_era_table_is_allowed(tmp_path):
+    rules = copy.deepcopy(RULES)
+    path = tmp_path / "map.json"
+    path.write_text(json.dumps(rules))
+    assert load_rules(Settings(_env_file=None, mapping_file=str(path)))["eras"][ERA_ANY] == {"noPreference": True}
+    rules["eras"] = {}
+    path.write_text(json.dumps(rules))
+    assert load_rules(Settings(_env_file=None, mapping_file=str(path)))["eras"] == {}
 
 
 def test_unregistered_era_is_a_configuration_failure_not_an_empty_preference():
@@ -692,6 +755,49 @@ def test_source_embeds_then_searches_with_the_same_exclusion_list(tmp_path, monk
         "outputTokens",
         "estimatedCostUsd",
     }
+
+
+def must_rules(order):
+    rules = copy.deepcopy(RULES)
+    rules["genres"][GENRE_SF]["mustGenreIds"] = order
+    return rules
+
+
+def snapshot_db(snapshot):
+    """DB 함수처럼 필수 장르를 매핑 스냅샷과 순서까지 비교하는 가짜. 다르면 MAPPING_VERSION_MISMATCH."""
+
+    def result(body):
+        if body["filter_groups"][0]["must_genre_ids"] != snapshot:
+            raise SearchError(503, "MAPPING_VERSION_MISMATCH")
+        return make_result(body, 2, 1, 0.0)
+
+    return result
+
+
+def test_required_genres_in_the_snapshot_order_search_and_the_group_evidence_is_accepted(tmp_path, monkeypatch):
+    source, calls = source_fixture(tmp_path, monkeypatch, snapshot_db([878, 12]), rules=must_rules([878, 12]))
+    result = fetch(source, make_spec(conditions={"genreIds": [GENRE_SF]}))
+    group = calls["db"][0][1]["filter_groups"][0]
+    assert group["must_genre_ids"] == [878, 12]  # 파일 순서 그대로(정렬하지 않는다)
+    assert [len(result.relevance), len(result.famous)] == [2, 1]  # 응답의 그룹 근거까지 확인을 통과한다
+
+
+def test_required_genres_in_a_different_order_end_as_a_mapping_mismatch_not_a_silent_search(tmp_path, monkeypatch):
+    source, calls = source_fixture(tmp_path, monkeypatch, snapshot_db([878, 12]), rules=must_rules([12, 878]))
+    error = rejected(
+        lambda: fetch(source, make_spec(conditions={"genreIds": [GENRE_SF]})), code="MAPPING_VERSION_MISMATCH"
+    )
+    assert error.transient is False and len(calls["db"]) == 1  # 순서를 고쳐 다시 보내지 않는다
+
+
+def test_a_candidate_without_the_required_group_evidence_rejects_the_whole_response(tmp_path, monkeypatch):
+    def result(body):
+        raw = make_result(body, 2, 1, 0.0)
+        raw["relevance"][0]["filter_evidence"]["filter_groups"] = []  # 필수 장르를 다 갖췄다는 근거가 없는 후보
+        return raw
+
+    source, _ = source_fixture(tmp_path, monkeypatch, result, rules=must_rules([878, 12]))
+    rejected(lambda: fetch(source, make_spec(conditions={"genreIds": [GENRE_SF]})))
 
 
 def test_source_returns_zero_results_as_an_empty_set(tmp_path, monkeypatch):

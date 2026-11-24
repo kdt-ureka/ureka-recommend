@@ -25,6 +25,12 @@ from app.schemas import ErrorEnvelope, RagRequest, RagResponse
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     """실제 모드에서 검색 스위치가 켜져 있으면 준비 점검 태스크를 하나만 띄운다(app/readiness.py)."""
     settings = get_settings()
+    for name in (
+        "search_probe",
+        "mapping_rules",
+    ):  # 같은 앱 객체를 다시 시작해도 이전 성공·매핑 스냅샷을 이어받지 않는다
+        if hasattr(application.state, name):
+            delattr(application.state, name)
     task = None
     if not settings.mock_mode and settings.search_enabled:
         task = asyncio.create_task(readiness.monitor(application, settings))

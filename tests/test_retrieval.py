@@ -17,7 +17,18 @@ from app.schemas import RagRequest, RagResponse
 from tests.test_interpret import MOOD, SITUATION, gemini_reply, model_output
 from tests.test_rag_api import TOKEN, body, interpretation
 from tests.test_recommend import gen, pick
-from tests.test_search_v2 import ERA_A, EXCLUDED, GENRE_DRAMA, GENRE_SF, OTT1, RULES, make_result, make_row, uid
+from tests.test_search_v2 import (
+    ERA_A,
+    ERA_ANY,
+    EXCLUDED,
+    GENRE_DRAMA,
+    GENRE_SF,
+    OTT1,
+    RULES,
+    make_result,
+    make_row,
+    uid,
+)
 
 GENRE_THRILLER = uid(113)
 SCREEN_GENRES = [GENRE_DRAMA, GENRE_SF, GENRE_THRILLER]
@@ -391,6 +402,23 @@ def test_the_flag_reaches_the_search_request_and_turns_off_only_that_preference(
     fake, client = world([model_output(), search_picks()], db_result=lambda s: make_result(s, 2, 1, 0.3 + 0.7))
     valid(post(client, body(preferences=prefs)))
     assert fake.db_calls[0]["preference"]["genre_enabled"] is True
+
+
+def test_every_era_choice_of_a_persona_reaches_the_search_with_the_right_preference(world):
+    """온보딩의 시기 선택(특정 시대·상관없어요·함께·건너뜀)이 취향 점수로 바르게 바뀐다(화면 확인에서 찾은 503)."""
+    expected = {
+        "specific": ([ERA_A], [{"from": "2010-01-01", "to": "2019-12-31"}], True),
+        "any only": ([ERA_ANY], [], False),
+        "any with specific": ([ERA_ANY, ERA_A], [{"from": "2010-01-01", "to": "2019-12-31"}], True),
+        "skipped": ([], [], False),
+    }
+    for name, (eras, ranges, enabled) in expected.items():
+        prefs = {"genreIds": [GENRE_DRAMA], "ottProviderIds": [OTT1], "eraIds": eras}
+        fake, client = world([model_output(), search_picks()], db_result=lambda s: make_result(s, 2, 1, 0.7))
+        valid(post(client, body(preferences=prefs)))
+        preference = fake.db_calls[0]["preference"]
+        assert (preference["release_date_ranges"], preference["era_enabled"]) == (ranges, enabled), name
+        assert preference["genre_enabled"] is True, name  # 시대 선택은 장르 취향에 영향이 없다
 
 
 # ------------------------------------------------------------------ 장르 추천
