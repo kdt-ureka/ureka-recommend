@@ -354,7 +354,8 @@ def validate_mapping(rules: dict) -> None:
     - 장르마다 정해진 필드와 형식(`genre_entry_valid`)을 지키고, 그 장르 하나만 고른 요청의 필수 그룹이 v2 입력 계약에
       맞아야 한다. 개수 상한(선택지 100개 등)은 요청 하나의 제한이라 파일 전체에 적용하지 않는다.
     - 같은 그룹의 선택지끼리 매체·필수 장르가 같아야 함께 고를 수 있고(`build_groups`가 확인), 같은 그룹 ID를 대소문자만
-      다르게 쓰면 한 그룹이 둘로 조립되므로 거절한다. 그룹 안에서 같은 선택지 ID를 대소문자만 다르게 써도 거절한다.
+      다르게 쓰면 한 그룹이 둘로 조립되므로 거절한다. 그룹 안에서 같은 선택지 ID를 대소문자만 다르게 써도 거절하고,
+      같은 선택지 ID를 여러 장르가 쓰면 장르 번호(`anyGenreIds`)가 같아야 한다(DB 스냅샷은 선택지마다 하나다).
     """
     genres = rules["genres"]
     if not canonical(list(genres)) or not all(genre_entry_valid(e) for e in genres.values()):
@@ -369,6 +370,12 @@ def validate_mapping(rules: dict) -> None:
         selected.setdefault(entry["groupOptionId"], set()).add(entry["selectedOptionId"])
     if not all(one_spelling(spellings) for spellings in selected.values()):
         raise violation("MAPPING_GENRE_ENTRY")  # 함께 고르면 같은 선택지가 두 번 들어가 요청 검증(GROUP_VALUE)에 걸린다
+    genres_of: dict[tuple[str, str], set[int]] = {}
+    for entry in genres.values():
+        key = (entry["groupOptionId"].lower(), entry["selectedOptionId"].lower())
+        if genres_of.setdefault(key, set(entry["anyGenreIds"])) != set(entry["anyGenreIds"]):
+            # 같은 선택지 ID는 합쳐져 한 번만 DB로 가므로, 장르 번호가 다르면 스냅샷(V16)과 어긋나 검색이 거절된다
+            raise violation("MAPPING_GENRE_ENTRY")
     if not canonical(rules["activeOttProviderIds"]):
         raise violation("MAPPING_OTT_IDS")
 

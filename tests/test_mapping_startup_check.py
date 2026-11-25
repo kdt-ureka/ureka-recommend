@@ -217,6 +217,17 @@ def test_one_option_id_written_in_two_spellings_within_a_group_fails_at_startup(
     first, second = GENRES[0], GENRES[1]
     rules["genres"][first]["selectedOptionId"] = "0000abcd-0000-7000-8000-000000000111"
     rules["genres"][second]["selectedOptionId"] = "0000abcd-0000-7000-8000-000000000111"
+    rules["genres"][second]["anyGenreIds"] = rules["genres"][first]["anyGenreIds"]
     load(rules, tmp_path)  # 같은 표기는 요청에서 하나로 합쳐지므로 받는다(대조군)
     rules["genres"][second]["selectedOptionId"] = "0000ABCD-0000-7000-8000-000000000111"
     rejected(rules, tmp_path)
+
+
+def test_the_same_option_id_with_different_genre_numbers_fails_at_startup(tmp_path):
+    # 선택지 ID는 합쳐져 한 번만 DB로 가지만 장르 번호는 합집합이 되어, DB 스냅샷(선택지마다 하나)과 어긋난다
+    rules = copy.deepcopy(BASE)
+    first, second = GENRES[0], GENRES[1]
+    rules["genres"][second]["selectedOptionId"] = rules["genres"][first]["selectedOptionId"]
+    rejected(rules, tmp_path)
+    rules["genres"][second]["anyGenreIds"] = list(rules["genres"][first]["anyGenreIds"])
+    load(rules, tmp_path)  # 같은 장르 번호면 받는다(대조군)
