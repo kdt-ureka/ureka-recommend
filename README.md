@@ -22,7 +22,7 @@
   - 프롬프트: `app/prompts/gen-v4.1.txt`는 채택본 원문 그대로입니다. `app/prompts/backfill-v0.txt`는 보충용 **신규 초안**이며 gen-v4.1의 추천 이유·안전 규칙을 그대로 재사용합니다(채택본이 아니므로 평가가 필요합니다).
   - 프롬프트에 들어가는 사용자 문장·작품 정보는 한 줄로 정리하고 구분자 문자를 전각으로 바꿉니다. AI가 쓴 이유·안내문도 한 줄로 정리하며 너무 길면 거절합니다(이유 500자, 안내 300자, 방어적 상한이며 계약 값이 아닙니다).
   - **실제 Gemini 확인 범위**: 실제 작품 데이터 없이 합성 후보로 요청 스키마 수용과 응답 형식, 빈 선택·부적합 판단, 후보 15편 규모 입력의 조립과 응답 계약 검증을 확인했습니다(실행 보고이며 자동 시험은 아닙니다). 추천 이유의 품질·사실 충실도, 실제 작품 데이터, 실제 모델에서 보충·안전 대체 분기가 일어나는 경우, 실제 검색, chat 연동은 확인하지 않았습니다. 실제 데이터를 쓴 확인은 후속 PR에서 실제 모드를 열기 전 관문입니다.
-- 다음 단계에서 쓸 어댑터는 유지합니다: Gemini 질의 임베딩(재시도·대기), 매핑 파일 → `rag.search_contents_v1` 입력 변환, 전용 역할 검색 함수 호출.
+- 다음 단계에서 쓸 어댑터는 유지합니다: Gemini 질의 임베딩(재시도·대기), 매핑 파일 → `rag.search_contents_v2` 입력 변환, 전용 역할 검색 함수 호출.
 
 ## 명시적 제한
 
@@ -92,7 +92,7 @@ chat의 모의 content는 유지하고 추천 요청만 **실제 recommend 컨�
 | GEMINI_API_KEY | Gemini 키(임베딩·해석 공용), SecretStr 처리 |
 | GENERATION_MODEL | 해석·생성 모델, 기본 gemini-3.1-flash-lite |
 | CONTENT_BASE_URL | 화면 선택지 이름을 받을 content 주소(API-CONTENT-001). 실제 모드 필수 |
-| PG_DSN | content_db 검색 전용 계정의 DSN, SecretStr 처리. 검색 함수 `rag.search_contents_v1` 실행 권한만 가진 전용 계정만 넣고, 앱 공용 계정이나 표 조회·쓰기 권한이 있는 계정은 쓰지 않습니다 |
+| PG_DSN | content_db 검색 전용 계정의 DSN, SecretStr 처리. 검색 함수 `rag.search_contents_v2` 실행 권한만 가진 전용 계정만 넣고, 앱 공용 계정이나 표 조회·쓰기 권한이 있는 계정은 쓰지 않습니다. 실제 요청과 `/readyz` 점검은 v2만 부르며 v1 권한은 필요 없습니다. URI(`postgresql://…`)와 `key=value` 형식 모두 받습니다 |
 | MAPPING_FILE | 아래 형식의 실제 검증된 매핑 JSON 경로. 이미지에 `app/mappings/genre-map-v1.json`(content V16 스냅샷 `genre-map-v1`의 장르 3개, V4의 시대 5개)이 들어 있어 서버는 `/app/app/mappings/genre-map-v1.json`을 쓸 수 있다(배포 차트가 파일을 마운트하지 못하므로). 매핑을 바꾸면 이미지를 새로 만든다 |
 | EMBEDDING_MODEL | 현재 gemini-embedding-001만 지원 |
 | VECTOR_SCHEMA | pgvector 타입 설치 위치, 기본 catalog |
