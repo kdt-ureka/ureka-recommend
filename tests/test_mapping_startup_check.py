@@ -1,0 +1,152 @@
+"""시작할 때 매핑 전체(장르 항목·OTT ID)를 검사하는지 시험한다.
+
+readyz 점검 입력에는 장르가 없어서, 예전에는 틀린 장르 항목이 그 장르를 고른 실제 요청에서야 `GENRE_MAPPING`으로
+드러났다. 이제는 고르지 않은 장르에 오류가 있어도 매핑을 읽는 단계(`load_rules`)에서 실패하고 준비 안 됨이 된다.
+기준 파일은 이미지에 함께 넣는 `app/mappings/genre-map-v1.json`이다.
+"""
+
+import copy
+import json
+
+import pytest
+
+from app import readiness
+from app.config import Settings
+from app.errors import SearchError
+from app.mapping import load_rules
+from app.search_v2 import build_groups, group_valid
+from tests.test_bundled_mapping import BUNDLED
+from tests.test_readiness import Loop, make_settings
+
+BASE = json.loads(BUNDLED.read_text())
+GENRES = list(BASE["genres"])
+UNSELECTED = GENRES[-1]  # 어떤 요청도 고르지 않았다고 보는 장르(범죄)
+
+
+def load(rules: dict, tmp_path) -> dict:
+    path = tmp_path / "map.json"
+    path.write_text(json.dumps(rules))
+    return load_rules(Settings(_env_file=None, mapping_file=str(path)))
+
+
+def rejected(rules: dict, tmp_path) -> None:
+    with pytest.raises(SearchError) as caught:
+        load(rules, tmp_path)
+    assert (caught.value.status, caught.value.code) == (503, "COMMON_SERVICE_UNAVAILABLE")
+
+
+def with_entry(change) -> dict:
+    rules = copy.deepcopy(BASE)
+    change(rules["genres"][UNSELECTED])
+    return rules
+
+
+def test_the_bundled_mapping_passes_the_full_check(tmp_path):
+    assert load(BASE, tmp_path)["genres"] == BASE["genres"]
+
+
+@pytest.mark.parametrize("identity", GENRES)
+def test_every_bundled_genre_builds_a_valid_search_group_on_its_own(identity):
+    groups = build_groups([identity], BASE)
+    assert len(groups) == 1 and group_valid(groups[0])
+    assert groups[0]["selected_option_ids"] == [identity]
+
+
+def test_all_bundled_genres_chosen_together_build_one_valid_group():
+    groups = build_groups(GENRES, BASE)
+    assert len(groups) == 1 and group_valid(groups[0])
+    assert groups[0]["any_genre_ids"] == [18, 53, 80]
+
+
+def drop(field):
+    return lambda entry: entry.pop(field)
+
+
+def put(field, value):
+    return lambda entry: entry.__setitem__(field, value)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        drop("selectedOptionId"),
+        drop("anyGenreIds"),
+        put("extra", 1),  # 정해진 필드 밖의 키
+        put("groupOptionId", "not-a-uuid"),
+        put("selectedOptionId", "00000000-0000-7000-8000-00000000011"),  # 한 자리 모자람
+        put("groupOptionId", None),
+        put("mustGenreIds", "18"),
+        put("mustGenreIds", [0]),
+        put("anyGenreIds", []),
+        put("anyGenreIds", [True]),  # True가 1로 섞이지 않는다
+        put("anyGenreIds", [80, 80]),
+        put("anyGenreIds", ["80"]),
+        put("mediaTypes", []),
+        put("mediaTypes", ["anime"]),
+        put("mediaTypes", "movie"),
+        put("mediaTypes", ["movie", "movie"]),
+    ],
+)
+def test_a_broken_entry_of_an_unselected_genre_fails_at_startup(tmp_path, change):
+    rejected(with_entry(change), tmp_path)
+
+
+def test_a_genre_entry_that_is_not_an_object_fails_at_startup(tmp_path):
+    rules = copy.deepcopy(BASE)
+    rules["genres"][UNSELECTED] = [80]
+    rejected(rules, tmp_path)
+
+
+def test_a_genre_key_that_is_not_a_uuid_fails_at_startup(tmp_path):
+    rules = copy.deepcopy(BASE)
+    rules["genres"]["crime"] = rules["genres"].pop(UNSELECTED)
+    rejected(rules, tmp_path)
+
+
+@pytest.mark.parametrize("change", [put("mediaTypes", ["movie"]), put("mustGenreIds", [18])])
+def test_choices_of_one_group_that_cannot_be_combined_fail_at_startup(tmp_path, change):
+    # 같은 그룹의 선택지는 매체·필수 장르가 같아야 함께 고른 요청을 만들 수 있다
+    rejected(with_entry(change), tmp_path)
+
+
+@pytest.mark.parametrize(
+    "providers",
+    [
+        "00000000-0000-7000-8000-000000000011",  # 목록이 아님
+        ["ott-1"],
+        ["00000000-0000-7000-8000-000000000011", "00000000-0000-7000-8000-000000000011"],
+        [None],
+    ],
+)
+def test_invalid_ott_ids_fail_at_startup(tmp_path, providers):
+    rules = copy.deepcopy(BASE)
+    rules["activeOttProviderIds"] = providers
+    rejected(rules, tmp_path)
+
+
+def test_an_empty_ott_list_and_an_empty_genre_table_still_load(tmp_path):
+    rules = copy.deepcopy(BASE)
+    rules["activeOttProviderIds"] = []
+    assert load(rules, tmp_path)["activeOttProviderIds"] == []
+    rules["genres"] = {}
+    assert load(rules, tmp_path)["genres"] == {}
+
+
+def test_readyz_stays_not_ready_and_never_calls_the_database_with_a_broken_unselected_genre(tmp_path, monkeypatch):
+    path = tmp_path / "map.json"
+    path.write_text(json.dumps(with_entry(put("anyGenreIds", []))))
+    settings = make_settings(str(path))
+    assert readiness.config_valid(settings) is False
+
+    probes: list[dict] = []
+
+    class Recording(Loop):
+        async def probe(self, _settings, rules=None):
+            probes.append(rules)
+            return readiness.OK
+
+    loop = Recording(monkeypatch, [], stop_after=3)
+    loop.run(settings)
+    assert probes == []  # 매핑을 못 읽으면 DB 점검을 하지 않는다
+    assert readiness.ready(loop.holder, settings) is False
+    assert getattr(loop.holder.state, "mapping_rules", None) is None

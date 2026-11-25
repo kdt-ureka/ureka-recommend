@@ -53,9 +53,12 @@ def load_rules(settings: Settings) -> dict:
             or not isinstance(rules["activeOttProviderIds"], list)
         ):
             raise ValueError()
-        return rules
     except (OSError, KeyError, TypeError, ValueError):
         raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE") from None
+    from app.search_v2 import validate_mapping  # search_v2가 이 모듈을 가져오므로 순환을 피해 여기서 가져온다
+
+    validate_mapping(rules)  # 장르 항목 전체·OTT ID. 틀리면 503으로 끝나 readyz가 준비 안 됨이 된다
+    return rules
 
 
 def build_spec(

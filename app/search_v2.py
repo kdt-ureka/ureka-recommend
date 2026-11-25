@@ -225,6 +225,20 @@ def valid_date_range(era: object) -> bool:
         return False
 
 
+def group_valid(group: object) -> bool:
+    """필수 그룹 하나가 v2 입력 계약(정의서 3절)에 맞는지."""
+    return (
+        isinstance(group, dict)
+        and set(group) == {"group_option_id", "selected_option_ids", "media_types", "must_genre_ids", "any_genre_ids"}
+        and valid_uuids([group["group_option_id"]], 1, 1)
+        and valid_uuids(group["selected_option_ids"], 100, 1)
+        and valid_strings(group["media_types"], 2)
+        and set(group["media_types"]) <= {"movie", "tv"}
+        and valid_ints(group["must_genre_ids"], 50)
+        and valid_ints(group["any_genre_ids"], 50, minimum=1)
+    )
+
+
 def validate_body(body: dict) -> None:
     """최종 p_spec이 v2 입력 계약(정의서 3절, V19의 입력 검사)에 맞는지 본다. 조립 경로와 무관하게 전체를 본다.
 
@@ -282,19 +296,8 @@ def validate_body(body: dict) -> None:
     groups = body["filter_groups"]
     if not isinstance(groups, list) or len(groups) > 20:
         raise violation("GROUPS")
-    for group in groups:
-        if (
-            not isinstance(group, dict)
-            or set(group)
-            != {"group_option_id", "selected_option_ids", "media_types", "must_genre_ids", "any_genre_ids"}
-            or not valid_uuids([group["group_option_id"]], 1, 1)
-            or not valid_uuids(group["selected_option_ids"], 100, 1)
-            or not valid_strings(group["media_types"], 2)
-            or not set(group["media_types"]) <= {"movie", "tv"}
-            or not valid_ints(group["must_genre_ids"], 50)
-            or not valid_ints(group["any_genre_ids"], 50, minimum=1)
-        ):
-            raise violation("GROUP_VALUE")
+    if not all(group_valid(group) for group in groups):
+        raise violation("GROUP_VALUE")
 
     if not valid_uuids(body["ott_provider_ids"], 100) or not valid_uuids(body["excluded_content_ids"], 1000):
         raise violation("ID_LISTS")
@@ -310,6 +313,40 @@ def validate_body(body: dict) -> None:
         or type(pref["era_enabled"]) is not bool
     ):
         raise violation("PREFERENCE_VALUE_SHAPE")
+
+
+GENRE_ENTRY_KEYS = frozenset({"groupOptionId", "selectedOptionId", "mediaTypes", "mustGenreIds", "anyGenreIds"})
+
+
+def genre_entry_valid(entry: object) -> bool:
+    """장르 항목 하나의 형식. 묶을 때 하나로 합쳐져 가려지는 중복 번호·중복 매체도 여기서 거른다."""
+    return (
+        isinstance(entry, dict)
+        and set(entry) == GENRE_ENTRY_KEYS
+        and valid_uuids([entry["groupOptionId"]], 1, 1)
+        and valid_uuids([entry["selectedOptionId"]], 1, 1)
+        and valid_strings(entry["mediaTypes"], 2)
+        and set(entry["mediaTypes"]) <= {"movie", "tv"}
+        and valid_ints(entry["mustGenreIds"], 50)
+        and valid_ints(entry["anyGenreIds"], 50, minimum=1)
+    )
+
+
+def validate_mapping(rules: dict) -> None:
+    """시작할 때 매핑의 장르 전체와 OTT 목록을 실제 요청과 같은 방식으로 검사한다(`load_rules`가 부른다).
+
+    readyz 점검 입력에는 장르가 없어서, 이 검사가 없으면 틀린 장르 항목은 그 장르를 고른 요청에서야 드러난다.
+    장르마다 정해진 필드와 형식(`genre_entry_valid`)을 지켜야 하고, 모든 장르를 한꺼번에 `build_groups`로 묶어
+    만든 필수 그룹이 v2 입력 계약에 맞아야 한다. 같은 그룹의 선택지끼리 매체·필수 장르가 다르면 함께 고른 요청이
+    실패하므로 이것도 여기서 드러난다.
+    """
+    genres = rules["genres"]
+    if not valid_uuids(list(genres), len(genres)) or not all(genre_entry_valid(e) for e in genres.values()):
+        raise violation("MAPPING_GENRE_ENTRY")
+    if not all(group_valid(group) for group in build_groups(list(genres), rules)):
+        raise violation("MAPPING_GENRE_ENTRY")
+    if not valid_uuids(rules["activeOttProviderIds"], 100):
+        raise violation("MAPPING_OTT_IDS")
 
 
 def build_groups(identities: list[str], rules: dict) -> list[dict]:
