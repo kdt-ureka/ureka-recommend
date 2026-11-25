@@ -331,6 +331,18 @@ def test_missing_or_mistyped_fields_are_502_over_http(real, raw):
     assert len(fakes.gemini_calls) == 1
 
 
+def test_semantic_query_is_never_cut_at_the_2000_character_limit(real):
+    """2,000자는 그대로 통과하고 2,001자는 자르지 않고 재시도 없이 502(잘린 부분의 핵심·부정 조건 보호)."""
+    assert clean(model_output(semantic_query="가" * 2000))[2] == "가" * 2000
+    with pytest.raises(SearchError) as caught:
+        clean(model_output(semantic_query="가" * 2001))
+    assert (caught.value.status, caught.value.code) == (502, "AI_UPSTREAM_ERROR")
+    fakes, client = real([model_output(semantic_query="가" * 2001), model_output()])
+    response = post(client, body())
+    assert response.status_code == 502 and response.json()["error"]["code"] == "AI_UPSTREAM_ERROR"
+    assert len(fakes.gemini_calls) == 1
+
+
 def test_response_schema_has_no_empty_enum_value():
     """실제 Gemini가 enum 안의 빈 문자열을 400으로 거절한다(2026-11-16 실제 호출로 확인)."""
 

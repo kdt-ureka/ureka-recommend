@@ -12,7 +12,7 @@
 - **해석 단계(실제 모드, interp-v3.2.1)**: 채팅 문장·화면 선택값·이전 해석을 설계 입력 형식(`<사용자 요청>`·`<선택 조건>`·`<이전 조건>`)으로 조립해 Gemini를 한 번 부릅니다. 설정은 temperature 0·JSON 스키마 고정·thinking 최소(`thinkingLevel: minimal`, Gemini 3 계열은 완전히 끌 수 없음)이고, 재시도는 일시 오류(429·5xx·시간 초과·연결)만 합니다. 형식 오류·안전 차단은 다시 부르지 않고 502입니다.
   - 화면 선택지 이름은 content 공개 API(API-CONTENT-001 `GET /api/content/v1/catalogs`)에서 받아 10분 동안 메모리에 보관합니다. 받지 못하면 503, 모르는 선택지는 400입니다.
   - 결과는 허용 범위 밖 값만 버리고(설계 RAG 6-1) 계약 형식(camelCase, 장르 이름 → TMDB 번호)으로 바꿉니다. 조건은 최종 수정 > 현재 문장 > 화면 > 이전 해석 순이며 출처를 남깁니다. series·variety의 러닝타임은 지우고 `ignoredConditions`에 기록합니다.
-  - 되묻기는 CLARIFY, 서비스 밖은 OUT_OF_SCOPE·M3, 제목 찾기는 OUT_OF_SCOPE·TITLE_SEARCH_UNAVAILABLE로 응답합니다. 추천·이어서 고치기와 장르 추천은 후보 검색·생성이 붙을 때까지 503입니다.
+  - 되묻기는 CLARIFY, 서비스 밖은 OUT_OF_SCOPE·M3, 제목 찾기는 OUT_OF_SCOPE·TITLE_SEARCH_UNAVAILABLE로 응답합니다. 추천·이어서 고치기와 장르 추천은 `SEARCH_ENABLED`가 꺼져 있으면(기본) 503이고, 켜져 있으면 content 확장 검색(`rag.search_contents_v2`)으로 후보를 받아 선택·이유·보충까지 처리합니다.
   - 러닝타임은 모델이 화면 선택과 이전 조건을 받아 다시 쓴 결과를 따릅니다. 모델이 비운 경계는 해제로 보고 이전 값을 되살리지 않습니다(예: "시간 제한은 없애줘").
   - **한계**: 문장으로 "본 작품 제외"를 켜거나 끌 수 없습니다(예: 화면에서 켠 상태에서 "본 것도 포함해 줘"). 채택 프롬프트에 해당 칸이 없고, 시청 제외 계약은 docs#55로 정해졌고, 해석 프롬프트에 칸을 추가하는 일은 새 버전과 재평가 뒤에 합니다. 그때까지 `excludeWatched`는 화면·최종 수정·이전 해석 값만 따릅니다.
   - "모두 포함" 장르(`genresAll`)는 장르마다 번호 하나로 바꿉니다. 매체가 series·variety·tv이면 TV 번호(SF·판타지 10765, 액션·모험 10759, 전쟁 10768 등), movie이거나 매체를 정하지 않았으면 영화 대표 번호(TV 전용 장르는 TV 번호)를 씁니다. 영화·TV를 함께 찾는 조건(SF이면서 액션 등)은 번호 목록만으로 정확히 표현되지 않아 공통 스키마 보완이 필요합니다.
@@ -26,7 +26,7 @@
 
 ## 명시적 제한
 
-- **실제 모드(`MOCK_MODE=false`)의 추천은 아직 503**입니다. 해석은 동작하고 후보 선택·이유·보충 로직은 구현돼 있지만(후보 공급자 없음) content의 확장 검색 함수와 후보 공급 연결(후속 PR)이 준비되기 전에는 실제 검색·평가·전환을 완료로 표시하지 않습니다. `/readyz`도 real 모드에서는 503입니다. 해석 시험은 가짜 Gemini 응답으로 하며 실제 모델 품질은 검증하지 않았습니다.
+- **실제 모드(`MOCK_MODE=false`)의 추천·장르 추천은 `SEARCH_ENABLED`(기본 꺼짐)가 꺼져 있으면 503**입니다. 켜면 해석(또는 장르 추천의 화면 선택) → content 확장 검색 → 후보 선택·이유·보충으로 이어지는 코드가 연결돼 있지만, 실제 DB·Gemini로 확인하기 전에는 실제 검색·평가·전환을 완료로 표시하지 않습니다. 스위치가 꺼져 있으면 `/readyz`도 real 모드에서 503입니다. 해석 시험은 가짜 Gemini 응답으로 하며 실제 모델 품질은 검증하지 않았습니다.
 - mock 모드는 외부 AI·DB를 부르지 않고 정해진 응답을 돌려주며 `metadata.mock=true`입니다. 추천 품질·조건 충족 검증이 아닙니다.
 
 ### mock 모드 시험용 표시어 (chat 연동 시험)
@@ -84,7 +84,8 @@ chat의 모의 content는 유지하고 추천 요청만 **실제 recommend 컨�
 
 | 설정 | 의미 |
 |---|---|
-| MOCK_MODE | 기본 true. false(실제 모드)는 준비 전이라 503 |
+| MOCK_MODE | 기본 true. false(실제 모드)에서는 되묻기·서비스 밖·안내 응답이 동작하고, 추천·장르 추천은 `SEARCH_ENABLED`(기본 꺼짐)가 꺼져 있으면 503 |
+| SEARCH_ENABLED | 기본 false. 실제 모드에서 추천·장르 추천의 검색 연결을 켭니다. 꺼져 있으면 기존처럼 503입니다. 미지원 조건(기준 작품·제목 제외·특정 회차·TV 시간)이 남은 요청은 이 스위치와 상관없이 검색하지 않습니다. 켜면 백그라운드 점검이 시작되어 `/readyz`가 그 결과를 반영합니다. 환경 설정이라 바꾸면 재시작해야 반영됩니다 |
 | CONDITION_NOTICE_ENABLED | 기본 false. 실제 모드에서 미지원 조건 안내(`CONDITION_NOTICE`) 응답을 만들지 정합니다. 모든 인스턴스가 `previousConditionNoticeCode`를 받고 chat의 전송과 복원 시험을 확인한 뒤 켭니다(공통 스키마 5.1절). 꺼져 있으면 미지원 조건이 있는 추천은 기존처럼 503입니다 |
 | MOCK_CONTENT_IDS | mock 추천 작품 ID 목록(JSON, 소문자 UUID). 기본 지어낸 값 3개 |
 | INTERNAL_SERVICE_TOKEN | 내부 요청 토큰. 미설정/불일치이면 검색 요청401 |
@@ -92,7 +93,7 @@ chat의 모의 content는 유지하고 추천 요청만 **실제 recommend 컨�
 | GENERATION_MODEL | 해석·생성 모델, 기본 gemini-3.1-flash-lite |
 | CONTENT_BASE_URL | 화면 선택지 이름을 받을 content 주소(API-CONTENT-001). 실제 모드 필수 |
 | PG_DSN | content_db 검색 전용 계정의 DSN, SecretStr 처리. 검색 함수 `rag.search_contents_v1` 실행 권한만 가진 전용 계정만 넣고, 앱 공용 계정이나 표 조회·쓰기 권한이 있는 계정은 쓰지 않습니다 |
-| MAPPING_FILE | 아래 형식의 실제 검증된 매핑 JSON 경로 |
+| MAPPING_FILE | 아래 형식의 실제 검증된 매핑 JSON 경로. 이미지에 `app/mappings/genre-map-v1.json`(content V16 스냅샷 `genre-map-v1`의 장르 3개, V4의 시대 5개)이 들어 있어 서버는 `/app/app/mappings/genre-map-v1.json`을 쓸 수 있다(배포 차트가 파일을 마운트하지 못하므로). 매핑을 바꾸면 이미지를 새로 만든다 |
 | EMBEDDING_MODEL | 현재 gemini-embedding-001만 지원 |
 | VECTOR_SCHEMA | pgvector 타입 설치 위치, 기본 catalog |
 | MAX_ATTEMPTS | 외부 AI(임베딩·해석) 호출 최초 포함1~4회, 기본3 |
@@ -100,9 +101,15 @@ chat의 모의 content는 유지하고 추천 요청만 **실제 recommend 컨�
 | BACKFILL_MIN_REMAINING_SECONDS | 보충 호출을 시작하기 전에 남아 있어야 하는 시간(초) 0~15 미만, 기본 0(시간이 남아 있으면 시도). 정본이 값을 정하지 않아 운영 실측 뒤 CN과 정합니다 |
 | CANDIDATE_LIMIT | DB 후보 상한3~100, 기본20; 최종 카드 수와 별개 |
 
-매핑 파일은 `mappingVersion`, `policyVersion`, `embeddingProfile`, `genres`, `eras`, `activeOttProviderIds`를 갖습니다. genres는 사용자 장르 UUID → `{groupOptionId,selectedOptionId,mediaTypes,mustGenreIds,anyGenreIds}`, eras는 UUID → `{from,to}`(ISO 날짜)입니다. embeddingProfile은 docs의 model/dimension/document_format/query_task/document_task를 그대로 사용합니다. 임의의 production UUID나 재정렬 정책을 생성하지 않습니다. 미확보/불일치 매핑은503으로 실패합니다.
+매핑 파일은 `mappingVersion`, `policyVersion`, `embeddingProfile`, `genres`, `eras`, `activeOttProviderIds`를 갖습니다. genres는 사용자 장르 UUID → `{groupOptionId,selectedOptionId,mediaTypes,mustGenreIds,anyGenreIds}`, eras는 시대 선택지 UUID → `{from,to}`(실제 날짜 `YYYY-MM-DD`, from <= to, 양끝 포함) 또는 `{"noPreference": true}`입니다. 후자는 "상관없어요"처럼 구간이 없는 선택지로, 날짜 구간을 만들지 않고 시대 가산점을 끕니다(ERD v1.1: 상관없어요는 조건 없음). 구체적인 시대와 함께 고르면 구체적인 시대만 반영합니다. 두 형식을 섞거나 모르는 키·true가 아닌 값(`1` 포함)·없는 날짜가 있으면 앱이 시작할 때 설정 오류로 드러나고(준비 안 됨), 요청에 매핑에 없는 시대가 오면 503입니다. 시대 선택을 쓰는 사용자(온보딩의 시기 선택)가 있으므로 운영 매핑에는 content의 ERA 선택지 5개가 모두 있어야 합니다. embeddingProfile은 docs의 model/dimension/document_format/query_task/document_task를 그대로 사용합니다. 임의의 production UUID나 재정렬 정책을 생성하지 않습니다. 미확보/불일치 매핑은503으로 실패합니다.
 
-`/readyz`는 mock 모드와 real 모드를 구분합니다. rag-v1 실제 모드가 준비되기 전에는 real 모드를 항상 503으로 보고합니다. readiness가 외부 키의 실제 유료 호출·검색 품질 검증을 대신하지는 않습니다.
+`/readyz`는 mock 모드와 real 모드를 구분합니다. real 모드는 `SEARCH_ENABLED`가 켜져 있고 설정(DB 주소·Gemini 키·내부 토큰·content 주소·매핑 파일·임베딩 모델)이 맞고, 백그라운드 점검(고정 벡터로 v2 검색 함수를 최소 한도로 호출해 버전·정책·프로필·지원 조건 목록을 확인)이 아래 기준을 만족할 때만 200입니다. 매핑 파일은 앱 시작 뒤 한 번 읽어 고정하고 점검과 실제 검색이 같은 내용을 쓰므로, 매핑을 바꾸면 재시작해야 합니다. `/readyz` 요청은 DB를 부르지 않고 점검 결과만 읽습니다.
+
+- **점검 주기:** 성공하면 30초 뒤, 실패하면 5초에서 시작해 연속 실패마다 2배(5·10·20·30초, 30초 상한)로 늘려 다시 점검합니다. 모든 대기에 ±20% 편차를 주고 첫 점검도 0~5초 안에서 분산해, 여러 Pod가 같은 순간에 DB를 부르지 않게 합니다. 검색 함수는 후보를 1개만 달라고 해도 비용이 실제 검색과 거의 같아서(content V19), 아래 숫자는 서버 규모에서 시간을 재기 전의 임시 값입니다.
+- **실패의 두 종류:** 일시적 실패는 마지막 성공이 90초 안이면 연속 2회까지 봐주고 3회째에 준비 안 됨입니다. 일시적 실패는 시간 초과(내장 시간 초과와 드라이버가 보고한 연결 시간 초과)와 DB가 재시도 가능하다고 알린 상태(연결 없음·끊김, 종료 중, 접속 불가, 접속 수 초과)뿐입니다. 그 밖은 모두 확인하는 즉시 준비 안 됨이고 다음 성공까지 풀리지 않습니다: 기능 누락, 정책·매핑·임베딩 프로필 불일치, 잘못된 응답 형식, 실행 권한 상실, 원인을 확인할 수 없는 연결 오류(잘못된 주소·소켓 경로, DNS, TLS, 인증 전 오류, 연결 거부, 프로토콜 위반), 알 수 없는 오류. 그래서 DB가 완전히 내려가 연결이 거부되면 그 즉시 준비 안 됨입니다. 공개 응답은 어느 경우든 503 하나입니다.
+- **시간 기준(대략):** 점검 한 번이 3초(상한) 걸린다고 하면 첫 일시적 실패가 끝난 때부터 3회째 실패가 끝날 때까지 최대 약 24초, 마지막 성공부터는 최대 약 63초입니다. DB가 복구된 뒤 다음 점검까지는 대기 한 번의 상한인 최대 약 36초(편차 포함)를 기다리고, 이미 시작한 점검이 실패로 끝나면 그 남은 시간이 더해지며, 200은 성공한 점검이 끝나야 나옵니다. 마지막 성공이 90초를 넘으면 어떤 경우에도 준비 안 됨입니다.
+- 모든 Pod가 동시에 준비 안 됨이 되면 DB가 필요 없는 되묻기·서비스 밖 응답도 트래픽을 받지 못합니다. 이 운영 정책은 CN과 따로 정합니다.
+- readiness가 외부 키의 실제 유료 호출·검색 품질 검증을 대신하지는 않습니다.
 
 임베딩 REST 형식·1024차원 정규화는 [Gemini 공식 문서](https://ai.google.dev/gemini-api/docs/embeddings)를 따릅니다. 실제 키와 검색 데이터가 없어 라이브 임베딩·실제 RAG 품질은 아직 검증하지 않았습니다.
 

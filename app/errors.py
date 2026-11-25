@@ -1,7 +1,9 @@
 class SearchError(Exception):
-    def __init__(self, status: int, code: str) -> None:
+    def __init__(self, status: int, code: str, *, transient: bool = False) -> None:
         self.status = status
         self.code = code
+        # 일시적인 실패(시간 초과·연결 실패)인지. 응답 코드는 그대로이고, 준비 점검(readiness)만 구분해서 쓴다.
+        self.transient = transient
         # 외부 AI 호출이 실패한 뒤에도 시도 횟수 같은 실행 기록을 남긴다(metadata.execution, docs#48 3절)
         self.metrics: dict | None = None
         super().__init__(code)

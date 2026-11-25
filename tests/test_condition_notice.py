@@ -2070,3 +2070,168 @@ def test_a_genre_released_with_a_compound_particle_is_released(real, query):  # 
     data = run_mixed(real, query, output).json()
     genres = data["interpretation"]["filters"]["genresAny"]
     assert 18 in genres and 35 not in genres
+
+
+# 제목을 가리킨 해제는 그 제목만 푼다 (박준우 님 리뷰, PR #55) ------------------------------------------------
+
+from app.interpret import strip_titles, title_release  # noqa: E402
+
+DUNE, INTERSTELLAR = "듄", "인터스텔라"
+
+
+@pytest.mark.parametrize(
+    ("query", "named", "whole"),
+    [
+        ("듄만 제외하는 조건은 빼줘", {DUNE}, False),
+        ("듄 제외는 빼줘", {DUNE}, False),
+        ("듄을 제외하는 조건은 빼줘", {DUNE}, False),
+        ("듄도 제외 조건은 빼줘", {DUNE}, False),
+        ("듄만을 제외하는 조건은 빼줘", {DUNE}, False),  # 겹조사
+        ("‘듄’을 제외하는 조건은 빼줘", {DUNE}, False),  # 따옴표
+        ('"듄"만 제외하는 조건은 빼줘', {DUNE}, False),
+        ("듄과 인터스텔라 제외는 빼줘", {DUNE, INTERSTELLAR}, False),
+        ("듄, 인터스텔라 제외 조건은 둘 다 빼줘", {DUNE, INTERSTELLAR}, False),
+        ("듄은 유지하고 인터스텔라 제외는 빼줘", set(), False),  # 같은 문장의 다른 말: 보존(#53에서 평가)
+        ("제외 조건은 빼줘", set(), True),
+        ("그럼 기존 제외 조건은 다 빼줘", set(), True),
+        ("듄은 재밌었어. 제외 조건은 빼줘", set(), True),  # 앞 문장은 해제 대상이 아니다
+        ("아바타만 제외하는 조건은 빼줘", set(), False),  # 저장되지 않은 제목: 대상 불명
+        ("듄만 제외하는 조건은 빼지 말고 추천해 줘", set(), True),  # 부정된 해제: 이 종류를 받는 해제가 없다
+        ("그 조건은 빼줘", set(), True),
+        ("응 그 조건은 빼줘", set(), True),
+        ("아바타, 제외 조건은 빼줘", set(), False),  # Codex 재점검: 쉼표 뒤를 새 절로 보지 않는다
+        ("듄을 제외하는 그 조건은 빼줘", set(), False),  # 지시어 앞에 설명되지 않는 말
+        ("아바타랑 듄 제외는 빼줘", set(), False),  # 저장되지 않은 제목이 섞였다
+        ("시카고 제외 조건은 빼줘", set(), False),  # Codex 재점검: 제목 끝 "고"를 절 끝으로 보지 않는다
+        ("듄은 유지하고 그 조건은 빼줘", set(), False),  # 유지하라는 말과 함께 온 지시어 해제
+        ("그럼, 제외 조건은 빼줘", set(), True),  # 쉼표가 붙은 도입말
+        ("그럼, 듄 제외 조건은 빼줘", {DUNE}, False),
+    ],
+)
+def test_title_release_reads_named_whole_or_unclear_targets(query, named, whole):
+    assert title_release(query, [DUNE, INTERSTELLAR], EXCLUDE) == (named, whole)
+
+
+def test_title_release_compares_with_the_same_unicode_normalization():
+    assert title_release("ＤＵＮＥ만 제외하는 조건은 빼줘", ["DUNE", INTERSTELLAR], EXCLUDE) == ({"DUNE"}, False)
+    assert title_release("DUNE만 제외하는 조건은 빼줘", ["ＤＵＮＥ", INTERSTELLAR], EXCLUDE) == ({"ＤＵＮＥ"}, False)
+
+
+@pytest.mark.parametrize("order", [["듄", "나의 듄", INTERSTELLAR], ["나의 듄", INTERSTELLAR, "듄"]])
+def test_title_release_picks_the_longest_title_ending_at_the_same_place(order):
+    assert title_release("나의 듄만 제외하는 조건은 빼줘", order, EXCLUDE) == ({"나의 듄"}, False)
+
+
+@pytest.mark.parametrize(
+    ("query", "named", "whole"),
+    [
+        ("‘듄만’을 제외하는 조건은 빼줘", {"듄만"}, False),
+        ("‘듄’만 제외하는 조건은 빼줘", {"듄"}, False),
+        ("듄만 제외하는 조건은 빼줘", set(), False),  # "듄"+"만"인지 "듄만"인지 모른다: 아무것도 풀지 않는다
+    ],
+)
+def test_titles_starting_at_the_same_place_need_quotes_to_be_told_apart(query, named, whole):
+    for order in (["듄", "듄만", INTERSTELLAR], ["듄만", INTERSTELLAR, "듄"]):
+        assert title_release(query, order, EXCLUDE) == (named, whole)
+
+
+def test_strip_titles_protects_by_position_even_for_digit_titles():
+    assert (
+        strip_titles("0번 버스를 제외한 우주 영화. 0 말고", ["0"], ["0번 버스"]) == "0번 버스를 제외한 우주 영화. 말고"
+    )
+
+
+def test_strip_titles_keeps_a_remaining_title_that_contains_the_released_one():
+    semantic = "듄: 파트 2를 제외한 우주 영화. 듄 말고"
+    assert strip_titles(semantic, ["듄"], ["듄: 파트 2"]) == "듄: 파트 2를 제외한 우주 영화. 말고"
+
+
+def two_excluded(query):
+    previous = interpretation(filters={"excludeTitles": [DUNE, INTERSTELLAR]})
+    return body(query=query, previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE)
+
+
+@pytest.mark.parametrize("model_titles", [[INTERSTELLAR], [], [DUNE, INTERSTELLAR]])
+def test_releasing_one_named_title_keeps_the_other_and_its_notice(real, model_titles):  # noqa: F811
+    output = model_output(intent="refine", exclude_titles=model_titles)
+    _, response = run_real(real, output, two_excluded("듄만 제외하는 조건은 빼줘"), condition_notice_enabled=True)
+    data = response.json()
+    assert data["interpretation"]["filters"]["excludeTitles"] == [INTERSTELLAR]
+    assert data["responseType"] == "CONDITION_NOTICE" and data["messageCode"] == EXCLUDE
+
+
+def test_releasing_both_named_titles_goes_on_to_search_stage(real):  # noqa: F811
+    output = model_output(intent="refine", exclude_titles=[INTERSTELLAR])
+    _, response = run_real(real, output, two_excluded("듄과 인터스텔라 제외는 빼줘"), condition_notice_enabled=True)
+    assert response.status_code == 503  # 남은 미지원 조건이 없어 검색 단계로 간다(이 시험 환경은 검색을 열지 않는다)
+
+
+def test_title_kept_by_the_sentence_is_not_released(real):  # noqa: F811
+    output = model_output(intent="refine", exclude_titles=[])
+    for query in ("듄은 유지하고 인터스텔라 제외는 빼줘", "듄은 유지하고 그 조건은 빼줘", "시카고 제외 조건은 빼줘"):
+        _, response = run_real(real, output, two_excluded(query), condition_notice_enabled=True)
+        data = response.json()  # 대상이 불분명하면 아무것도 풀지 않고 안내를 다시 한다
+        assert data["interpretation"]["filters"]["excludeTitles"] == [DUNE, INTERSTELLAR]
+        assert data["messageCode"] == EXCLUDE
+
+
+def test_release_without_a_title_still_releases_the_whole_kind(real):  # noqa: F811
+    output = model_output(intent="refine", exclude_titles=[INTERSTELLAR])
+    _, response = run_real(real, output, two_excluded("제외 조건은 빼줘"), condition_notice_enabled=True)
+    assert response.status_code == 503  # 제목을 가리키지 않은 해제는 이전처럼 제외 조건 전체를 푼다
+
+
+def test_named_release_keeps_a_new_title_too(real):  # noqa: F811
+    output = model_output(intent="refine", exclude_titles=["인셉션"])
+    query = "듄 제외는 빼고 인셉션을 제외해 줘"
+    _, response = run_real(real, output, two_excluded(query), condition_notice_enabled=True)
+    assert response.json()["interpretation"]["filters"]["excludeTitles"] == [INTERSTELLAR, "인셉션"]
+
+
+def test_releasing_one_named_reference_title_keeps_the_other(real):  # noqa: F811
+    previous = interpretation(filters={"referenceTitles": [DUNE, INTERSTELLAR]})
+    payload = body(
+        query="듄 기준 작품 조건은 빼줘", previousInterpretation=previous, previousConditionNoticeCode=REFERENCE
+    )
+    output = model_output(intent="refine", reference_titles=[])
+    _, response = run_real(real, output, payload, condition_notice_enabled=True)
+    data = response.json()
+    assert data["interpretation"]["filters"]["referenceTitles"] == [INTERSTELLAR] and data["messageCode"] == REFERENCE
+
+
+def test_unclear_title_target_keeps_the_saved_titles_and_the_notice(real):  # noqa: F811
+    output = model_output(intent="refine", exclude_titles=[INTERSTELLAR])
+    query = "아바타만 제외하는 조건은 빼줘"
+    _, response = run_real(real, output, two_excluded(query), condition_notice_enabled=True)
+    data = response.json()
+    assert data["interpretation"]["filters"]["excludeTitles"] == [DUNE, INTERSTELLAR] and data["messageCode"] == EXCLUDE
+
+
+def test_quoted_title_release_keeps_the_other_title(real):  # noqa: F811
+    output = model_output(intent="refine", exclude_titles=[INTERSTELLAR])
+    _, response = run_real(real, output, two_excluded("‘듄’을 제외하는 조건은 빼줘"), condition_notice_enabled=True)
+    assert response.json()["interpretation"]["filters"]["excludeTitles"] == [INTERSTELLAR]
+
+
+def test_releasing_a_title_keeps_a_longer_remaining_title_in_the_search_sentence(real):  # noqa: F811
+    previous = interpretation(
+        filters={"excludeTitles": ["듄", "듄: 파트 2"]}, semanticQuery="듄: 파트 2를 제외한 우주 영화"
+    )
+    payload = body(
+        query="듄만 제외하는 조건은 빼줘", previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE
+    )
+    for semantic in ("듄: 파트 2를 제외한 우주 영화", ""):  # 모델 문장과, 빈 문장일 때의 이전 문장 복구
+        output = model_output(intent="refine", exclude_titles=["듄: 파트 2"], semantic_query=semantic)
+        _, response = run_real(real, output, payload, condition_notice_enabled=True)
+        data = response.json()
+        assert data["interpretation"]["filters"]["excludeTitles"] == ["듄: 파트 2"]
+        assert data["interpretation"]["semanticQuery"] == "듄: 파트 2를 제외한 우주 영화"
+
+
+def test_title_before_a_demonstrative_release_keeps_the_saved_titles(real):  # noqa: F811
+    output = model_output(intent="refine", exclude_titles=[INTERSTELLAR])
+    for query in ("듄을 제외하는 그 조건은 빼줘", "아바타, 제외 조건은 빼줘"):
+        _, response = run_real(real, output, two_excluded(query), condition_notice_enabled=True)
+        data = response.json()
+        assert data["interpretation"]["filters"]["excludeTitles"] == [DUNE, INTERSTELLAR]
+        assert data["messageCode"] == EXCLUDE

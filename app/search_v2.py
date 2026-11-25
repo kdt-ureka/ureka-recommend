@@ -28,7 +28,7 @@ from app.config import Settings
 from app.database import search_v2
 from app.embedding import embed, remaining
 from app.errors import SearchError
-from app.mapping import PROFILE, load_rules
+from app.mapping import PROFILE, era_kind, load_rules
 from app.schemas import Filters, PublicConditions, canonical_ids
 
 logger = logging.getLogger(__name__)
@@ -366,7 +366,8 @@ def build_preference(spec: SearchSpec, rules: dict) -> dict:
 
     선호 장르는 선택지에 매핑한 개별 장르(`anyGenreIds`)만 쓴다. `mustGenreIds`는 상위 분류의 필수 장르라서 넣으면
     그 장르 하나만 가진 작품도 취향이 일치한 것으로 계산된다(함수는 겹침 하나로 0.7을 준다). 선호 시대는 매핑한 날짜
-    구간이다. 등록되지 않은 선택지는 빈 취향으로 바꾸지 않고 구성 실패로 끝낸다.
+    구간이다. 등록되지 않은 선택지는 빈 취향으로 바꾸지 않고 구성 실패로 끝낸다. 매핑에서 `{"noPreference": true}`로
+    표시한 선택지("상관없어요")는 구간을 만들지 않으며, 그것만 고르면 구간이 비어 시대 가산점이 꺼진다(ERD v1.1).
     """
     genre_ids: list[int] = []
     ranges: list[dict] = []
@@ -383,8 +384,11 @@ def build_preference(spec: SearchSpec, rules: dict) -> dict:
                 genre_ids.extend(option_genres)
             for identity in spec.preferences.eraIds:
                 era = rules["eras"][identity]
-                if set(era) != {"from", "to"}:
-                    raise ValueError()  # 모르는 키를 조용히 버리지 않는다
+                kind = era_kind(era)
+                if kind is None:
+                    raise ValueError()  # 모르는 키·잘못된 날짜·true가 아닌 표식을 조용히 버리지 않는다
+                if kind == "none":
+                    continue  # 상관없어요: 날짜 구간을 만들지 않는다. 구체적인 시대가 함께 있으면 그 시대만 반영한다
                 value = {"from": era["from"], "to": era["to"]}
                 if value not in ranges:  # 같은 구간으로 매핑된 여러 선택지는 한 번만 보낸다
                     ranges.append(value)
@@ -698,9 +702,13 @@ class SearchV2Source:
         self.app = app
         self.settings = settings
 
+    def rules(self) -> dict:
+        """readiness 점검이 고정한 매핑 스냅샷이 있으면 그것을, 없으면 파일을 읽는다."""
+        return getattr(self.app.state, "mapping_rules", None) or load_rules(self.settings)
+
     async def fetch(self, spec: SearchSpec, deadline: datetime) -> CandidateSet:
         remaining(deadline)  # 이미 지났으면 504
-        body = build_search_spec(spec, load_rules(self.settings))  # 계약에 맞지 않으면 임베딩·DB 호출 전에 끝난다
+        body = build_search_spec(spec, self.rules())  # 계약에 맞지 않으면 임베딩·DB 호출 전에 끝난다
         started = time.monotonic()
         vector, attempts = await embed(self.app, self.settings, spec.query, deadline, spec.trace)
         embedding = stage(started, attempts)

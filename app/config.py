@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     # 미지원 조건 안내(CONDITION_NOTICE) 응답 생성. 꺼 두고 병합한다(공통 스키마 5.1절 적용 순서):
     # 모든 recommend 인스턴스가 previousConditionNoticeCode를 받고 chat의 전송과 복원 시험을 확인한 뒤 켠다.
     condition_notice_enabled: bool = False
+    # 실제 모드의 추천·장르 추천 검색(content v2 검색 → 선택 → 이유)을 켠다(이슈 #50). 꺼 두고 병합한다.
+    # 꺼져 있으면 기존처럼 503이다. 미지원 조건 검사는 이 스위치와 상관없이 항상 검색보다 앞에 둔다(켜져 있어도
+    # 미지원 조건이 남은 요청은 검색하지 않는다). 환경 설정이라 바꾸면 재시작해야 반영된다.
+    search_enabled: bool = False
     # 모의 추천 작품 ID(지어낸 값). 3편 응답을 만들 수 있게 3개를 둔다.
     mock_content_ids: list[str] = [
         "00000000-0000-7000-8000-000000000020",

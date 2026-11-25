@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import date
 from pathlib import Path
 from uuid import UUID
@@ -16,6 +17,27 @@ PROFILE = {
 }
 
 
+ERA_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def era_kind(entry: object) -> str | None:
+    """매핑 `eras` 항목의 종류. "range"(날짜 구간), "none"(상관없어요: 구간 없이 시대 취향을 끈다), 그 밖은 None.
+
+    구간은 정확히 `from`·`to` 두 실제 날짜(YYYY-MM-DD, from <= to)이고, 구간 없음은 정확히 `{"noPreference": true}`다.
+    다른 키가 섞이거나 true가 아닌 값(1 포함)이면 조용히 받아들이지 않는다.
+    """
+    if not isinstance(entry, dict):
+        return None
+    if set(entry) == {"noPreference"}:
+        return "none" if entry["noPreference"] is True else None
+    if set(entry) == {"from", "to"} and all(isinstance(entry[k], str) and ERA_DATE.fullmatch(entry[k]) for k in entry):
+        try:
+            return "range" if date.fromisoformat(entry["from"]) <= date.fromisoformat(entry["to"]) else None
+        except ValueError:
+            return None
+    return None
+
+
 def load_rules(settings: Settings) -> dict:
     try:
         rules = json.loads(Path(settings.mapping_file).read_text())
@@ -27,6 +49,7 @@ def load_rules(settings: Settings) -> dict:
             or rules["embeddingProfile"] != PROFILE
             or not isinstance(rules["genres"], dict)
             or not isinstance(rules["eras"], dict)
+            or any(era_kind(entry) is None for entry in rules["eras"].values())
             or not isinstance(rules["activeOttProviderIds"], list)
         ):
             raise ValueError()

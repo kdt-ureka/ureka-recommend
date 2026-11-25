@@ -48,6 +48,7 @@ CAMEL = {
 }
 TV_MEDIA = ("series", "variety")
 DEFAULT_SEMANTIC = "선택한 조건에 맞는 작품"
+SEMANTIC_MAX = 2000  # 해석 상태 스키마(schemas.Interpretation.semanticQuery)의 상한과 같다
 
 
 def _strings() -> dict:
@@ -91,7 +92,7 @@ class Interpreted:
     interpretation: dict
     clarify_question: str
     ignored: list[dict]
-    metrics: dict
+    metrics: dict | None  # 해석(Gemini)을 하지 않은 요청(장르 추천)은 None. 응답에 interpret 기록을 남기지 않는다
 
 
 def screen_text(selected: dict, labels: dict[str, dict[str, str]]) -> str:
@@ -294,7 +295,10 @@ def clean(raw: dict, zero_ok: frozenset[str] = frozenset()) -> tuple[str, dict, 
     if raw.get("scope_note") == "episode":
         filters["scopeNote"] = "episode"
     query = raw.get("semantic_query")
-    semantic = unicodedata.normalize("NFC", query).strip()[:2000] if isinstance(query, str) else ""
+    semantic = unicodedata.normalize("NFC", query).strip() if isinstance(query, str) else ""
+    if len(semantic) > SEMANTIC_MAX:
+        # 잘린 뒷부분에 핵심 요청·부정 조건이 있으면 검색 의도가 달라진다. 자르지 않고 형식 오류로 끝낸다.
+        raise SearchError(502, "AI_UPSTREAM_ERROR")
     question = raw.get("clarify_question")
     question = question.strip() if isinstance(question, str) else ""
     return intent, filters, semantic, question
@@ -556,6 +560,109 @@ def released_names(query: str, names) -> set[str]:
     }
 
 
+# 제목을 감싸는 따옴표. 제목 사이·앞뒤의 말을 비교할 때 공백과 함께 지운다
+TITLE_QUOTES = "'\"‘’“”「」『』"
+_GAP_NOISE = re.compile(rf"[\s{TITLE_QUOTES}]+")
+# 해제 대상 앞에 이어지는 제목 사이의 말(공백·따옴표를 지운 뒤): 조사·"만"·겹조사·나열("와/과/이랑/하고/및/,")만
+TITLE_LINK = re.compile(r"(?:만[은는을를이가도]?|[은는을를이가도의])?(?:와|과|이랑|랑|하고|및|,|·)?")
+# 해제 대상 앞에 와도 특정 제목을 가리키지 않는 말("그럼 제외 조건은 빼줘", "기존 제외 조건은 다 빼줘")
+WHOLE_FILLER = frozenset(
+    "그럼 그리고 이제 이젠 일단 그냥 음 아 그래 좋아 응 네 이번엔 이번에는".split()
+    + "모든 전부 다 기존 이전 아까 앞의 저장된".split()
+)
+# 앞 문장과 나누는 문장부호. "유지하고"·"말고" 같은 절 끝은 경계로 보지 않는다("시카고 제외…"의 "고"를 절 끝으로
+# 오인하면 전체 해제가 된다). 같은 문장에 다른 말이 있으면 대상이 불분명한 것으로 보고 보존한다
+SENTENCE_END = re.compile(r"[.!?\n]")
+# 다른 조건을 유지하겠다는 앞 절의 끝("시간 제한은 유지하고", "장르는 그대로 두고", "배우 가는 계속 넣고",
+# "시간 제한은 빼지 말고"). 이 앞 절은 해제 대상과 따로 읽는다. 단, 그 절에 이 종류의 저장된 제목이 있으면
+# ("듄은 유지하고 …") 대상이 불분명한 것으로 본다
+KEEP_CLAUSE_END = re.compile(r"(?:유지하|두|넣|놔두|남기|살리|지키|말)고\s*,?\s*$")
+
+
+TITLE_GAP_MAX = 12  # 제목과 대상 사이 원문 길이 상한(공백·따옴표 포함)
+
+
+def _compact(text: str) -> str:
+    return _GAP_NOISE.sub("", text)
+
+
+def _quoted(query: str, start: int, end: int) -> bool:
+    return start > 0 and end < len(query) and query[start - 1] in TITLE_QUOTES and query[end] in TITLE_QUOTES
+
+
+def _release_points(query: str, kind: str) -> list[int]:
+    """이 종류의 조건을 받는 해제 대상이 시작하는 자리: "제외하는 조건은 빼줘"의 "제외", "그 조건은 빼줘"의 "그"."""
+    points = []
+    for match in _release_matches(RELEASE_TARGET, query):
+        objs = match.group("objs")
+        if not TYPE_WORDS[kind].search(objs):
+            continue
+        if kind == "EXCLUDE_TITLE_UNSUPPORTED" and not EXCLUDE_CONDITION.search(objs):
+            continue
+        points.append(match.start("objs"))
+    points += [match.start() for match in _release_matches(DEMONSTRATIVE_TARGET, query)]
+    return points
+
+
+def title_release(query: str, titles: list[str], kind: str) -> tuple[set[str], bool]:
+    """해제 동사가 받는 조건 앞에서 가리킨 저장된 제목과, 제목 없이 그 종류 전체를 풀었는지.
+
+    - ({"듄"}, False): "듄만 제외하는 조건은 빼줘", "‘듄’을 제외하는 조건은 빼줘". 그 제목만 푼다.
+    - (set(), True): "제외 조건은 빼줘", "그 조건은 빼줘". 해제 대상 앞(같은 문장)에 아무 말이 없거나 "그럼·기존"
+      같은 말뿐이다. 종류 전체를 푼다.
+    - (set(), False): 대상이 불분명하다. 아무것도 풀지 않는다(공통 스키마 5.1절: 대상이 분명한 해제만 적용).
+      "아바타만 제외하는 조건은 빼줘"(저장되지 않은 제목), "듄을 제외하는 그 조건은 빼줘"(지시어 앞의 말),
+      "듄만 제외하는 조건은 빼줘"에서 "듄"과 "듄만"이 둘 다 저장된 경우(따옴표가 없으면 어느 쪽인지 모른다).
+    같은 문장에서 해제 대상 앞의 말은 제목·조사·나열·"그럼" 같은 말로 모두 설명되어야 한다. 하나라도 남으면 불분명이다
+    ("듄은 유지하고 인터스텔라 제외는 빼줘"도 보존한다. 문장 해석은 #53에서 프롬프트로 옮기는 것을 평가한다).
+    """
+    query = unicodedata.normalize("NFKC", query or "")
+    if len(query) > RELEASE_QUERY_MAX:
+        return set(), False
+    points = _release_points(query, kind)
+    if not points:
+        return set(), True  # 이 종류를 받는 해제 대상이 없다(호출하는 쪽은 이 종류를 풀지 않는다)
+    spots = [
+        (found.start(), found.end(), title)
+        for title in dict.fromkeys(titles)
+        if title
+        for found in re.finditer(rf"(?<![{HANGUL_WORD}]){re.escape(unicodedata.normalize('NFKC', title))}", query)
+    ]
+    named: set[str] = set()
+    whole = False
+    for point in points:
+        chain: set[str] = set()
+        while True:  # 대상 바로 앞의 제목, 그 앞의 제목… 순서로 넓힌다
+            linked = [  # 제목과 대상 사이는 조사·나열·따옴표뿐이라 짧다. 가까운 제목만 본다(긴 목록에서도 비용이 작다)
+                spot
+                for spot in spots
+                if point - TITLE_GAP_MAX <= spot[1] <= point and TITLE_LINK.fullmatch(_compact(query[spot[1] : point]))
+            ]
+            if not linked:
+                break
+            first = min(spot[0] for spot in linked)  # 더 앞에서 시작하는(긴) 제목: "나의 듄"과 "듄"이면 "나의 듄"
+            same_start = [spot for spot in linked if spot[0] == first]
+            if len({spot[2] for spot in same_start}) > 1:  # "듄만"과 "듄"처럼 같은 자리에서 시작하는 제목이 여럿
+                exact = [spot for spot in same_start if _quoted(query, spot[0], spot[1])]
+                if len(exact) != 1:
+                    return set(), False
+                same_start = exact
+            start, _, title = same_start[0]
+            chain.add(title)
+            point = start
+        boundary = max((m.end() for m in SENTENCE_END.finditer(query, 0, point)), default=0)
+        before = query[boundary:point]
+        words = before.translate(str.maketrans(",·", "  ", TITLE_QUOTES)).split()
+        kept_clause = KEEP_CLAUSE_END.search(before) and not any(
+            start < point for start, _, _ in spots if start >= boundary
+        )
+        if not (all(word in WHOLE_FILLER for word in words) or kept_clause):
+            return set(), False  # 대상 앞에 설명되지 않는 말이 남았다(저장되지 않은 제목, 지시어 앞의 말 등)
+        named |= chain
+        whole = whole or not chain
+    return named, whole and not named
+
+
 def _genre_name(genre_id: int) -> str | None:
     names = genre_names([genre_id])
     return names[0] if names else None
@@ -628,7 +735,16 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
             if key == "scopeNote":
                 fresh = ["episode"] if new_episode_requested(request) else []  # 새로 지정한 회차는 풀지 않는다
             else:
-                fresh = [v for v in held.get(key, []) if v not in before.get(key, [])]
+                saved = before.get(key, [])
+                fresh = [v for v in held.get(key, []) if v not in saved]
+                named, whole = title_release(request.query, saved, kind)
+                if named or not whole:
+                    # 제목을 가리킨 해제("듄만 제외하는 조건은 빼줘")는 그 제목만 푼다. 나머지 저장된 제목은 모델이
+                    # 빠뜨렸어도 유지하고, 남은 조건의 안내도 이어진다(박준우 님 리뷰). 가리킨 제목이 저장된 제목과
+                    # 맞지 않으면 대상이 불분명하므로 아무것도 풀지 않는다
+                    fresh = [*[v for v in saved if v not in named], *fresh]
+                    if len(fresh) > TITLE_LIST_MAX:
+                        raise SearchError(502, "AI_UPSTREAM_ERROR")  # 자르지 않는다(아래 병합과 같은 규칙)
             if fresh and key == "scopeNote":
                 held[key] = "episode"
             elif fresh:
@@ -724,15 +840,26 @@ def released_titles(request: RagRequest, filters: dict) -> list[str]:
     ]
 
 
-def strip_titles(semantic: str, titles: list[str]) -> str:
+def strip_titles(semantic: str, titles: list[str], keep: list[str] = ()) -> str:
     """해제한 조건의 제목이 이전 의미 검색 문장에 남아 조건이 되살아나지 않게, 같은 표현만 지운다.
 
-    더 긴 낱말의 일부(예: 제목 "봄"과 "봄날")는 지우지 않는다. 제목 뒤의 조사는 함께 지운다.
+    더 긴 낱말의 일부(예: 제목 "봄"과 "봄날")는 지우지 않는다. 제목 뒤의 조사는 함께 지운다. 남아 있는 조건의 제목
+    (keep)이 해제한 제목을 품으면(남은 "듄: 파트 2"와 푼 "듄") 원문에서 그 긴 제목이 차지한 구간은 지우지 않는다.
     """
-    for title in sorted(set(titles), key=len, reverse=True):
-        pattern = rf"(?<![{HANGUL_WORD}]){re.escape(title)}[{PARTICLES}]*(?![{HANGUL_WORD}])"
-        semantic = re.sub(pattern, " ", semantic)
-    return " ".join(semantic.split())
+    released = sorted({t for t in titles if t}, key=len, reverse=True)
+    if not released:
+        return " ".join(semantic.split())
+    guarded = [t for t in keep if t not in released and any(r in t for r in released)]
+    protected = [(m.start(), m.end()) for title in guarded for m in re.finditer(re.escape(title), semantic)]
+    pattern = re.compile(
+        rf"(?<![{HANGUL_WORD}])(?:{'|'.join(map(re.escape, released))})[{PARTICLES}]*(?![{HANGUL_WORD}])"
+    )
+
+    def drop(match: re.Match) -> str:
+        inside = any(start < match.end() and match.start() < end for start, end in protected)
+        return match.group(0) if inside else " "
+
+    return " ".join(pattern.sub(drop, semantic).split())
 
 
 def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict, dict, list[dict]]:
@@ -829,7 +956,8 @@ async def interpret(
     if intent in ("recommend", "refine"):
         filters = hold_unsupported(request, filters)
     released = released_titles(request, filters)
-    semantic = strip_titles(semantic, released)
+    kept_titles = [title for key in ("referenceTitles", "excludeTitles", "people") for title in filters.get(key, [])]
+    semantic = strip_titles(semantic, released, kept_titles)
     if "EPISODE_TARGET_UNSUPPORTED" in released_types(request) and not new_episode_requested(request):
         semantic = strip_episode(semantic)  # 새로 지정한 회차는 저장 문장에서도 지우지 않는다
     if intent in ("recommend", "refine") and not semantic:
@@ -837,7 +965,7 @@ async def interpret(
         episode_released = "EPISODE_TARGET_UNSUPPORTED" in released_types(request)
         fallback = ""
         if previous and (released or episode_released):
-            fallback = strip_titles(previous.semanticQuery, released)
+            fallback = strip_titles(previous.semanticQuery, released, kept_titles)
             fallback = strip_episode(fallback) if episode_released else fallback
         semantic = fallback or (DEFAULT_SEMANTIC if (released or episode_released) else request.query or "")
     filters, effective, sources, ignored = combine(request, intent, filters)

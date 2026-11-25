@@ -1,7 +1,8 @@
 import asyncio
 import re
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import uuid4
@@ -13,13 +14,35 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 from starlette.responses import Response
 
-from app import mock
+from app import mock, readiness
 from app.config import Settings, get_settings
 from app.errors import MESSAGES, SearchError
 from app.pipeline import run
 from app.schemas import ErrorEnvelope, RagRequest, RagResponse
 
-app = FastAPI(title="Ureka Recommend", version="0.3.0")
+
+@asynccontextmanager
+async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+    """실제 모드에서 검색 스위치가 켜져 있으면 준비 점검 태스크를 하나만 띄운다(app/readiness.py)."""
+    settings = get_settings()
+    for name in (
+        "search_probe",
+        "mapping_rules",
+    ):  # 같은 앱 객체를 다시 시작해도 이전 성공·매핑 스냅샷을 이어받지 않는다
+        if hasattr(application.state, name):
+            delattr(application.state, name)
+    task = None
+    if not settings.mock_mode and settings.search_enabled:
+        task = asyncio.create_task(readiness.monitor(application, settings))
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+app = FastAPI(title="Ureka Recommend", version="0.3.0", lifespan=lifespan)
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 
 
@@ -76,10 +99,12 @@ async def healthz() -> dict:
 
 
 @app.get("/readyz")
-async def readyz(settings: SettingsDep) -> JSONResponse:
-    # rag-v1 실제 모드(해석·생성·확장 검색)는 아직 없으므로 real은 준비되지 않은 상태로 보고한다.
-    # mock 모드도 모의 작품 ID 설정이 계약에 맞을 때만 준비됨으로 본다(추천 응답이 503이 되는 설정을 미리 드러냄).
-    ready = settings.mock_mode and mock.config_valid(settings)
+async def readyz(request: Request, settings: SettingsDep) -> JSONResponse:
+    # 모의 모드: 모의 작품 ID 설정이 계약에 맞을 때만 준비됨(추천 응답이 503이 되는 설정을 미리 드러냄).
+    # 실제 모드: 검색 스위치가 켜져 있고 설정이 맞고 백그라운드 점검(v2 검색 함수 최소 호출)이
+    # 최근에 성공했을 때만 준비됨.
+    # 요청마다 DB를 부르지 않고 캐시된 점검 결과만 읽는다(app/readiness.py).
+    ready = mock.config_valid(settings) if settings.mock_mode else readiness.ready(request.app, settings)
     return JSONResponse(
         {"status": "ok" if ready else "not_ready", "mode": "mock" if settings.mock_mode else "real"},
         status_code=200 if ready else 503,
