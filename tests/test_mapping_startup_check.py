@@ -209,3 +209,14 @@ def test_per_request_limits_are_not_applied_to_the_whole_catalog(tmp_path):
         rules["genres"][uuid_of(2000 + i)] = {**template, "selectedOptionId": uuid_of(2000 + i), "anyGenreIds": [i + 1]}
     loaded = load(rules, tmp_path)
     assert len(loaded["genres"]) == 104 and len(loaded["activeOttProviderIds"]) == 101
+
+
+def test_one_option_id_written_in_two_spellings_within_a_group_fails_at_startup(tmp_path):
+    # 두 장르를 함께 고르면 같은 선택지가 표기만 달리 두 번 들어가 요청 검증에서 503이 된다
+    rules = copy.deepcopy(BASE)
+    first, second = GENRES[0], GENRES[1]
+    rules["genres"][first]["selectedOptionId"] = "0000abcd-0000-7000-8000-000000000111"
+    rules["genres"][second]["selectedOptionId"] = "0000abcd-0000-7000-8000-000000000111"
+    load(rules, tmp_path)  # 같은 표기는 요청에서 하나로 합쳐지므로 받는다(대조군)
+    rules["genres"][second]["selectedOptionId"] = "0000ABCD-0000-7000-8000-000000000111"
+    rejected(rules, tmp_path)

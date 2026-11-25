@@ -341,6 +341,11 @@ def canonical(values: object) -> bool:
     return isinstance(values, list)
 
 
+def one_spelling(values: set[str]) -> bool:
+    """대소문자만 다른 같은 UUID가 섞여 있지 않은지."""
+    return len({x.lower() for x in values}) == len(values)
+
+
 def validate_mapping(rules: dict) -> None:
     """시작할 때 매핑의 장르 전체와 OTT 목록을 실제 요청과 같은 방식으로 검사한다(`load_rules`가 부른다).
 
@@ -349,7 +354,7 @@ def validate_mapping(rules: dict) -> None:
     - 장르마다 정해진 필드와 형식(`genre_entry_valid`)을 지키고, 그 장르 하나만 고른 요청의 필수 그룹이 v2 입력 계약에
       맞아야 한다. 개수 상한(선택지 100개 등)은 요청 하나의 제한이라 파일 전체에 적용하지 않는다.
     - 같은 그룹의 선택지끼리 매체·필수 장르가 같아야 함께 고를 수 있고(`build_groups`가 확인), 같은 그룹 ID를 대소문자만
-      다르게 쓰면 한 그룹이 둘로 조립되므로 거절한다.
+      다르게 쓰면 한 그룹이 둘로 조립되므로 거절한다. 그룹 안에서 같은 선택지 ID를 대소문자만 다르게 써도 거절한다.
     """
     genres = rules["genres"]
     if not canonical(list(genres)) or not all(genre_entry_valid(e) for e in genres.values()):
@@ -357,9 +362,13 @@ def validate_mapping(rules: dict) -> None:
     if not all(group_valid(group) for identity in genres for group in build_groups([identity], rules)):
         raise violation("MAPPING_GENRE_ENTRY")
     build_groups(list(genres), rules)  # 같은 그룹끼리 합칠 수 없으면 GENRE_MAPPING으로 끝난다
-    spellings = {entry["groupOptionId"] for entry in genres.values()}
-    if len({x.lower() for x in spellings}) != len(spellings):
+    if not one_spelling({entry["groupOptionId"] for entry in genres.values()}):
         raise violation("MAPPING_GENRE_ENTRY")
+    selected: dict[str, set[str]] = {}
+    for entry in genres.values():
+        selected.setdefault(entry["groupOptionId"], set()).add(entry["selectedOptionId"])
+    if not all(one_spelling(spellings) for spellings in selected.values()):
+        raise violation("MAPPING_GENRE_ENTRY")  # 함께 고르면 같은 선택지가 두 번 들어가 요청 검증(GROUP_VALUE)에 걸린다
     if not canonical(rules["activeOttProviderIds"]):
         raise violation("MAPPING_OTT_IDS")
 
