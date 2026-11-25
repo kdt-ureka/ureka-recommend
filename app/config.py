@@ -30,6 +30,11 @@ class Settings(BaseSettings):
     # 미지원 조건 안내(CONDITION_NOTICE) 응답 생성. 꺼 두고 병합한다(공통 스키마 5.1절 적용 순서):
     # 모든 recommend 인스턴스가 previousConditionNoticeCode를 받고 chat의 전송과 복원 시험을 확인한 뒤 켠다.
     condition_notice_enabled: bool = False
+    # 상한 초과 안내(CONDITION_LIMIT_EXCEEDED)를 previousChangeNotApplied가 없는 요청에서 새로 만들지(이슈 #56).
+    # 꺼져 있으면 그런 요청의 상한 초과는 지금처럼 검색 전 502다(5.1절 롤백 1단계). previousChangeNotApplied가 있는
+    # 요청(이미 안내를 받은 대화)은 이 스위치와 상관없이 항상 처리한다(롤백 2단계). 적용 순서: 모든 recommend가
+    # 새 필드를 받고 chat 전송·복원 시험을 확인한 뒤 켠다.
+    condition_limit_notice_enabled: bool = False
     # 실제 모드의 추천·장르 추천 검색(content v2 검색 → 선택 → 이유)을 켠다(이슈 #50). 꺼 두고 병합한다.
     # 꺼져 있으면 기존처럼 503이다. 미지원 조건 검사는 이 스위치와 상관없이 항상 검색보다 앞에 둔다(켜져 있어도
     # 미지원 조건이 남은 요청은 검색하지 않는다). 환경 설정이라 바꾸면 재시작해야 반영된다.

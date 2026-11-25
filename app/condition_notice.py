@@ -16,6 +16,11 @@ Code = Literal[
 ]
 # 우선순위 순서다: 특정 회차 > 기준 작품 > 제목 제외 > TV 시간 조건(5.1절)
 PRIORITY: tuple[str, ...] = get_args(Code)
+# 상한 초과·대상 불명 안내(5.1절). 미지원 조건이 아니므로 요청의 previousConditionNoticeCode에는 넣지 않는다.
+# 이번 변경을 적용하지 않으므로 응답 해석은 요청의 previousInterpretation과 같다.
+LIMIT_EXCEEDED = "CONDITION_LIMIT_EXCEEDED"
+TARGET_UNSPECIFIED = "CONDITION_TARGET_UNSPECIFIED"
+CHANGE_CODES: tuple[str, ...] = (LIMIT_EXCEEDED, TARGET_UNSPECIFIED)
 
 
 def _view(interpretation: BaseModel | dict) -> tuple[dict, dict]:

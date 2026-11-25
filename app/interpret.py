@@ -14,11 +14,11 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
-from app import conditions, genres
+from app import condition_notice, conditions, genres
 from app.config import Settings
-from app.errors import SearchError
+from app.errors import LimitExceeded, SearchError
 from app.genai import generate_json
-from app.schemas import Interpretation, PublicConditions, RagRequest
+from app.schemas import INTERPRETATION_MAX_BYTES, Interpretation, PublicConditions, RagRequest
 
 PROMPT_VERSION = "interp-v3.2.1"
 PROMPT = (Path(__file__).parent / "prompts" / f"{PROMPT_VERSION}.txt").read_text(encoding="utf-8")
@@ -93,6 +93,9 @@ class Interpreted:
     clarify_question: str
     ignored: list[dict]
     metrics: dict | None  # 해석(Gemini)을 하지 않은 요청(장르 추천)은 None. 응답에 interpret 기록을 남기지 않는다
+    # 이번 변경을 적용하지 않고 끝내는 안내(CONDITION_LIMIT_EXCEEDED·CONDITION_TARGET_UNSPECIFIED).
+    # 이때 interpretation은 요청의 previousInterpretation 그대로다(5.1절)
+    change_code: str | None = None
 
 
 def screen_text(selected: dict, labels: dict[str, dict[str, str]]) -> str:
@@ -187,9 +190,8 @@ def user_input(request: RagRequest, labels: dict[str, dict[str, str]]) -> str:
 
 
 def _within_limit(values: list) -> list:
-    """상한(100개)을 넘은 목록을 자르면 사용자가 말한 값 일부가 알림 없이 사라진다. 검색 전에 오류로 끝낸다."""
-    if len(values) > TITLE_LIST_MAX:
-        raise SearchError(502, "AI_UPSTREAM_ERROR")
+    """목록을 자르지 않는다. 상한(각 100개·해석 32,768바이트)은 정리·중복 제거·해제·병합·정책 적용을 모두 마친
+    최종 조건에서 한 번만 잰다(공통 스키마 5.1절 처리 순서 ③, `exceeds_limits`). 중간 목록이 길어도 끝내지 않는다."""
     return values
 
 
@@ -275,10 +277,22 @@ def clean(raw: dict, zero_ok: frozenset[str] = frozenset()) -> tuple[str, dict, 
     if source.get("rating_max") in RATINGS:
         filters["ratingMax"] = source["rating_max"]
     countries = _within_limit(
-        [x.upper() for x in _names(source.get("country"), limit=False) if len(x) == 2 and x.isascii() and x.isalpha()]
+        list(
+            dict.fromkeys(
+                x.upper()
+                for x in _names(source.get("country"), limit=False)
+                if len(x) == 2 and x.isascii() and x.isalpha()
+            )
+        )
     )
     languages = _within_limit(
-        [x.lower() for x in _names(source.get("lang"), limit=False) if len(x) == 2 and x.isascii() and x.isalpha()]
+        list(
+            dict.fromkeys(
+                x.lower()
+                for x in _names(source.get("lang"), limit=False)
+                if len(x) == 2 and x.isascii() and x.isalpha()
+            )
+        )
     )
     if countries:
         filters["countries"] = list(dict.fromkeys(countries))
@@ -302,6 +316,39 @@ def clean(raw: dict, zero_ok: frozenset[str] = frozenset()) -> tuple[str, dict, 
     question = raw.get("clarify_question")
     question = question.strip() if isinstance(question, str) else ""
     return intent, filters, semantic, question
+
+
+def exceeds_limits(interpretation: dict) -> bool:
+    """해석의 목록이 100개를 넘거나 해석 전체(compact UTF-8 JSON)가 32,768바이트를 넘는가(공통 스키마 3절·5.1절)."""
+    lists = [*interpretation.get("filters", {}).values(), *interpretation.get("effectiveConditions", {}).values()]
+    try:
+        size = len(json.dumps(interpretation, ensure_ascii=False, separators=(",", ":")).encode())
+    except UnicodeEncodeError:
+        return False  # 바이트 수를 잴 수 없는 값은 상한 문제가 아니다. 기존 모델 오류(502)로 끝낸다
+    return any(isinstance(v, list) and len(v) > TITLE_LIST_MAX for v in lists) or size > INTERPRETATION_MAX_BYTES
+
+
+def only_limits_fail(interpretation: dict) -> bool:
+    """해석 검증 실패가 상한 때문뿐인가. 목록을 100개로 줄인 사본이 통과하거나 크기 검사에서만 실패해야 한다.
+
+    상한과 별개인 오류(뒤집힌 범위, 맞지 않는 출처 등)가 함께 있으면 상한 안내로 바꾸지 않고 기존 502로 끝낸다
+    (5.1절: 상한과 무관한 해석 검증 오류는 기존 분기). 사본은 판정에만 쓰고 응답에 쓰지 않는다(값을 자르지 않는다).
+    """
+    trimmed = {
+        **interpretation,
+        **{
+            group: {
+                key: value[:TITLE_LIST_MAX] if isinstance(value, list) else value
+                for key, value in interpretation.get(group, {}).items()
+            }
+            for group in ("filters", "effectiveConditions")
+        },
+    }
+    try:
+        Interpretation.model_validate(trimmed)
+    except ValueError as error:
+        return "Interpretation too large" in str(error)
+    return True
 
 
 def zero_runtime_keys(request: RagRequest) -> frozenset[str]:
@@ -470,6 +517,11 @@ def release_plan(request: RagRequest) -> tuple[str, set[str], bool]:
     """
     query = unicodedata.normalize("NFKC", request.query or "").strip()
     code = request.previousConditionNoticeCode
+    if request.previousChangeNotApplied and not restarts(request):
+        # 상한 초과·대상 불명 안내 뒤: 대상이 불분명하면 해석 단계가 이미 대상 불명 안내로 끝냈다. 여기 오는 요청은
+        # 대상을 직접 말한 해제(그 종류만 푼다)이거나 해제 없는 조건 추가(모두 유지)다(5.1절)
+        kinds, people = named_targets(query)
+        return ("named", kinds, people) if kinds or people else ("hold", set(), False)
     if code is None or restarts(request):
         return "model", set(), False
     if CONTINUATION.fullmatch(query):
@@ -482,6 +534,58 @@ def release_plan(request: RagRequest) -> tuple[str, set[str], bool]:
         mode = "type" if demonstrative and kinds == {code} and not people else "named"
         return mode, kinds, people  # "시간 제한은 유지하고 제목 제외만 빼줘"도 동사가 받는 제목 제외만 푼다
     return "hold", set(), False
+
+
+# "그 조건 없이 코미디로": 지시어가 받는 "없이"도 해제로 본다(이 판정에서만. 일반 "없이"는 새 조건일 수 있다)
+DEMONSTRATIVE_WITHOUT = re.compile(r"(?:그|해당|이|저)\s*(?:조건|제한|제외|것|거|건)\s*(?:은|는|을|를|도|만)?\s*없이")
+
+
+def target_unspecified(request: RagRequest) -> bool:
+    """상한 초과·대상 불명 안내 뒤의 요청이 짧은 동의이거나, 해제를 말했지만 대상을 특정하지 않았는가(5.1절).
+
+    부정되지 않은 해제 동사마다 받는 대상을 찾는다. 대상으로 인정하는 것은 두 가지뿐이다:
+    이전 해석에 실제로 남아 있는 미지원 조건 종류("제목 제외는 빼줘"), 그리고 장르 이름·저장된 인물 이름
+    ("코미디는 빼고", "배우 가는 빼줘"). 대상이 없는 동사가 하나라도 있거나, 지시어가 대상이거나, 제목 제외·기준 작품을
+    풀 때 가리킨 제목이 저장된 제목과 맞지 않으면 불명이다. 부정은 그 동사에만 적용한다.
+    시간·연도·국가·장르 전체·인물 전체처럼 지원 조건을 이름으로 푸는 말은 아직 대상으로 인정하지 않아 불명이다
+    (조건을 바꾸지 않는 쪽. 문장 해석을 모델에 맡기는 방식은 #53에서 평가한다). 길이 상한을 넘는 문장은 대상 판정을
+    하지 않으므로(`_release_matches`) 해제 동사가 있으면 모두 대상 없는 동사가 되어 불명이다.
+    해제 없이 조건만 더하면 아니다.
+    """
+    query = unicodedata.normalize("NFKC", request.query or "").strip()
+    if restarts(request):
+        return False
+    if CONTINUATION.fullmatch(query) or DEMONSTRATIVE_WITHOUT.search(query):
+        return True
+    verbs = [m.start() for m in RELEASE_STRICT.finditer(query) if not NEGATED_RELEASE.match(query, m.start())]
+    if not verbs:
+        return False
+    if any(True for _ in _release_matches(DEMONSTRATIVE_TARGET, query)):
+        return True
+    previous = request.previousInterpretation
+    saved = previous.filters.model_dump(exclude_unset=True) if previous else {}
+    # TV 시간 해제도 지원 조건 해제와 같이 아직 대상으로 인정하지 않는다(검색 문장에 시간 표현이 남는 문제를 피한다)
+    present = set(condition_notice.unsupported_codes(previous)) - {"TV_RUNTIME_UNSUPPORTED"} if previous else set()
+    bound: set[int] = set()
+    for match in _release_matches(RELEASE_TARGET, query):
+        objs = match.group("objs")
+        found = {kind for kind, pattern in TYPE_WORDS.items() if pattern.search(objs)}
+        if not EXCLUDE_CONDITION.search(objs):
+            found.discard("EXCLUDE_TITLE_UNSUPPORTED")  # "제목은 빼고"의 제목은 제외 조건이 아니다
+        # 한 동사가 받는 대상이 모두 인정 대상이어야 한다("배우 조건과 시간 제한을 둘 다 빼고"는 일부만 인정해도 불명)
+        if found and found <= present and not PEOPLE_WORDS.search(objs):
+            bound.add(match.start("verb"))
+    for kind, key in (
+        ("EXCLUDE_TITLE_UNSUPPORTED", "excludeTitles"),
+        ("REFERENCE_TITLE_UNSUPPORTED", "referenceTitles"),
+    ):
+        if kind in present and kind in named_targets(query)[0]:
+            named, whole = title_release(query, saved.get(key, []), kind)
+            if not named and not whole:
+                return True  # 저장되지 않은 제목을 가리켰다
+    for name in (*genres.COMMON_GENRES, *saved.get("people", [])):
+        bound |= _release_verbs(query, name)
+    return any(verb not in bound for verb in verbs)
 
 
 def follow_up_mode(request: RagRequest) -> str:
@@ -529,11 +633,25 @@ _AFTER_NAME = (
 
 def _release_starts(query: str, name: str) -> set[int]:
     """문장에서 이 이름을 풀겠다고 말한 자리(이름이 시작하는 위치)들. 없으면 빈 집합(조건은 유지한다)."""
+    if not name or name not in query:
+        return set()  # 문장에 없는 이름은 정규식을 만들지 않는다(긴 이름 목록에서도 비용이 작다)
     # 이름이 더 긴 이름의 일부면("윤가람"의 "가람") 그 이름을 푼 것이 아니다.
     # 띄어 쓰지 않은 직함("배우윤가람")은 허용한다
     start = rf"(?:(?<![{HANGUL_WORD}])|(?<=배우)|(?<=감독)|(?<=출연))"
     return {
         match.start()
+        for match in re.finditer(start + re.escape(name) + _AFTER_NAME, query)
+        if not NEGATED_RELEASE.match(query, match.start("verb"))
+    }
+
+
+def _release_verbs(query: str, name: str) -> set[int]:
+    """이 이름을 풀겠다는 해제 동사의 위치들(`_release_starts`와 같은 규칙)."""
+    if not name or name not in query:
+        return set()  # 문장에 없는 이름은 정규식을 만들지 않는다(긴 이름 목록에서도 비용이 작다)
+    start = rf"(?:(?<![{HANGUL_WORD}])|(?<=배우)|(?<=감독)|(?<=출연))"
+    return {
+        match.start("verb")
         for match in re.finditer(start + re.escape(name) + _AFTER_NAME, query)
         if not NEGATED_RELEASE.match(query, match.start("verb"))
     }
@@ -625,7 +743,7 @@ def title_release(query: str, titles: list[str], kind: str) -> tuple[set[str], b
     spots = [
         (found.start(), found.end(), title)
         for title in dict.fromkeys(titles)
-        if title
+        if title and unicodedata.normalize("NFKC", title) in query
         for found in re.finditer(rf"(?<![{HANGUL_WORD}]){re.escape(unicodedata.normalize('NFKC', title))}", query)
     ]
     named: set[str] = set()
@@ -712,6 +830,44 @@ def restore_dropped(request: RagRequest, before: dict, held: dict, people_releas
         held.pop("people", None)
 
 
+SUPPORTED_LIST_KEYS = ("countries", "languages")
+
+
+def _keep_supported(request: RagRequest, before: dict, effective: dict, held: dict, released: set[str]) -> None:
+    """상한 초과·대상 불명 안내 뒤(previousChangeNotApplied)에는 지원 조건을 모두 보존한다(5.1절).
+
+    모델이 빠뜨린 값은 되돌리고, 국가·언어 목록은 원소 단위로 합친다(모델이 일부만 내도 나머지를 잃지 않는다).
+    시간 경계는 filters와 effectiveConditions 어느 쪽에 있었어도 되돌린다(TV 시간을 풀었으면 아래 TV 처리가 맡는다).
+    이 요청에서 지원 조건을 이름으로 풀겠다는 말은 대상 불명 안내로 끝나 여기까지 오지 않는다(`target_unspecified`).
+    장르·인물 이름 해제와 미지원 조건 종류는 hold_unsupported·restore_dropped가 앞에서 처리했다.
+    """
+    for key in SUPPORTED_LIST_KEYS:
+        if before.get(key):
+            held[key] = list(dict.fromkeys([*before[key], *held.get(key, [])]))
+    if "TV_RUNTIME_UNSUPPORTED" not in released:
+        # 화면 선택·최종 수정의 시간은 이전 값보다 앞선다(공통 스키마 3절). 모델이 시간을 빠뜨려도 그 값을 쓴다
+        # (combine은 시간을 모델 출력 기준으로 합친다). 최종 수정은 combine이 마지막에 다시 덮는다
+        chosen = {
+            **request.conditions.model_dump(exclude_unset=True),
+            **request.finalOverrides.model_dump(exclude_unset=True),
+        }
+        for camel, public in RUNTIME_PAIRS:
+            if camel in held:
+                continue
+            value = chosen.get(public, before.get(camel, effective.get(public)))
+            if value is not None:
+                held[camel] = value
+    handled = {"scopeNote", "referenceTitles", "excludeTitles", "people", *GENRE_KEYS, "runtimeMin", "runtimeMax"}
+    for key, value in before.items():
+        if key in handled or key in SUPPORTED_LIST_KEYS:
+            continue
+        if key == "media" and "TV_RUNTIME_UNSUPPORTED" in released:
+            continue  # TV 시간을 푼 요청의 매체 처리는 hold_unsupported가 한다
+        # 이미 있던 조건의 값을 모델이 바꿔도(빠뜨린 것이 아니라) 이전 값을 유지한다. 바꾸겠다는 말인지 모델의 변덕인지
+        # 낱말로는 가를 수 없어서 조건을 유지하는 쪽을 택한다(알려진 한계, 문장 해석은 #53에서 평가)
+        held[key] = value
+
+
 def hold_unsupported(request: RagRequest, filters: dict) -> dict:
     """직전 안내를 이어받는 요청의 미지원 조건을 코드가 바로잡는다(공통 스키마 5.1절, `release_plan` 참고).
 
@@ -743,8 +899,6 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
                     # 빠뜨렸어도 유지하고, 남은 조건의 안내도 이어진다(박준우 님 리뷰). 가리킨 제목이 저장된 제목과
                     # 맞지 않으면 대상이 불분명하므로 아무것도 풀지 않는다
                     fresh = [*[v for v in saved if v not in named], *fresh]
-                    if len(fresh) > TITLE_LIST_MAX:
-                        raise SearchError(502, "AI_UPSTREAM_ERROR")  # 자르지 않는다(아래 병합과 같은 규칙)
             if fresh and key == "scopeNote":
                 held[key] = "episode"
             elif fresh:
@@ -757,8 +911,6 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
             # 모델이 목록의 일부만 돌려줘도 저장된 값은 풀겠다는 말이 없으면 유지한다(새로 말한 값은 더한다)
             # 저장된 값을 앞에 둔다. 합친 목록이 상한을 넘으면 자르지 않고 검색 전에 오류로 끝낸다(아래 검증)
             held[key] = list(dict.fromkeys([*before[key], *held[key]]))
-            if len(held[key]) > TITLE_LIST_MAX:
-                raise SearchError(502, "AI_UPSTREAM_ERROR")
     if (
         "REFERENCE_TITLE_UNSUPPORTED" in released
         and isinstance(held.get("excludeTitles"), list)
@@ -775,6 +927,8 @@ def hold_unsupported(request: RagRequest, filters: dict) -> dict:
     # 지원 조건인 인물·장르는 이전에 있던 값이 모델 출력에서 빠졌어도, 문장이 그 값을 가리키며 풀겠다고 하지 않았으면
     # 되돌린다(5.1절: 지원 조건은 기존 규칙대로 유지). 인물 조건 전체를 풀겠다고 하면 모델 출력을 따른다
     restore_dropped(request, before, held, people_released)
+    if request.previousChangeNotApplied:
+        _keep_supported(request, before, effective, held, released)
     times = _tv_times(before, effective)
     if _had_tv_time(before, effective):
         if "TV_RUNTIME_UNSUPPORTED" in released:
@@ -828,7 +982,7 @@ def strip_episode(semantic: str) -> str:
 def released_titles(request: RagRequest, filters: dict) -> list[str]:
     """직전 안내를 받은 뒤 이번 해석에서 기준 작품·제외 작품 어느 쪽에도 남지 않은 제목(해제된 조건)."""
     previous = request.previousInterpretation
-    if request.previousConditionNoticeCode is None or previous is None:
+    if (request.previousConditionNoticeCode is None and not request.previousChangeNotApplied) or previous is None:
         return []
     data = previous.filters.model_dump(exclude_unset=True)
     kept = {title for key in ("referenceTitles", "excludeTitles", "people") for title in filters.get(key, [])}
@@ -903,7 +1057,7 @@ def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict
     # (모델은 규칙 13에 따라 시간을 비워 낸다). 그래야 정책 안내를 붙일 수 있다.
     was_tv = (
         previous_filters.get("media") == "tv"
-        and request.previousConditionNoticeCode is not None
+        and (request.previousConditionNoticeCode is not None or bool(request.previousChangeNotApplied))
         and "TV_RUNTIME_UNSUPPORTED" not in released_types(request)
     )
     for key, value in filters.items():
@@ -936,7 +1090,49 @@ async def interpret(
     app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime
 ) -> Interpreted:
     raw, metrics = await generate_json(app, settings, SYSTEM, user_input(request, labels), RESPONSE_SCHEMA, deadline)
+    track = {"intent": None}  # 상한을 잰 시점의 최종 intent(되묻기를 refine으로 바꾼 뒤 값)
+    try:
+        return _interpreted(request, raw, metrics, track)
+    except LimitExceeded:
+        if _limit_notice_allowed(settings, request, track["intent"]):
+            return _change_notice(request, metrics, condition_notice.LIMIT_EXCEEDED)
+        raise  # 그 밖의 상한 초과는 값을 자르거나 검색하지 않고 검색 전 502(5.1절)
+
+
+def _limit_notice_allowed(settings: Settings, request: RagRequest, intent: object) -> bool:
+    """상한 초과를 안내로 끝낼 수 있는가: 유효한 recommend/refine 이전 해석이 있는 CHAT이고 최종 intent도 그렇다.
+
+    previousChangeNotApplied가 없는 요청(이 흐름에 처음 들어오는 경로)은 스위치가 켜져 있을 때만 새 안내를 만든다.
+    필드가 있는 요청은 이미 안내를 받은 대화라 스위치와 상관없이 처리한다(5.1절 롤백 순서 1·2단계).
+    """
+    previous = request.previousInterpretation
+    return (
+        request.requestKind == "CHAT"
+        and previous is not None
+        and previous.intent in ("recommend", "refine")
+        and intent in ("recommend", "refine")
+        and (settings.condition_limit_notice_enabled or bool(request.previousChangeNotApplied))
+    )
+
+
+def _change_notice(request: RagRequest, metrics: dict | None, code: str) -> Interpreted:
+    """이번 변경을 적용하지 않는 안내. 해석은 요청의 이전 해석 그대로다(누락과 빈 배열을 구분해 보존)."""
+    previous = request.previousInterpretation
+    assert previous is not None  # 호출하는 쪽이 확인한다
+    return Interpreted(previous.model_dump(exclude_unset=True), "", [], metrics, change_code=code)
+
+
+def _interpreted(request: RagRequest, raw: dict, metrics: dict | None, track: dict) -> Interpreted:
+    # 형식·필드 검증(502)은 여기서 먼저 끝난다. 목록 길이는 세지 않는다(상한은 최종 조건에서 잰다)
     intent, filters, semantic, question = clean(raw, zero_runtime_keys(request))
+    track["intent"] = intent
+    if (
+        request.previousChangeNotApplied
+        and intent in ("recommend", "refine", "clarify")
+        and target_unspecified(request)
+    ):
+        # 짧은 동의·대상 불명 해제: 새 조건을 적용하지 않고 상한도 검사하지 않는다. 되묻기여도 이 안내가 먼저다
+        return _change_notice(request, metrics, condition_notice.TARGET_UNSPECIFIED)
     previous = request.previousInterpretation
     if (
         request.previousConditionNoticeCode is not None
@@ -953,6 +1149,7 @@ async def interpret(
             {**saved, **filters},  # 모델이 뽑은 현재 조건이 우선
             previous.semanticQuery,
         )
+    track["intent"] = intent
     if intent in ("recommend", "refine"):
         filters = hold_unsupported(request, filters)
     released = released_titles(request, filters)
@@ -980,6 +1177,8 @@ async def interpret(
     try:
         Interpretation.model_validate(interpretation)
     except ValueError:
-        # 저장된 값과 새 값을 합쳐 해석 전체 크기 상한 등을 넘었다. 새 값을 버리고 이어가지 않고 검색 전에 오류로 끝낸다
+        if exceeds_limits(interpretation) and only_limits_fail(interpretation):
+            # 저장된 값과 새 값을 합쳐 목록·해석 크기 상한을 넘었다. 새 값을 버리고 이어가지 않는다
+            raise LimitExceeded() from None
         raise SearchError(502, "AI_UPSTREAM_ERROR") from None
     return Interpreted(interpretation, question, ignored, metrics)

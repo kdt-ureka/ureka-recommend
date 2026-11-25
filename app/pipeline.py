@@ -24,6 +24,23 @@ def checked(response: dict, deadline: datetime) -> dict:
     return response
 
 
+def checked_change_notice(response: dict, request: RagRequest, deadline: datetime) -> dict:
+    """상한 초과·대상 불명 안내를 요청과 대조한다(5.1절). 어긋나면 내보내지 않고 503.
+
+    해석은 요청의 previousInterpretation과 같아야 한다(필드 순서는 무관하고 누락과 명시한 빈 배열은 구분한다).
+    대상 불명 안내는 previousChangeNotApplied가 있는 요청에만 나간다.
+    """
+    previous = request.previousInterpretation
+    code = response["messageCode"]
+    if (
+        previous is None
+        or response["interpretation"] != previous.model_dump(exclude_unset=True)
+        or (code == condition_notice.TARGET_UNSPECIFIED and not request.previousChangeNotApplied)
+    ):
+        raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+    return checked(response, deadline)
+
+
 def condition_notice_response(settings: Settings, result: Interpreted, code: str) -> dict:
     """지원하지 않는 조건이 남아 검색 없이 안내로 끝나는 분기(공통 스키마 5.1절).
 
@@ -113,6 +130,10 @@ async def run(app: FastAPI, settings: Settings, request: RagRequest, deadline: d
         )
     labels = await catalog.labels(app, settings, deadline)
     result = await interpret(app, settings, request, labels, deadline)
+    if result.change_code is not None:
+        # 상한 초과·대상 불명: 이번 변경을 적용하지 않고 검색 없이 안내로 끝낸다. 네 미지원 조건 안내보다 앞선다
+        response = condition_notice_response(settings, result, result.change_code)
+        return checked_change_notice(response, request, deadline)
     if result.interpretation["intent"] in ("recommend", "refine"):
         # 최종 조건에 미지원 조건이 남았으면 검색하지 않고 안내로 끝낸다. 스위치가 꺼져 있으면 안내를 만들지 않는다.
         # 이 검사는 검색 스위치와 상관없이 항상 검색보다 앞이다(조건을 임의로 빼고 검색하지 않는다).
