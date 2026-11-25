@@ -93,7 +93,7 @@ chat의 모의 content는 유지하고 추천 요청만 **실제 recommend 컨�
 | GENERATION_MODEL | 해석·생성 모델, 기본 gemini-3.1-flash-lite |
 | CONTENT_BASE_URL | 화면 선택지 이름을 받을 content 주소(API-CONTENT-001). 실제 모드 필수 |
 | PG_DSN | content_db 검색 전용 계정의 DSN, SecretStr 처리. 검색 함수 `rag.search_contents_v1` 실행 권한만 가진 전용 계정만 넣고, 앱 공용 계정이나 표 조회·쓰기 권한이 있는 계정은 쓰지 않습니다 |
-| MAPPING_FILE | 아래 형식의 실제 검증된 매핑 JSON 경로 |
+| MAPPING_FILE | 아래 형식의 실제 검증된 매핑 JSON 경로. 이미지에 `app/mappings/genre-map-v1.json`(content V16 스냅샷 `genre-map-v1`의 장르 3개, V4의 시대 5개)이 들어 있어 서버는 `/app/app/mappings/genre-map-v1.json`을 쓸 수 있다(배포 차트가 파일을 마운트하지 못하므로). 매핑을 바꾸면 이미지를 새로 만든다 |
 | EMBEDDING_MODEL | 현재 gemini-embedding-001만 지원 |
 | VECTOR_SCHEMA | pgvector 타입 설치 위치, 기본 catalog |
 | MAX_ATTEMPTS | 외부 AI(임베딩·해석) 호출 최초 포함1~4회, 기본3 |
