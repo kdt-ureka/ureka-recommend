@@ -10,7 +10,16 @@ from datetime import datetime
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from app import condition_notice
 
@@ -171,6 +180,9 @@ class RagRequest(BaseModel):
     # 생략은 허용하고 명시 null은 허용하지 않는다.
     # 생략하면 기본값(null)이 들어가지만 명시 null은 타입 검사에서 거절한다(OpenAPI에도 null을 싣지 않는다).
     previousConditionNoticeCode: condition_notice.Code = None  # type: ignore[assignment]
+    # 선택 필드: 직전 완료 응답이 상한 초과·대상 불명 안내였고 그 앞의 적용된 해석을 복원했을 때만 chat이 보내는
+    # JSON true(공통 스키마 2절, 5.1절). 생략은 허용하고 명시 null·false·1·"true"는 거절한다(StrictBool + kind_rules).
+    previousChangeNotApplied: StrictBool = None  # type: ignore[assignment]
     excludedContentIds: list[str] = Field(max_length=EXCLUSION_MAX)
     # 선택 필드(docs#55): 시청 이력으로 조건부 제외할 작품. 생략하면 빈 배열이다.
     watchedContentIds: list[str] = Field(default_factory=list, max_length=EXCLUSION_MAX)
@@ -200,6 +212,8 @@ class RagRequest(BaseModel):
     def kind_rules(self) -> Self:
         if "previousConditionNoticeCode" in self.model_fields_set:
             self._check_notice_code()
+        if "previousChangeNotApplied" in self.model_fields_set:
+            self._check_change_flag()
         # 두 목록을 합친 수(중복 제거)가 상한을 넘으면 자르지 않고 거절한다. 해석 뒤 최종 값이 false가 될
         # 요청도 거절하는 한계는 계약에서 의도적으로 수용했다(docs#55).
         if len(set(self.excludedContentIds) | set(self.watchedContentIds)) > EXCLUSION_MAX:
@@ -216,6 +230,18 @@ class RagRequest(BaseModel):
                 raise ValueError("CHAT needs a query")
             self.query = unicodedata.normalize("NFC", self.query).strip()
         return self
+
+    def _check_change_flag(self) -> None:
+        """true만, 유효한 recommend/refine 이전 해석이 있는 CHAT에서만, 안내 코드와 함께 오지 않을 때만."""
+        previous = self.previousInterpretation
+        if (
+            self.previousChangeNotApplied is not True
+            or self.requestKind == "GENRE"
+            or previous is None
+            or previous.intent not in {"recommend", "refine"}
+            or "previousConditionNoticeCode" in self.model_fields_set
+        ):
+            raise ValueError("Invalid previousChangeNotApplied")
 
     def _check_notice_code(self) -> None:
         """코드가 있으면 저장된 이전 해석과 맞아야 한다. 해석만으로 안내 여부를 추정하지는 않는다."""
@@ -278,7 +304,18 @@ class RagResponse(StrictModel):
     responseType: Literal["RECOMMEND", "CLARIFY", "OUT_OF_SCOPE", "CONDITION_NOTICE"]
     recommendations: list[RecommendationItem] | None = Field(max_length=3)
     notice: Nonblank | None
-    messageCode: Literal["M1", "M3", "M5", "TITLE_SEARCH_UNAVAILABLE", condition_notice.Code] | None
+    messageCode: (
+        Literal[
+            "M1",
+            "M3",
+            "M5",
+            "TITLE_SEARCH_UNAVAILABLE",
+            condition_notice.Code,
+            "CONDITION_LIMIT_EXCEEDED",
+            "CONDITION_TARGET_UNSPECIFIED",
+        ]
+        | None
+    )
     aiGenerated: bool
     shortage: bool
     suggestedGenres: list[str] = Field(max_length=100)
@@ -321,6 +358,18 @@ class RagResponse(StrictModel):
             )
         ):
             raise ValueError("Nonsearch response carries search versions")
+        if kind == "CONDITION_NOTICE" and self.messageCode in condition_notice.CHANGE_CODES:
+            # 상한 초과·대상 불명: 이번 변경을 적용하지 않은 안내. 해석이 요청의 이전 해석과 같은지는 요청을 아는
+            # pipeline.checked_change_notice가 따로 확인한다(5.1절: 네 코드의 "최우선 코드" 검사와 별도 분기).
+            if (
+                intent not in {"recommend", "refine"}
+                or self.notice is not None
+                or self.aiGenerated
+                or self.metadata.ignoredConditions
+                or set(self.metadata.execution) != {"interpret"}
+            ):
+                raise ValueError("Invalid change notice")
+            return self
         if kind == "CONDITION_NOTICE":
             # 코드는 최종 조건에서 우선순위로 고른 첫 코드와 같아야 한다. 검색하지 않았으므로 실행한 interpret만 둔다.
             if (

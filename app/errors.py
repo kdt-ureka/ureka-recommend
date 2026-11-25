@@ -9,6 +9,17 @@ class SearchError(Exception):
         super().__init__(code)
 
 
+class LimitExceeded(SearchError):
+    """해석의 목록(각 100개)이나 해석 전체 크기(32,768바이트) 상한을 넘었다(공통 스키마 5.1절).
+
+    기본 처리는 지금과 같은 502이며 값을 자르지 않는다. 유효한 이전 추천·수정 해석이 있는 요청에서는 해석 단계가
+    이 오류를 받아 `CONDITION_LIMIT_EXCEEDED` 안내로 바꿀 수 있다.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(502, "AI_UPSTREAM_ERROR")
+
+
 MESSAGES = {
     "AUTH_UNAUTHORIZED": "로그인이 필요합니다",
     "COMMON_INVALID_INPUT": "입력값을 확인해 주세요",
