@@ -355,7 +355,8 @@ def validate_mapping(rules: dict) -> None:
       맞아야 한다. 개수 상한(선택지 100개 등)은 요청 하나의 제한이라 파일 전체에 적용하지 않는다.
     - 같은 그룹의 선택지끼리 매체·필수 장르가 같아야 함께 고를 수 있고(`build_groups`가 확인), 같은 그룹 ID를 대소문자만
       다르게 쓰면 한 그룹이 둘로 조립되므로 거절한다. 그룹 안에서 같은 선택지 ID를 대소문자만 다르게 써도 거절하고,
-      같은 선택지 ID를 여러 장르가 쓰면 장르 번호(`anyGenreIds`)가 같아야 한다(DB 스냅샷은 선택지마다 하나다).
+      같은 선택지 ID를 여러 장르가 쓰면 그룹(`groupOptionId`)과 장르 번호(`anyGenreIds`)가 같아야 한다
+      (DB 스냅샷은 선택지마다 하나다).
     """
     genres = rules["genres"]
     if not canonical(list(genres)) or not all(genre_entry_valid(e) for e in genres.values()):
@@ -370,6 +371,15 @@ def validate_mapping(rules: dict) -> None:
         selected.setdefault(entry["groupOptionId"], set()).add(entry["selectedOptionId"])
     if not all(one_spelling(spellings) for spellings in selected.values()):
         raise violation("MAPPING_GENRE_ENTRY")  # 함께 고르면 같은 선택지가 두 번 들어가 요청 검증(GROUP_VALUE)에 걸린다
+    group_of: dict[str, str] = {}
+    for entry in genres.values():
+        # DB 스냅샷은 선택지 ID마다 한 줄이라 선택지는 한 그룹에만 속한다.
+        # 다른 그룹에 같은 ID가 있으면 검색이 UNKNOWN_OR_INACTIVE_OPTION으로 거절된다
+        if (
+            group_of.setdefault(entry["selectedOptionId"].lower(), entry["groupOptionId"].lower())
+            != entry["groupOptionId"].lower()
+        ):
+            raise violation("MAPPING_GENRE_ENTRY")
     genres_of: dict[tuple[str, str], set[int]] = {}
     for entry in genres.values():
         key = (entry["groupOptionId"].lower(), entry["selectedOptionId"].lower())

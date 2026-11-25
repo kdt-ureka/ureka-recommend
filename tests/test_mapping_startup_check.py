@@ -231,3 +231,37 @@ def test_the_same_option_id_with_different_genre_numbers_fails_at_startup(tmp_pa
     rejected(rules, tmp_path)
     rules["genres"][second]["anyGenreIds"] = list(rules["genres"][first]["anyGenreIds"])
     load(rules, tmp_path)  # 같은 장르 번호면 받는다(대조군)
+
+
+OTHER_GROUP = "0000beef-0000-7000-8000-000000000001"
+
+
+def test_the_same_option_id_in_two_groups_fails_at_startup_even_with_equal_genre_numbers(tmp_path):
+    # DB 스냅샷은 선택지 ID마다 한 줄이라 한 그룹에만 속한다.
+    # 다른 그룹에 쓰면 검색이 UNKNOWN_OR_INACTIVE_OPTION으로 거절된다
+    rules = copy.deepcopy(BASE)
+    first, second = GENRES[0], GENRES[1]
+    rules["genres"][second]["selectedOptionId"] = rules["genres"][first]["selectedOptionId"]
+    rules["genres"][second]["anyGenreIds"] = list(rules["genres"][first]["anyGenreIds"])
+    load(rules, tmp_path)  # 같은 그룹이면 받는다(대조군)
+    rules["genres"][second]["groupOptionId"] = OTHER_GROUP
+    rejected(rules, tmp_path)
+
+
+def test_the_same_option_id_in_two_groups_fails_even_when_only_the_case_differs(tmp_path):
+    # 번들 선택지 ID는 숫자뿐이라 upper()가 값을 바꾸지 않는다. 영문자가 든 ID로 두 표기가 실제로 달라지게 한다
+    lower = "0000abcd-0000-7000-8000-000000000111"
+    assert lower != lower.upper()
+    rules = copy.deepcopy(BASE)
+    first, second = GENRES[0], GENRES[1]
+    rules["genres"][first]["selectedOptionId"] = lower
+    rules["genres"][second]["selectedOptionId"] = lower.upper()
+    rules["genres"][second]["anyGenreIds"] = list(rules["genres"][first]["anyGenreIds"])
+    rules["genres"][second]["groupOptionId"] = OTHER_GROUP
+    rejected(rules, tmp_path)
+
+
+def test_different_option_ids_in_different_groups_still_load(tmp_path):
+    rules = copy.deepcopy(BASE)
+    rules["genres"][GENRES[1]]["groupOptionId"] = OTHER_GROUP
+    load(rules, tmp_path)
