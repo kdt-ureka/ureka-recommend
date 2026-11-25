@@ -332,20 +332,35 @@ def genre_entry_valid(entry: object) -> bool:
     )
 
 
+def canonical(values: object) -> bool:
+    """요청 스키마(`canonical_ids`)와 같은 표기(하이픈 있는 소문자 UUID, 중복 없음)인지."""
+    try:
+        canonical_ids(values)
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return isinstance(values, list)
+
+
 def validate_mapping(rules: dict) -> None:
     """시작할 때 매핑의 장르 전체와 OTT 목록을 실제 요청과 같은 방식으로 검사한다(`load_rules`가 부른다).
 
     readyz 점검 입력에는 장르가 없어서, 이 검사가 없으면 틀린 장르 항목은 그 장르를 고른 요청에서야 드러난다.
-    장르마다 정해진 필드와 형식(`genre_entry_valid`)을 지켜야 하고, 모든 장르를 한꺼번에 `build_groups`로 묶어
-    만든 필수 그룹이 v2 입력 계약에 맞아야 한다. 같은 그룹의 선택지끼리 매체·필수 장르가 다르면 함께 고른 요청이
-    실패하므로 이것도 여기서 드러난다.
+    - 장르 키·활성 OTT ID는 요청이 그대로 비교하는 값이라 요청 스키마와 같은 소문자 표기여야 한다(대문자면 못 고른다).
+    - 장르마다 정해진 필드와 형식(`genre_entry_valid`)을 지키고, 그 장르 하나만 고른 요청의 필수 그룹이 v2 입력 계약에
+      맞아야 한다. 개수 상한(선택지 100개 등)은 요청 하나의 제한이라 파일 전체에 적용하지 않는다.
+    - 같은 그룹의 선택지끼리 매체·필수 장르가 같아야 함께 고를 수 있고(`build_groups`가 확인), 같은 그룹 ID를 대소문자만
+      다르게 쓰면 한 그룹이 둘로 조립되므로 거절한다.
     """
     genres = rules["genres"]
-    if not valid_uuids(list(genres), len(genres)) or not all(genre_entry_valid(e) for e in genres.values()):
+    if not canonical(list(genres)) or not all(genre_entry_valid(e) for e in genres.values()):
         raise violation("MAPPING_GENRE_ENTRY")
-    if not all(group_valid(group) for group in build_groups(list(genres), rules)):
+    if not all(group_valid(group) for identity in genres for group in build_groups([identity], rules)):
         raise violation("MAPPING_GENRE_ENTRY")
-    if not valid_uuids(rules["activeOttProviderIds"], 100):
+    build_groups(list(genres), rules)  # 같은 그룹끼리 합칠 수 없으면 GENRE_MAPPING으로 끝난다
+    spellings = {entry["groupOptionId"] for entry in genres.values()}
+    if len({x.lower() for x in spellings}) != len(spellings):
+        raise violation("MAPPING_GENRE_ENTRY")
+    if not canonical(rules["activeOttProviderIds"]):
         raise violation("MAPPING_OTT_IDS")
 
 

@@ -150,3 +150,62 @@ def test_readyz_stays_not_ready_and_never_calls_the_database_with_a_broken_unsel
     assert probes == []  # 매핑을 못 읽으면 DB 점검을 하지 않는다
     assert readiness.ready(loop.holder, settings) is False
     assert getattr(loop.holder.state, "mapping_rules", None) is None
+
+
+def uuid_of(number: int) -> str:
+    return f"00000000-0000-7000-8000-{number:012x}"
+
+
+def test_uppercase_genre_keys_and_ott_ids_fail_because_requests_could_never_choose_them(tmp_path):
+    # 요청 스키마는 소문자 UUID만 받고 매핑을 그대로 찾는다. 대문자면 시작은 되지만 그 장르·OTT를 고른 요청이 실패한다
+    lettered = "0000abcd-0000-7000-8000-000000000115"
+    rules = copy.deepcopy(BASE)
+    rules["genres"][lettered] = rules["genres"].pop(UNSELECTED)
+    load(rules, tmp_path)  # 소문자는 받는다(대조군)
+    rules["genres"][lettered.upper()] = rules["genres"].pop(lettered)
+    rejected(rules, tmp_path)
+    rules = copy.deepcopy(BASE)
+    rules["activeOttProviderIds"][0] = "0000abcd-0000-7000-8000-000000000011"
+    load(rules, tmp_path)
+    rules["activeOttProviderIds"][0] = "0000ABCD-0000-7000-8000-000000000011"
+    rejected(rules, tmp_path)
+
+
+LETTERED_GROUP = "0000abcd-0000-7000-8000-000000000101"
+
+
+def lettered_groups() -> dict:
+    rules = copy.deepcopy(BASE)
+    for entry in rules["genres"].values():
+        entry["groupOptionId"] = LETTERED_GROUP
+    return rules
+
+
+def test_one_group_id_written_in_two_spellings_fails_at_startup(tmp_path):
+    # 같은 그룹이 둘로 조립된다(DB는 둘을 같은 UUID로 본다). 매체가 같아도 표기를 하나로 맞춰야 한다
+    rules = lettered_groups()
+    load(rules, tmp_path)  # 표기가 하나면 받는다(대조군)
+    rules["genres"][UNSELECTED]["groupOptionId"] = LETTERED_GROUP.upper()
+    rejected(rules, tmp_path)
+    rules["genres"][UNSELECTED]["mediaTypes"] = ["movie"]
+    rejected(rules, tmp_path)
+
+
+def test_uppercase_group_and_option_ids_written_the_same_way_still_load(tmp_path):
+    # DB로 보내는 그룹·선택지 ID는 UUID로 비교되므로 표기가 일관되면 기존처럼 받는다
+    rules = lettered_groups()
+    for entry in rules["genres"].values():
+        entry["groupOptionId"] = LETTERED_GROUP.upper()
+        entry["selectedOptionId"] = "0000ABCD" + entry["selectedOptionId"][8:]
+    load(rules, tmp_path)
+
+
+def test_per_request_limits_are_not_applied_to_the_whole_catalog(tmp_path):
+    # 정의서 3.3절의 개수 상한(선택지·OTT 100개)은 요청 하나의 제한이다
+    rules = copy.deepcopy(BASE)
+    rules["activeOttProviderIds"] = [uuid_of(1000 + i) for i in range(101)]
+    template = BASE["genres"][UNSELECTED]
+    for i in range(101):
+        rules["genres"][uuid_of(2000 + i)] = {**template, "selectedOptionId": uuid_of(2000 + i), "anyGenreIds": [i + 1]}
+    loaded = load(rules, tmp_path)
+    assert len(loaded["genres"]) == 104 and len(loaded["activeOttProviderIds"]) == 101
