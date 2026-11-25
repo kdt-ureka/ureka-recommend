@@ -48,6 +48,33 @@ def genre_names(genre_id: int) -> frozenset[str]:
     return GENRE_NAMES.get(genre_id, frozenset({f"#{genre_id}"}))
 
 
+def known_genre_names(ids: list[int]) -> set[str]:
+    """필터 하나가 확실히 가리키는 장르 이름. TV 공유 번호(SF·판타지 10765, 액션·모험 10759)는 이름이 둘이다.
+
+    공유 번호는 같은 필터에 이름이 하나뿐인 번호(영화 SF 878)가 함께 있어 어느 이름인지 정해질 때만 그 이름을 넣는다.
+    공유 번호만 있으면(TV만 지정, TV의 '모두 포함') 어느 이름인지 알 수 없어 아무 이름도 넣지 않는다.
+    """
+    single = {name for genre_id in ids if len(genre_names(genre_id)) == 1 for name in genre_names(genre_id)}
+    resolved = {name for genre_id in ids if len(genre_names(genre_id)) > 1 for name in genre_names(genre_id) & single}
+    return single | resolved
+
+
+def inherited_genre(genre_id: int, current_ids: list[int], previous_ids: list[int]) -> bool:
+    """이번 필터의 장르 번호가 이전 같은 종류 필터에서 이어받은 것인가.
+
+    이번·이전 필터가 확실히 가리키는 이름으로 비교한다. 이름을 정할 수 없는 공유 번호는 이어받았다고 보지 않는다
+    (새 명시로 보고 장르 가산점을 끈다). TV에서 SF ↔ 판타지처럼 같은 번호의 다른 이름으로 바꾼 것을 번호로는 구분할
+    수 없어서, 바꿨는데 가산점이 남는 쪽보다 같은 장르인데 가산점이 꺼지는 쪽을 택했다(박준우 님 리뷰). 문장을 읽어
+    판단하는 방식은 #53에서 평가한다.
+    """
+    names = (
+        genre_names(genre_id) & known_genre_names(current_ids)
+        if len(genre_names(genre_id)) > 1
+        else genre_names(genre_id)
+    )
+    return bool(names) and names <= known_genre_names(previous_ids)
+
+
 # ---------------------------------------------------------------- 명시 여부 (검색 v2 정의서 3.2절)
 
 
@@ -57,22 +84,21 @@ def explicit_flags(request: RagRequest, state: dict) -> tuple[bool, bool]:
     해석 결과의 출처 기록만으로는 "이번 문장이 직접 말했는가"를 정확히 알 수 없어 다음 근사를 쓴다.
     - 새 요청(intent=recommend)이면 해석에 나온 장르·연도는 모두 명시다.
     - 이어 묻는 요청(refine)은 이전 해석의 **같은 종류 필터**(하나라도·모두·제외) 안의 같은 장르
-      (이름 기준이라 영화·TV 번호가 달라도 같다)·같은 연도면
+      (이름 기준이라 영화·TV 번호가 달라도 같다. 이름을 정할 수 없는 TV 공유 번호는 새 명시)·같은 연도면
       이어받은 것으로 본다. 결과에서 사라진 조건은 새 명시로 세지 않는다.
     - 화면에서 지금 고른 장르·최종 수정(`effectiveConditions.genreIds`의 출처가 화면 선택·최종 수정)은 명시다.
-    알려진 한계: 이어 묻는 요청에서 같은 값을 다시 말해도 이어받은 것으로 본다. 운영 개방 전에 팀과 규칙을 합의한다.
+    알려진 한계: 이어 묻는 요청에서 같은 값을 다시 말해도 이어받은 것으로 본다. 반대로 TV만 지정했거나 TV의
+    '모두 포함'처럼 SF·판타지(또는 액션·모험)가 공유 번호 하나뿐이면 같은 장르를 이어가도 새 명시로 본다(가산점 꺼짐).
+    문장을 읽어 판단하는 방식은 #53에서 평가하고, 운영 개방 전에 팀과 규칙을 합의한다.
     """
     filters = state["filters"]
     previous = request.previousInterpretation
     inherits = state["intent"] == "refine" and previous is not None and previous.intent in ("recommend", "refine")
     before = previous.filters.model_dump(exclude_unset=True) if inherits else {}
     # 같은 종류(하나라도/모두/제외)의 필터 안에서만 이어받음을 판정한다. 포함↔제외 전환은 새 명시다.
+    # 영화 SF 878 + TV 10765처럼 이름이 정해지면 이름으로 비교한다. SF → 판타지처럼 바꾸면 새 명시다(박준우 님 리뷰)
     genre = any(
-        not (
-            inherits
-            and genre_names(genre_id)
-            & {name for previous_id in before.get(key) or [] for name in genre_names(previous_id)}
-        )
+        not (inherits and inherited_genre(genre_id, filters.get(key) or [], before.get(key) or []))
         for key in GENRE_FILTERS
         for genre_id in filters.get(key) or []
     )

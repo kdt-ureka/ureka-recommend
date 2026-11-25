@@ -350,9 +350,62 @@ def test_refine_inherits_same_genres_even_when_the_order_changes():
 
 
 def test_refine_compares_genres_by_name_so_movie_and_tv_numbers_are_the_same_genre():
-    previous = previous_state(genresAll=[878])  # SF(영화)
-    assert flags("refine", {"media": "tv", "genresAll": [10765]}, previous) == (False, False)  # SF(TV)
+    previous = previous_state(genresAny=[878, 10765])  # SF(영화·TV)
+    assert flags("refine", {"genresAny": [878, 10765]}, previous) == (False, False)
+    assert flags("refine", {"genresAny": [878]}, previous) == (False, False)  # 영화만 남김
     assert genre_names(878) & genre_names(10765) and not genre_names(27) & genre_names(10765)
+
+
+SF, FANTASY, TV_SF_FANTASY, COMEDY = 878, 14, 10765, 35
+ACTION, ADVENTURE, TV_ACTION_ADVENTURE = 28, 12, 10759
+
+
+def test_shared_tv_numbers_have_two_names():
+    assert genre_names(TV_SF_FANTASY) == {"SF", "판타지"} and genre_names(FANTASY) == {"판타지"}
+    assert genre_names(TV_ACTION_ADVENTURE) == {"액션", "모험"} and genre_names(ADVENTURE) == {"모험"}
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ([SF, TV_SF_FANTASY], [FANTASY, TV_SF_FANTASY]),  # 박준우 님 리뷰: SF → "이번엔 판타지로"
+        ([FANTASY, TV_SF_FANTASY], [SF, TV_SF_FANTASY]),
+        ([ACTION, TV_ACTION_ADVENTURE], [ADVENTURE, TV_ACTION_ADVENTURE]),
+        ([ADVENTURE, TV_ACTION_ADVENTURE], [ACTION, TV_ACTION_ADVENTURE]),
+        ([SF], [FANTASY, TV_SF_FANTASY]),
+        ([COMEDY, TV_SF_FANTASY], [COMEDY, TV_SF_FANTASY]),  # Codex 반례: TV '모두 포함' SF+코미디 → 판타지+코미디
+        ([COMEDY, TV_ACTION_ADVENTURE], [COMEDY, TV_ACTION_ADVENTURE]),
+    ],
+)
+def test_switching_to_the_other_name_of_a_shared_tv_number_is_a_new_statement(before, after):
+    for key in ("genresAny", "genresAll", "genresNone"):
+        assert flags("refine", {key: after}, previous_state(**{key: before})) == (True, False)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ([SF, TV_SF_FANTASY], [SF, TV_SF_FANTASY]),  # 같은 장르 유지
+        ([SF, FANTASY, TV_SF_FANTASY], [FANTASY, TV_SF_FANTASY]),  # SF·판타지 → 판타지만(이전에 있던 장르)
+        ([SF, TV_SF_FANTASY, COMEDY], [COMEDY, SF, TV_SF_FANTASY]),
+    ],
+)
+def test_same_genre_through_a_shared_tv_number_is_still_inherited(before, after):
+    assert flags("refine", {"genresAny": after}, previous_state(genresAny=before)) == (False, False)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ([TV_SF_FANTASY], [TV_SF_FANTASY]),  # TV만 지정: 같은 장르인지 번호로 알 수 없다
+        ([SF], [TV_SF_FANTASY]),  # 영화 SF → TV(이번 번호의 이름을 정할 수 없다)
+        ([SF, TV_SF_FANTASY], [TV_SF_FANTASY]),
+        ([TV_SF_FANTASY], [SF, TV_SF_FANTASY]),  # 이전 번호의 이름을 정할 수 없다
+    ],
+)
+def test_shared_tv_number_whose_name_cannot_be_settled_counts_as_a_new_statement(before, after):
+    # 바꿨는데 가산점이 남는 쪽보다 같은 장르인데 가산점이 꺼지는 쪽을 택했다(알려진 한계, #53에서 프롬프트로 평가)
+    assert flags("refine", {"genresAll": after}, previous_state(genresAll=before)) == (True, False)
 
 
 def test_refine_switching_between_include_and_exclude_or_any_and_all_is_a_new_statement():
@@ -402,6 +455,17 @@ def test_the_flag_reaches_the_search_request_and_turns_off_only_that_preference(
     fake, client = world([model_output(), search_picks()], db_result=lambda s: make_result(s, 2, 1, 0.3 + 0.7))
     valid(post(client, body(preferences=prefs)))
     assert fake.db_calls[0]["preference"]["genre_enabled"] is True
+
+
+def test_tv_all_genres_switch_through_a_shared_number_turns_off_the_genre_preference(world):
+    # Codex 반례(박준우 님 리뷰 2): TV에서 "SF와 코미디 둘 다" → "판타지와 코미디 둘 다"는 번호가 [35, 10765]로 같다
+    prefs = {"genreIds": [GENRE_DRAMA], "ottProviderIds": [OTT1], "eraIds": [ERA_A]}
+    previous = interpretation(filters={"media": "tv", "genresAll": [35, 10765]})
+    output = model_output(intent="refine", filters={"media": "tv", "genres_all": ["판타지", "코미디"]})
+    fake, client = world([output, search_picks()], db_result=lambda s: make_result(s, 2, 1, 0.3))
+    post(client, body(preferences=prefs, previousInterpretation=previous))  # 검색 요청 본문만 본다
+    assert fake.db_calls[0]["filters"]["genres_all"] == [35, 10765]
+    assert fake.db_calls[0]["preference"]["genre_enabled"] is False
 
 
 def test_every_era_choice_of_a_persona_reaches_the_search_with_the_right_preference(world):
