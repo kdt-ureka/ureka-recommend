@@ -50,7 +50,6 @@ KNOWN_KEYS = frozenset(
     {"media_type", "tv_type_any", "content_group", "genres_any", "genres_all", "genres_none", "cast_names_any"}
     | {"origin_country_any", "original_language", "certification_any", *INT_KEYS, *OTT_CODES}
 )
-EMPTY = (None, "", [], False)
 RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 METRICS = ("P@10", "P@10(정답표만)", "nDCG@10", "Hit@10", "MRR@10", "Recall@20")
 Search = Callable[[list[float], dict], object]
@@ -60,16 +59,32 @@ Parse = Callable[[object, dict], CandidateSet]
 # ---------------------------------------------------------------- 정답 조건 → 검색 입력
 
 
+def empty(value: object) -> bool:
+    """정답표에서 "조건 없음"을 뜻하는 값. 0은 조건이다(0 == False라서 목록 비교로 쓰지 않는다)."""
+    return value is None or value is False or (isinstance(value, str | list) and len(value) == 0)
+
+
+def whole(key: str, value: object) -> int:
+    """정수 조건. 정수나 숫자로만 된 문자열만 받는다. 120.9나 true를 조용히 정수로 바꾸지 않는다."""
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,9}", value):
+        return int(value)
+    raise ValueError(f"정수가 아닌 조건 값: {key}")
+
+
 def convert(hard: dict, providers: dict[str, str]) -> tuple[dict, list[str], list[str]]:
     """정답표의 hard_filters를 (v2 filters, OTT 제공자 ID, 손실·근사 목록)으로 바꾼다.
 
     조건을 조용히 버리거나 넓히지 않는다. 세 번째 값에 이름을 남긴다.
       `genre:`·`certification:`·`ott:`·`content_group:` 값을 검색 입력으로 옮기지 못해 그 조건 없이 검색한다
       `unknown:` 이 코드가 모르는 키에 값이 있다(그 조건 없이 검색한다)
-      `approx:` 옮겼지만 뜻이 정답표보다 넓다(아래 각 줄의 설명)
+      `tv_type_any` TV 종류 조건이 있는데 매체가 TV가 아니라 옮길 곳이 없다(그 조건 없이 검색한다)
+      `approx:` 옮겼지만 뜻이 정답표와 같지 않다(넓어지거나 좁아진다. 아래 각 줄의 설명)
+    정수 조건의 값이 정수가 아니면 ValueError다(문항 오류로 남는다).
     """
     filters: dict = {}
-    lost: list[str] = [f"unknown:{key}" for key in hard if key not in KNOWN_KEYS and hard[key] not in EMPTY]
+    lost: list[str] = [f"unknown:{key}" for key in hard if key not in KNOWN_KEYS and not empty(hard[key])]
     media, tv_types = hard.get("media_type"), set(hard.get("tv_type_any") or [])
     if media == "movie":
         filters["media"] = "movie"
@@ -80,17 +95,22 @@ def convert(hard: dict, providers: dict[str, str]) -> tuple[dict, list[str], lis
             filters["media"] = "series"
         else:
             filters["media"] = "tv"
-            if tv_types:
-                lost.append("approx:tv_type_any")  # 섞인 종류나 모르는 종류는 TV 전체로 넓어진다
-    elif media not in EMPTY:
+        if tv_types:
+            # 검색 함수의 variety·series는 tv_type만으로 정하지 않는다. content_type과 장르도 본다
+            # (검색 함수 v2 정의서 "TV 종류의 판정").
+            # variety는 고른 종류보다 넓고, series는 "나머지"라 넓거나 좁다. 섞인 종류는 TV 전체로 넓어진다
+            lost.append("approx:tv_type_any")
+    elif not empty(media):
         lost.append(f"unknown:media_type={media}")
+    if tv_types and media != "tv":
+        lost.append("tv_type_any")
     tv = filters.get("media") in ("tv", "series", "variety")
 
     any_names = [GENRE_ALIAS.get(name, name) for name in hard.get("genres_any") or []]
     group = hard.get("content_group")
     if group in ("documentary", "다큐멘터리"):
         any_names.append("다큐멘터리")
-    elif group not in EMPTY:
+    elif not empty(group):
         lost.append(f"content_group:{group}")
     all_names = [GENRE_ALIAS.get(name, name) for name in hard.get("genres_all") or []]
     none_names = [GENRE_ALIAS.get(name, name) for name in hard.get("genres_none") or []]
@@ -108,8 +128,8 @@ def convert(hard: dict, providers: dict[str, str]) -> tuple[dict, list[str], lis
         filters["genres_none"] = genres.any_ids(none_names, tv)
 
     for key in INT_KEYS:
-        if hard.get(key) not in (None, "", []):
-            filters[key] = int(hard[key])
+        if not empty(hard.get(key)):
+            filters[key] = whole(key, hard[key])
     if hard.get("origin_country_any"):
         filters["countries"] = list(hard["origin_country_any"])
     language = hard.get("original_language")
@@ -315,23 +335,31 @@ class Database:
             return conn.execute(query, (json.dumps(vector), json.dumps(spec))).fetchone()[0]
 
 
+def outside_git(path: Path) -> Path:
+    """실제 위치와 그 위쪽 어디에도 git 저장소가 없을 때만 돌려준다(이 저장소가 아니어도 막는다)."""
+    for folder in (path, *path.parents):
+        if (folder / ".git").exists():
+            raise SystemExit(f"평가 데이터와 결과는 git 저장소 밖에 둔다: {path} (저장소: {folder})")
+    return path
+
+
 def data_folder(path: Path) -> Path:
-    """평가 데이터 폴더. 링크를 따라간 실제 위치가 어떤 git 저장소 안이면 받지 않는다(이 저장소가 아니어도)."""
+    """평가 데이터 폴더. 링크를 따라간 실제 위치로 판단한다."""
     resolved = path.expanduser().resolve()
     if not resolved.is_dir():
         raise SystemExit(f"데이터 폴더가 없다: {resolved}")
-    for folder in (resolved, *resolved.parents):
-        if (folder / ".git").exists():
-            raise SystemExit(f"평가 데이터와 결과는 git 저장소 밖에 둔다: {resolved} (저장소: {folder})")
-    return resolved
+    return outside_git(resolved)
 
 
 def inside(data: Path, path: Path) -> Path:
-    """`path`의 실제 위치(링크를 따라간 곳)가 데이터 폴더 안일 때만 돌려준다."""
+    """`path`의 실제 위치(링크를 따라간 곳)가 데이터 폴더 안이고 git 저장소 밖일 때만 돌려준다.
+
+    데이터 폴더 아래에 다른 저장소가 들어 있을 수 있으므로, 데이터 폴더뿐 아니라 파일·폴더마다 저장소 여부를 본다.
+    """
     resolved = path.resolve()
     if not resolved.is_relative_to(data):
         raise SystemExit(f"데이터 폴더 밖을 가리킨다: {path} → {resolved}")
-    return resolved
+    return outside_git(resolved)
 
 
 def digest(path: Path) -> str:

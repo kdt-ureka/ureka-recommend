@@ -104,6 +104,31 @@ def test_convert_reports_unknown_keys_and_widened_conditions():
     assert search_eval.convert({"genres_all": ["SF"], "media_type": "movie"}, {})[2] == []
 
 
+@pytest.mark.parametrize("tv_types", [["Reality"], ["Talk Show", "Reality"], ["Scripted"], ["Miniseries"], ["News"]])
+def test_every_tv_kind_condition_is_marked_as_approximation(tv_types):
+    """variety·series는 tv_type만으로 정하는 값이 아니라서, 종류 하나로 딱 떨어져 보여도 정답표와 같은 조건이 아니다."""
+    assert search_eval.convert({"media_type": "tv", "tv_type_any": tv_types}, {})[2] == ["approx:tv_type_any"]
+    assert search_eval.convert({"media_type": "tv", "tv_type_any": []}, {})[2] == []
+
+
+@pytest.mark.parametrize("media", [None, "movie"])
+def test_tv_kind_without_tv_media_is_reported_as_lost(media):
+    filters, _, lost = search_eval.convert({"media_type": media, "tv_type_any": ["Reality"]}, {})
+    assert "tv_type_any" in lost and filters.get("media") in (None, "movie")
+
+
+@pytest.mark.parametrize("value", [120.9, True, "120.9", "두 시간", "-5", [120], {"max": 120}, 120.0])
+def test_integer_conditions_reject_values_that_are_not_integers(value):
+    with pytest.raises(ValueError, match="runtime_max"):
+        search_eval.convert({"runtime_max": value}, {})
+
+
+def test_integer_conditions_keep_zero_and_digit_strings():
+    hard = {"runtime_min": 0, "release_year_min": "2010", "episodes_max": 10, "seasons_min": None, "runtime_max": ""}
+    assert search_eval.convert(hard, {}) == ({"runtime_min": 0, "release_year_min": 2010, "episodes_max": 10}, [], [])
+    assert search_eval.convert({"some_new_key": 0}, {})[2] == ["unknown:some_new_key"]  # 0은 값이다
+
+
 def test_exact_rating_lists_are_not_marked_as_approximation():
     assert search_eval.convert({"certification_any": ["전체관람가"]}, {}) == ({"rating_max": "ALL"}, [], [])
     assert search_eval.convert({"certification_any": ["12", "ALL", "15세"]}, {}) == ({"rating_max": "15"}, [], [])
@@ -246,6 +271,7 @@ def test_question_with_broken_conditions_fails_alone():
         {**question("q1", {}, ["movie:1"]), "structured_query": "{깨진 JSON"},
         question("q2", {"release_year_min": 2020, "release_year_max": 2010}, ["movie:1"]),
         question("q3", {"runtime_max": "두 시간"}, ["movie:1"]),
+        question("q3b", {"runtime_max": 120.9}, ["movie:1"]),
         question("q4", {}, ["movie:1"]),
     ]
     vectors = {q["qid"]: [1.0] for q in questions}
@@ -256,7 +282,7 @@ def test_question_with_broken_conditions_fails_alone():
         return make_result(spec, relevance=2, famous=0, preference=0.0)
 
     rows, _ = search_eval.evaluate(questions, vectors, {}, {}, set(), search, 20)
-    assert [bool(row["오류"]) for row in rows] == [True, True, True, False]
+    assert [bool(row["오류"]) for row in rows] == [True, True, True, True, False]
     assert rows[1]["오류"].startswith(SearchError.__name__) and len(calls) == 1  # 깨진 조건으로는 검색하지 않는다
 
 
@@ -287,6 +313,37 @@ def test_data_folder_inside_any_git_repository_is_refused(tmp_path):
     plain_folder = tmp_path / "data"
     plain_folder.mkdir()
     assert search_eval.data_folder(plain_folder) == plain_folder.resolve()
+
+
+def test_nested_repository_inside_the_data_folder_is_refused(tmp_path, monkeypatch):
+    """데이터 폴더 자체는 저장소 밖이어도, 그 안에 있는 다른 저장소로 읽거나 쓰는 길을 막는다."""
+    monkeypatch.setattr(search_eval, "Database", FakeDatabase)
+    data = tmp_path / "data"
+    nested = data / "nested"
+    (nested / ".git").mkdir(parents=True)
+    (nested / "runs").mkdir()
+    write_inputs(data)
+
+    (data / "out").symlink_to(nested / "runs", target_is_directory=True)  # 출력 쪽
+    with pytest.raises(SystemExit, match="저장소 밖"):
+        search_eval.main(["--data", str(data), "--run", "r1"])
+    assert os.listdir(nested / "runs") == []
+    (data / "out").unlink()
+
+    write_inputs(nested)  # 입력 쪽
+    (data / "questions.csv").unlink()
+    (data / "questions.csv").symlink_to(nested / "questions.csv")
+    with pytest.raises(SystemExit, match="저장소 밖"):
+        search_eval.main(["--data", str(data), "--run", "r1"])
+    (data / "questions.csv").unlink()
+    write_inputs(data)
+    (data / "judgments.csv").symlink_to(nested / "query_vectors.json")
+    with pytest.raises(SystemExit, match="저장소 밖"):
+        search_eval.main(["--data", str(data), "--run", "r1"])
+    assert not (data / "out").exists()
+
+    (data / "judgments.csv").unlink()  # 링크를 치우면 같은 폴더에서 정상 실행된다(막힌 이유가 링크뿐이었다)
+    assert search_eval.main(["--data", str(data), "--run", "r1"]) == 0
 
 
 def write_inputs(folder: Path) -> None:
