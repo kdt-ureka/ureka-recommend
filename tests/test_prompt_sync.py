@@ -1,5 +1,6 @@
 """프롬프트 동기화 도구(app.prompt_sync) 시험(이슈 #61). Langfuse는 가짜 클라이언트로 대신한다."""
 
+import sys
 from types import SimpleNamespace
 
 from app import prompt_sync
@@ -152,6 +153,12 @@ def test_main_fails_when_the_readback_differs_or_keys_are_missing(monkeypatch, c
     assert run_main(monkeypatch, OtherWriter(), ["--apply"]) == 1
     assert "mismatch\trecommend-interpret" in capsys.readouterr().err
     assert run_main(monkeypatch, RealMissing(), ["--apply"], langfuse_secret_key="") == 2
+
+
+def test_main_without_the_package_explains_and_fails(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "langfuse", None)  # 패키지가 없는 환경
+    assert prompt_sync.main([]) == 2
+    assert "requirements-dev.txt" in capsys.readouterr().err
 
 
 def test_list_mode_prints_hashes_without_network(capsys):

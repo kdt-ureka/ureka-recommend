@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 import pytest
@@ -106,6 +107,21 @@ def test_importing_the_service_does_not_import_langfuse():
     # 다른 시험이 langfuse를 가져오므로 새 프로세스에서 확인한다
     code = "import sys, app.main, app.genai, app.embedding; sys.exit(1 if 'langfuse' in sys.modules else 0)"
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+
+
+def test_server_image_dependencies_do_not_include_langfuse():
+    # langfuse는 로컬·평가 전용이다. 실행용 고정 파일(서버 이미지에 설치되는 목록)에 들어가면 안 된다
+    runtime = (Path(__file__).parents[1] / "requirements.txt").read_text(encoding="utf-8")
+    assert not [line for line in runtime.splitlines() if line.startswith(("langfuse", "opentelemetry-sdk"))]
+
+
+def test_enabled_without_the_package_stays_off_and_says_why(monkeypatch, caplog):
+    monkeypatch.setitem(sys.modules, "langfuse", None)  # 서버 이미지처럼 패키지가 없는 상태(import가 ImportError)
+    application = bare_app()
+    with caplog.at_level("WARNING"):
+        observability.start(application, settings(**KEYS))
+    assert application.state.langfuse is None
+    assert "langfuse package is not installed" in caplog.text
 
 
 def test_enabled_without_keys_stays_off():

@@ -1,6 +1,8 @@
 """Langfuse 추적(선택 기능, 이슈 #61).
 
 스위치(`LANGFUSE_ENABLED`)가 꺼져 있으면 아무것도 하지 않고 langfuse 라이브러리도 가져오지 않는다.
+langfuse는 개발용 의존성이라 서버 이미지에는 없다(로컬·평가 전용). 패키지가 없는 곳에서 스위치를 켜면 경고만
+남기고 추적 없이 서비스한다.
 
 보내는 것: 단계 이름, 프롬프트 버전, 모델 이름, 시도 횟수, 지연, 토큰 수, 오류 코드, 요청 ID, 요청 종류, HTTP 상태.
 보내지 않는 것: 사용자 문장, 프롬프트 본문, 모델 출력, 검색 조건. 이 모듈의 함수는 그런 값을 인자로 받지 않는다.
@@ -50,7 +52,11 @@ def start(app: FastAPI, settings: Settings) -> None:
         from langfuse import Langfuse  # 꺼져 있을 때는 가져오지 않는다(시작 시간·메모리)
         from opentelemetry.sdk.resources import Resource
         from opentelemetry.sdk.trace import TracerProvider
-
+    except ImportError:
+        # 서버 이미지에는 langfuse가 없다(개발용 의존성). 켜려면 requirements-dev.txt로 설치한 환경이어야 한다
+        logger.warning("LANGFUSE_ENABLED is true but the langfuse package is not installed; tracing stays off")
+        return
+    try:
         app.state.langfuse = Langfuse(
             public_key=public,
             secret_key=secret,

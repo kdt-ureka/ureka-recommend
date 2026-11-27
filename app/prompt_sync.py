@@ -8,6 +8,7 @@
     python -m app.prompt_sync            # Langfuse와 비교만 한다(읽기 전용)
     python -m app.prompt_sync --apply    # 없는 버전을 Langfuse에 만든다
 
+langfuse는 개발용 의존성이다(`requirements-dev.txt`). 서버 이미지에는 없으므로 로컬 개발 환경에서 돌린다.
 키는 환경 변수 LANGFUSE_PUBLIC_KEY·LANGFUSE_SECRET_KEY·LANGFUSE_BASE_URL(또는 `.env`)에서 읽는다.
 버전 이름(예: interp-v3.2.1)을 Langfuse 라벨로 쓴다.
 
@@ -118,8 +119,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{prompt.name}\t{prompt.version}\t{prompt.sha256[:16]}\t{len(prompt.text)}자")
         return 0
 
-    from langfuse import Langfuse
-    from langfuse.api import NotFoundError
+    try:
+        from langfuse import Langfuse
+        from langfuse.api import NotFoundError
+    except ImportError:
+        print("langfuse 패키지가 없습니다. requirements-dev.txt로 설치한 환경에서 실행하세요.", file=sys.stderr)
+        return 2
 
     from app.config import get_settings
 
