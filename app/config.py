@@ -41,9 +41,12 @@ class Settings(BaseSettings):
     search_enabled: bool = False
     # Gemini 호출 기록(단계·프롬프트 버전·모델·토큰·지연·시도·오류 코드)을 Langfuse에 보낸다(이슈 #61).
     # 꺼 두고 병합한다.
-    # 꺼져 있으면 langfuse를 가져오지도 않고 외부로 아무것도 보내지 않는다. 사용자 문장·프롬프트 본문·모델 출력은
-    # 켜져 있어도 보내지 않는다(app/observability.py). 키가 비어 있으면 켜도 보내지 않는다.
+    # 꺼져 있으면 langfuse를 가져오지도 않고 외부로 아무것도 보내지 않는다. 키가 비어 있으면 켜도 보내지 않는다.
+    # langfuse는 개발용 의존성이라 서버 이미지에는 없다(로컬·평가 전용).
     langfuse_enabled: bool = False
+    # 사용자 질문과 해석 결과(모델 출력)도 함께 보낸다. 기본은 꺼짐(숫자·버전만). 로컬·평가에서 프롬프트를 볼 때만
+    # 켠다. 프롬프트 본문은 켜도 보내지 않는다. langfuse_enabled가 꺼져 있으면 이 값은 쓰이지 않는다.
+    langfuse_capture_text: bool = False
     langfuse_public_key: SecretStr = SecretStr("")
     langfuse_secret_key: SecretStr = SecretStr("")
     langfuse_base_url: str = "https://cloud.langfuse.com"

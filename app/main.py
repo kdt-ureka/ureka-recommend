@@ -127,6 +127,7 @@ async def recommendations(request: Request, body: RagRequest, settings: Settings
     # deadlineAt은 chat 예약시간을 뺀 recommend 전용 마감이다. 서버 상한 15초도 함께 지킨다.
     deadline = min(body.deadlineAt, datetime.now(UTC) + timedelta(seconds=15))
     with observability.request_span(app, body.requestId, body.requestKind) as record:
+        record.question(body.query)  # LANGFUSE_CAPTURE_TEXT가 켜진 로컬·평가에서만 실린다(기본 안 보냄)
         try:
             async with asyncio.timeout(max(0, (deadline - datetime.now(UTC)).total_seconds())):
                 result = await run(app, settings, body, deadline)

@@ -1097,6 +1097,7 @@ async def interpret(
         RESPONSE_SCHEMA,
         deadline,
         label=("interpret", PROMPT_VERSION),
+        trace_output=True,  # 해석 결과는 LANGFUSE_CAPTURE_TEXT가 켜진 로컬·평가에서만 추적에 실린다
     )
     track = {"intent": None}  # 상한을 잰 시점의 최종 intent(되묻기를 refine으로 바꾼 뒤 값)
     try:

@@ -5,7 +5,9 @@ langfuse는 개발용 의존성이라 서버 이미지에는 없다(로컬·평�
 남기고 추적 없이 서비스한다.
 
 보내는 것: 단계 이름, 프롬프트 버전, 모델 이름, 시도 횟수, 지연, 토큰 수, 오류 코드, 요청 ID, 요청 종류, HTTP 상태.
-보내지 않는 것: 사용자 문장, 프롬프트 본문, 모델 출력, 검색 조건. 이 모듈의 함수는 그런 값을 인자로 받지 않는다.
+기본으로는 보내지 않는 것: 사용자 문장, 모델 출력. 두 번째 스위치(`LANGFUSE_CAPTURE_TEXT`)를 켰을 때만
+`Record.question`(사용자 질문)과 `Record.answer`(모델 출력)가 보낸다. 로컬·평가에서 프롬프트를 볼 때 쓰는 값이다.
+어떤 경우에도 보내지 않는 것: 프롬프트 본문, 검색 조건. 이 모듈의 함수는 그런 값을 인자로 받지 않는다.
 
 Langfuse로 나가는 통로는 이 모듈 전용이다. 프로세스 공용 OpenTelemetry 통로에 붙이지 않고, Langfuse SDK가
 직접 만든 관측만 내보낸다. 같은 프로세스에 다른 LLM 계측이 들어와도 그쪽이 모은 내용은 여기로 나가지 않는다.
@@ -42,6 +44,7 @@ def own_observation(span: object) -> bool:
 def start(app: FastAPI, settings: Settings) -> None:
     """스위치가 켜져 있고 키가 있으면 Langfuse 클라이언트를 만든다. 실패하면 추적 없이 서비스한다."""
     app.state.langfuse = None
+    app.state.langfuse_capture_text = False
     if not settings.langfuse_enabled:
         return
     public, secret = settings.langfuse_public_key.get_secret_value(), settings.langfuse_secret_key.get_secret_value()
@@ -73,6 +76,7 @@ def start(app: FastAPI, settings: Settings) -> None:
             should_export_span=own_observation,
             span_exporter=getattr(app.state, "langfuse_exporter", None),  # 시험에서만 넣는다
         )
+        app.state.langfuse_capture_text = settings.langfuse_capture_text  # 클라이언트가 떴을 때만 의미가 있다
     except Exception:
         logger.warning("Langfuse client could not start; tracing stays off", exc_info=True)
 
@@ -91,6 +95,7 @@ async def stop(app: FastAPI) -> None:
     """
     client = getattr(app.state, "langfuse", None)
     app.state.langfuse = None
+    app.state.langfuse_capture_text = False
     if client is None:
         return
     try:
@@ -103,11 +108,19 @@ async def stop(app: FastAPI) -> None:
         logger.warning("Langfuse shutdown did not finish cleanly", exc_info=True)
 
 
-class Record:
-    """관측 하나에 숫자·버전·오류 코드만 덧붙인다. 추적이 꺼져 있으면 아무것도 하지 않는다."""
+def _capture(app: FastAPI) -> bool:
+    return getattr(app.state, "langfuse_capture_text", False) is True
 
-    def __init__(self, observation: object | None = None) -> None:
+
+class Record:
+    """관측 하나에 숫자·버전·오류 코드를 덧붙인다. 추적이 꺼져 있으면 아무것도 하지 않는다.
+
+    문장(question·answer)은 capture가 참일 때만 붙인다. 기본은 거짓이다.
+    """
+
+    def __init__(self, observation: object | None = None, capture: bool = False) -> None:
         self._observation = observation
+        self._capture = capture
 
     def _update(self, **fields: object) -> None:
         if self._observation is None:
@@ -140,6 +153,16 @@ class Record:
     def status(self, status: int) -> None:
         self._update(metadata={"httpStatus": status})
 
+    def question(self, text: str | None) -> None:
+        """사용자 질문. LANGFUSE_CAPTURE_TEXT가 켜져 있을 때만 보낸다."""
+        if self._capture and text:
+            self._update(input=text)
+
+    def answer(self, output: object) -> None:
+        """모델 출력. LANGFUSE_CAPTURE_TEXT가 켜져 있을 때만 보낸다."""
+        if self._capture and output is not None:
+            self._update(output=output)
+
 
 @contextmanager
 def request_span(app: FastAPI, request_id: str, request_kind: str) -> Iterator[Record]:
@@ -160,7 +183,7 @@ def request_span(app: FastAPI, request_id: str, request_kind: str) -> Iterator[R
         except Exception:
             logger.warning("Langfuse request span could not start", exc_info=True)
     try:
-        yield Record(observation)
+        yield Record(observation, _capture(app))
     finally:
         try:
             stack.close()  # 요청에서 난 예외는 그대로 전파된다. 관측을 닫다가 난 오류만 삼킨다
@@ -184,7 +207,7 @@ def model_call(app: FastAPI, stage: str, model: str, prompt_version: str | None 
         except Exception:
             logger.warning("Langfuse observation could not start", exc_info=True)
     try:
-        yield Record(observation)
+        yield Record(observation, _capture(app))
     finally:
         if observation is not None:
             try:

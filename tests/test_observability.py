@@ -21,7 +21,7 @@ from app.config import Settings, get_settings
 from app.embedding import embed
 from app.errors import SearchError
 from app.genai import generate_json
-from app.interpret import PROMPT_VERSION
+from app.interpret import PROMPT_VERSION, SYSTEM
 from app.main import app
 from tests.test_interpret import Fakes, gemini_reply, model_output, post, real_settings
 from tests.test_rag_api import body
@@ -62,7 +62,7 @@ def traced():
     yield start
     for application in started:
         asyncio.run(observability.stop(application))
-        for name in ("langfuse_exporter", "langfuse"):
+        for name in ("langfuse_exporter", "langfuse", "langfuse_capture_text"):
             if hasattr(application.state, name):
                 delattr(application.state, name)
 
@@ -74,6 +74,12 @@ def spans(application, exporter):
 
 def attributes(span):
     return {key.removeprefix("langfuse.observation."): value for key, value in span.attributes.items()}
+
+
+def leaked(finished, *texts):
+    """내보낸 기록의 어느 값에든 들어 있는 문장. JSON으로 실린 값은 한글이 \\uXXXX로 바뀌므로 그 모양도 찾는다."""
+    values = [str(value) for span in finished for value in span.attributes.values()]
+    return [text for text in texts if any(text in value or json.dumps(text)[1:-1] in value for value in values)]
 
 
 def deadline(seconds=5.0):
@@ -178,10 +184,8 @@ def test_user_sentence_prompt_and_model_output_are_never_sent(traced):
     with observability.request_span(application, "req-observability-1", "CHAT"):
         call_model(application, httpx.MockTransport(ok_reply))
     _, finished = spans(application, exporter)
-    sent = json.dumps([dict(span.attributes) for span in finished], ensure_ascii=False)
     assert len(finished) == 2
-    for secret in (SENTENCE, SYSTEM_TEXT, OUTPUT_TEXT, "QX7", "ZK3", "WV9", "synthetic"):
-        assert secret not in sent
+    assert not leaked(finished, SENTENCE, SYSTEM_TEXT, OUTPUT_TEXT, "QX7", "ZK3", "WV9", "synthetic")
     assert all("input" not in key.split(".")[-1] or "usage" in key for span in finished for key in span.attributes)
     assert not any(key.endswith(".output") for span in finished for key in span.attributes)
 
@@ -226,7 +230,7 @@ def test_embedding_call_is_recorded_without_the_query(traced):
     fields = attributes(by_name["embed"])
     assert fields["type"] == "embedding" and fields["model.name"] == "gemini-embedding-001"
     assert json.loads(fields["metadata.attempts"]) == 1
-    assert SENTENCE not in json.dumps([dict(span.attributes) for span in finished], ensure_ascii=False)
+    assert not leaked(finished, SENTENCE)
 
 
 def test_failed_embedding_records_how_many_times_it_was_actually_sent(traced):
@@ -312,7 +316,7 @@ def test_spans_from_other_instrumentation_are_not_exported(traced):
     _, finished = spans(application, exporter)
     assert [span.name for span in finished] == ["interpret"]
     assert {span.instrumentation_scope.name for span in finished} == {observability.SDK_SCOPE}
-    assert SENTENCE not in json.dumps([dict(span.attributes) for span in finished], ensure_ascii=False)
+    assert not leaked(finished, SENTENCE)
 
 
 # --- 종료가 프로세스를 붙잡지 않는다 ---
@@ -468,10 +472,82 @@ def test_api_error_is_recorded_on_the_request_span(traced):
         assert root["level"] == "ERROR" and root["status_message"] == "AI_UPSTREAM_ERROR"
         assert json.loads(root["metadata.requestId"]) == payload["requestId"]
         assert by_name["interpret"].parent.span_id == by_name["recommend"].context.span_id
-        assert SENTENCE not in json.dumps([dict(span.attributes) for span in finished], ensure_ascii=False)
+        assert not leaked(finished, SENTENCE)
     finally:
         app.dependency_overrides.clear()
         for name in ("genai_transport", "catalog_transport", "catalog_cache"):
             if hasattr(app.state, name):
                 delattr(app.state, name)
         get_settings.cache_clear()
+
+
+# --- 문장 스위치(LANGFUSE_CAPTURE_TEXT): 기본 꺼짐, 켜면 질문과 해석 결과만 ---
+
+
+def test_text_capture_is_off_by_default_and_needs_a_running_client():
+    assert settings().langfuse_capture_text is False
+    application = bare_app()
+    observability.start(application, settings(langfuse_capture_text=True))  # 추적 스위치는 꺼져 있다
+    assert application.state.langfuse is None and application.state.langfuse_capture_text is False
+
+
+def test_without_the_text_switch_question_and_answer_are_dropped(traced):
+    application, exporter = traced()
+    with observability.request_span(application, "req-text-off", "CHAT") as record:
+        record.question(SENTENCE)
+        application.state.genai_transport = httpx.MockTransport(ok_reply)
+        asyncio.run(
+            generate_json(
+                application, settings(), SYSTEM_TEXT, SENTENCE, {"type": "object"}, deadline(), trace_output=True
+            )
+        )
+    _, finished = spans(application, exporter)
+    assert len(finished) == 2 and not leaked(finished, SENTENCE, OUTPUT_TEXT, SYSTEM_TEXT)
+
+
+def test_text_switch_sends_the_question_and_the_requested_output_but_never_the_prompt(traced):
+    application, exporter = traced(langfuse_capture_text=True)
+    application.state.genai_transport = httpx.MockTransport(ok_reply)
+    with observability.request_span(application, "req-text-on", "CHAT") as record:
+        record.question(SENTENCE)
+        for stage, wanted in (("interpret", True), ("generate", False)):
+            asyncio.run(
+                generate_json(
+                    application,
+                    settings(),
+                    SYSTEM_TEXT,
+                    "모델에 보낸 사용자 입력 블록 HB5",
+                    {"type": "object"},
+                    deadline(),
+                    label=(stage, "v-test"),
+                    trace_output=wanted,
+                )
+            )
+    by_name, finished = spans(application, exporter)
+    assert attributes(by_name["recommend"])["input"] == SENTENCE
+    assert json.loads(attributes(by_name["interpret"])["output"]) == {"answer": OUTPUT_TEXT}
+    assert "output" not in attributes(by_name["generate"])  # 호출한 쪽이 요청하지 않은 단계의 출력은 보내지 않는다
+    assert not leaked(finished, SYSTEM_TEXT, "HB5")  # 프롬프트 본문과 모델에 보낸 입력 블록은 켜도 보내지 않는다
+
+
+def test_text_switch_on_the_api_records_the_question_and_the_interpretation(traced):
+    question = "어떤 작품을 찾으세요?"
+    fakes = Fakes([model_output(intent="clarify", semantic_query="", clarify_question=question)])
+    config = real_settings(**KEYS, langfuse_base_url=CLOSED, langfuse_capture_text=True)
+    app.dependency_overrides[get_settings] = lambda: config
+    app.state.genai_transport = httpx.MockTransport(fakes.gemini)
+    app.state.catalog_transport = httpx.MockTransport(fakes.catalog)
+    app.state.catalog_cache = None
+    try:
+        _, exporter = traced(app, langfuse_capture_text=True)
+        response = post(TestClient(app), body(query=SENTENCE))
+        assert response.status_code == 200 and response.json()["responseType"] == "CLARIFY"
+        by_name, finished = spans(app, exporter)
+        assert attributes(by_name["recommend"])["input"] == SENTENCE
+        assert json.loads(attributes(by_name["interpret"])["output"])["clarify_question"] == question
+        assert not leaked(finished, SYSTEM[:40])  # 해석 프롬프트 본문은 나가지 않는다
+    finally:
+        app.dependency_overrides.clear()
+        for name in ("genai_transport", "catalog_transport", "catalog_cache"):
+            if hasattr(app.state, name):
+                delattr(app.state, name)

@@ -29,10 +29,12 @@ async def generate_json(
     deadline: datetime,
     *,
     label: tuple[str, str] | None = None,
+    trace_output: bool = False,
 ) -> tuple[dict, dict]:
     """JSON 객체 하나를 생성해 (결과, 실행 기록)을 돌려준다. 실행 기록은 metadata.execution 한 단계 형식이다.
 
     label은 (단계 이름, 프롬프트 버전)이다. 추적(app/observability.py)에만 쓰고 호출 내용에는 영향을 주지 않는다.
+    trace_output이 참이면 추적에 모델 출력도 넘긴다. 실제로 보내는지는 LANGFUSE_CAPTURE_TEXT가 정한다(기본 안 보냄).
     """
     if not settings.gemini_api_key.get_secret_value() or not settings.generation_model:
         raise SearchError(503, "AI_UNAVAILABLE")
@@ -61,6 +63,8 @@ async def generate_json(
             record.failed(exc.status, exc.code)
             raise
         record.metrics(metrics)
+        if trace_output:
+            record.answer(result[0])
         return result
 
 
