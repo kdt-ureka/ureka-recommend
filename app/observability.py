@@ -56,6 +56,9 @@ def start(app: FastAPI, settings: Settings) -> None:
         # 서버 이미지에는 langfuse가 없다(개발용 의존성). 켜려면 requirements-dev.txt로 설치한 환경이어야 한다
         logger.warning("LANGFUSE_ENABLED is true but the langfuse package is not installed; tracing stays off")
         return
+    except Exception:  # 가져오는 중에 난 다른 오류도 서비스 시작을 막지 않는다
+        logger.warning("Langfuse client could not start; tracing stays off", exc_info=True)
+        return
     try:
         app.state.langfuse = Langfuse(
             public_key=public,

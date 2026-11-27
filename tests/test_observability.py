@@ -1,6 +1,7 @@
 """Langfuse 추적 시험(이슈 #61). 실제 Langfuse로는 보내지 않는다: 메모리 내보내기나 닫힌 주소를 쓴다."""
 
 import asyncio
+import builtins
 import contextlib
 import itertools
 import json
@@ -122,6 +123,27 @@ def test_enabled_without_the_package_stays_off_and_says_why(monkeypatch, caplog)
         observability.start(application, settings(**KEYS))
     assert application.state.langfuse is None
     assert "langfuse package is not installed" in caplog.text
+
+
+def test_other_errors_while_importing_the_sdk_do_not_stop_the_service_from_starting(monkeypatch, caplog):
+    # 패키지는 있는데 가져오는 중에 ImportError가 아닌 오류가 나는 경우. 서비스는 추적 없이 시작해야 한다
+    real_import = builtins.__import__
+
+    def broken_import(name, *args, **kwargs):
+        if name == "langfuse":
+            raise RuntimeError("sdk import is broken")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", broken_import)
+    monkeypatch.setattr("app.main.get_settings", lambda: settings(**KEYS))
+    try:
+        with caplog.at_level("WARNING"), TestClient(app) as client:
+            assert client.get("/healthz").status_code == 200
+            assert app.state.langfuse is None
+        assert "Langfuse client could not start" in caplog.text
+    finally:
+        if hasattr(app.state, "langfuse"):
+            delattr(app.state, "langfuse")
 
 
 def test_enabled_without_keys_stays_off():
