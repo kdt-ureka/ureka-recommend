@@ -448,7 +448,7 @@ def test_immediate_error_that_arrives_after_the_deadline_is_an_error_not_m5(monk
 def test_backfill_error_that_arrives_after_the_deadline_is_an_error(monkeypatch):
     calls = []
 
-    async def first_ok_then_late_failure(app, settings, system, user, schema, deadline):
+    async def first_ok_then_late_failure(app, settings, system, user, schema, deadline, **kwargs):
         calls.append(system)
         if len(calls) == 1:
             return gen(pick("movie:1"), pick("movie:2")), {**EMPTY, "attempts": 1}

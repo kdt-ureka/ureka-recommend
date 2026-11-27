@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 from starlette.responses import Response
 
-from app import mock, readiness
+from app import mock, observability, readiness
 from app.config import Settings, get_settings
 from app.errors import MESSAGES, SearchError
 from app.pipeline import run
@@ -34,9 +34,11 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     task = None
     if not settings.mock_mode and settings.search_enabled:
         task = asyncio.create_task(readiness.monitor(application, settings))
+    observability.start(application, settings)  # 꺼져 있으면 아무것도 하지 않는다(이슈 #61)
     try:
         yield
     finally:
+        await observability.stop(application)
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -124,11 +126,18 @@ async def recommendations(request: Request, body: RagRequest, settings: Settings
     request.state.trace = body.requestId
     # deadlineAt은 chat 예약시간을 뺀 recommend 전용 마감이다. 서버 상한 15초도 함께 지킨다.
     deadline = min(body.deadlineAt, datetime.now(UTC) + timedelta(seconds=15))
-    try:
-        async with asyncio.timeout(max(0, (deadline - datetime.now(UTC)).total_seconds())):
-            return await run(app, settings, body, deadline)
-    except TimeoutError:
-        raise SearchError(504, "AI_TIMEOUT") from None
+    with observability.request_span(app, body.requestId, body.requestKind) as record:
+        try:
+            async with asyncio.timeout(max(0, (deadline - datetime.now(UTC)).total_seconds())):
+                result = await run(app, settings, body, deadline)
+        except TimeoutError:
+            record.failed(504, "AI_TIMEOUT")
+            raise SearchError(504, "AI_TIMEOUT") from None
+        except SearchError as exc:
+            record.failed(exc.status, exc.code)
+            raise
+        record.status(200)
+        return result
 
 
 def contract_openapi() -> dict:

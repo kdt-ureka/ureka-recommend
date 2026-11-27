@@ -1,0 +1,184 @@
+"""Langfuse 추적(선택 기능, 이슈 #61).
+
+스위치(`LANGFUSE_ENABLED`)가 꺼져 있으면 아무것도 하지 않고 langfuse 라이브러리도 가져오지 않는다.
+
+보내는 것: 단계 이름, 프롬프트 버전, 모델 이름, 시도 횟수, 지연, 토큰 수, 오류 코드, 요청 ID, 요청 종류, HTTP 상태.
+보내지 않는 것: 사용자 문장, 프롬프트 본문, 모델 출력, 검색 조건. 이 모듈의 함수는 그런 값을 인자로 받지 않는다.
+
+Langfuse로 나가는 통로는 이 모듈 전용이다. 프로세스 공용 OpenTelemetry 통로에 붙이지 않고, Langfuse SDK가
+직접 만든 관측만 내보낸다. 같은 프로세스에 다른 LLM 계측이 들어와도 그쪽이 모은 내용은 여기로 나가지 않는다.
+
+관측을 만들고 갱신하는 일은 요청을 처리하는 흐름 안에서 일어난다(메모리 작업). Langfuse로 보내는 일은 SDK가
+뒤에서 모아서 하고, 요청 처리 중에는 전송을 기다리지 않는다. 이 모듈 안에서 난 오류는 로그만 남기고 삼킨다.
+서버를 끌 때는 남은 기록을 SHUTDOWN_SECONDS 동안만 보내고, 그 안에 못 보낸 기록은 버린다(프로세스 종료를
+붙잡지 않는다).
+"""
+
+import asyncio
+import logging
+import threading
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+
+from fastapi import FastAPI
+
+from app.config import Settings
+
+logger = logging.getLogger(__name__)
+SHUTDOWN_SECONDS = 5.0  # 종료할 때 남은 기록을 보내려고 기다리는 최대 시간. 넘으면 버린다
+EXPORT_TIMEOUT_SECONDS = 5  # Langfuse로 보내는 요청 하나의 제한 시간(뒤에서 도는 전송 스레드에만 걸린다)
+SDK_SCOPE = "langfuse-sdk"  # Langfuse SDK가 만든 관측의 계측 이름. 이 이름의 관측만 내보낸다
+SERVICE_NAME = "ureka-recommend"  # Langfuse 기록에 찍히는 서비스 이름
+
+
+def own_observation(span: object) -> bool:
+    """Langfuse SDK가 직접 만든 관측인가. 다른 계측이 만든 것은 내보내지 않는다."""
+    scope = getattr(span, "instrumentation_scope", None)
+    return scope is not None and scope.name == SDK_SCOPE
+
+
+def start(app: FastAPI, settings: Settings) -> None:
+    """스위치가 켜져 있고 키가 있으면 Langfuse 클라이언트를 만든다. 실패하면 추적 없이 서비스한다."""
+    app.state.langfuse = None
+    if not settings.langfuse_enabled:
+        return
+    public, secret = settings.langfuse_public_key.get_secret_value(), settings.langfuse_secret_key.get_secret_value()
+    if not public or not secret:
+        logger.warning("LANGFUSE_ENABLED is true but the Langfuse keys are empty; tracing stays off")
+        return
+    try:
+        from langfuse import Langfuse  # 꺼져 있을 때는 가져오지 않는다(시작 시간·메모리)
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+
+        app.state.langfuse = Langfuse(
+            public_key=public,
+            secret_key=secret,
+            base_url=settings.langfuse_base_url,
+            environment=settings.langfuse_environment or None,
+            timeout=EXPORT_TIMEOUT_SECONDS,
+            # 전용 통로: 프로세스 공용 통로에 등록하지 않는다. 종료는 stop()이 맡는다
+            tracer_provider=TracerProvider(
+                resource=Resource.create({"service.name": SERVICE_NAME}), shutdown_on_exit=False
+            ),
+            should_export_span=own_observation,
+            span_exporter=getattr(app.state, "langfuse_exporter", None),  # 시험에서만 넣는다
+        )
+    except Exception:
+        logger.warning("Langfuse client could not start; tracing stays off", exc_info=True)
+
+
+def _shutdown(client: object) -> None:
+    try:
+        client.shutdown()  # type: ignore[attr-defined]
+    except Exception:
+        logger.warning("Langfuse shutdown failed", exc_info=True)
+
+
+async def stop(app: FastAPI) -> None:
+    """남은 기록을 SHUTDOWN_SECONDS 동안만 보낸다. 넘으면 기다리지 않고, 못 보낸 기록은 버린다.
+
+    전송은 데몬 스레드에서 한다. 제한 시간이 지나도 끝나지 않은 전송이 프로세스 종료를 붙잡지 않게 하기 위해서다.
+    """
+    client = getattr(app.state, "langfuse", None)
+    app.state.langfuse = None
+    if client is None:
+        return
+    try:
+        worker = threading.Thread(target=_shutdown, args=(client,), name="langfuse-shutdown", daemon=True)
+        worker.start()
+        await asyncio.to_thread(worker.join, SHUTDOWN_SECONDS)  # join은 제한 시간에 돌아오므로 이 대기는 남지 않는다
+        if worker.is_alive():
+            logger.warning("Langfuse shutdown did not finish in %.1fs; unsent records are dropped", SHUTDOWN_SECONDS)
+    except Exception:
+        logger.warning("Langfuse shutdown did not finish cleanly", exc_info=True)
+
+
+class Record:
+    """관측 하나에 숫자·버전·오류 코드만 덧붙인다. 추적이 꺼져 있으면 아무것도 하지 않는다."""
+
+    def __init__(self, observation: object | None = None) -> None:
+        self._observation = observation
+
+    def _update(self, **fields: object) -> None:
+        if self._observation is None:
+            return
+        try:
+            self._observation.update(**fields)  # type: ignore[attr-defined]
+        except Exception:
+            logger.warning("Langfuse observation update failed", exc_info=True)
+
+    def metrics(self, metrics: dict | None) -> None:
+        """`metadata.execution` 한 단계 형식의 실행 기록(시도·지연·토큰)."""
+        if not metrics:
+            return
+        usage = {
+            name: metrics[key]
+            for name, key in (("input", "inputTokens"), ("output", "outputTokens"))
+            if type(metrics.get(key)) is int
+        }
+        self._update(
+            metadata={"attempts": metrics.get("attempts"), "latencyMs": metrics.get("latencyMs")},
+            **({"usage_details": usage} if usage else {}),
+        )
+
+    def attempts(self, attempts: int) -> None:
+        self._update(metadata={"attempts": attempts})
+
+    def failed(self, status: int, code: str) -> None:
+        self._update(level="ERROR", status_message=code, metadata={"httpStatus": status, "errorCode": code})
+
+    def status(self, status: int) -> None:
+        self._update(metadata={"httpStatus": status})
+
+
+@contextmanager
+def request_span(app: FastAPI, request_id: str, request_kind: str) -> Iterator[Record]:
+    """요청 하나를 묶는 최상위 관측. 같은 요청 ID는 같은 추적으로 모인다."""
+    client = getattr(app.state, "langfuse", None)
+    stack = ExitStack()
+    observation = None
+    if client is not None:
+        try:
+            observation = stack.enter_context(
+                client.start_as_current_observation(
+                    trace_context={"trace_id": client.create_trace_id(seed=request_id)},
+                    name="recommend",
+                    as_type="span",
+                    metadata={"requestId": request_id, "requestKind": request_kind},
+                )
+            )
+        except Exception:
+            logger.warning("Langfuse request span could not start", exc_info=True)
+    try:
+        yield Record(observation)
+    finally:
+        try:
+            stack.close()  # 요청에서 난 예외는 그대로 전파된다. 관측을 닫다가 난 오류만 삼킨다
+        except Exception:
+            logger.warning("Langfuse request span could not end", exc_info=True)
+
+
+@contextmanager
+def model_call(app: FastAPI, stage: str, model: str, prompt_version: str | None = None) -> Iterator[Record]:
+    """Gemini 호출 하나(재시도 포함). stage는 interpret·generate·backfill·embed 같은 단계 이름이다."""
+    client = getattr(app.state, "langfuse", None)
+    observation = None
+    if client is not None:
+        try:
+            observation = client.start_observation(
+                name=stage,
+                as_type="embedding" if stage == "embed" else "generation",
+                model=model,
+                metadata={"promptVersion": prompt_version} if prompt_version else None,
+            )
+        except Exception:
+            logger.warning("Langfuse observation could not start", exc_info=True)
+    try:
+        yield Record(observation)
+    finally:
+        if observation is not None:
+            try:
+                observation.end()
+            except Exception:
+                logger.warning("Langfuse observation could not end", exc_info=True)

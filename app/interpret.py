@@ -1089,7 +1089,15 @@ def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict
 async def interpret(
     app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime
 ) -> Interpreted:
-    raw, metrics = await generate_json(app, settings, SYSTEM, user_input(request, labels), RESPONSE_SCHEMA, deadline)
+    raw, metrics = await generate_json(
+        app,
+        settings,
+        SYSTEM,
+        user_input(request, labels),
+        RESPONSE_SCHEMA,
+        deadline,
+        label=("interpret", PROMPT_VERSION),
+    )
     track = {"intent": None}  # 상한을 잰 시점의 최종 intent(되묻기를 refine으로 바꾼 뒤 값)
     try:
         return _interpreted(request, raw, metrics, track)

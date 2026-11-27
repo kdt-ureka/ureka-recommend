@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 import httpx
 from fastapi import FastAPI
 
+from app import observability
 from app.config import Settings
 from app.errors import SearchError
 
@@ -50,6 +51,21 @@ async def embed(
 ) -> tuple[list[float], int]:
     if settings.embedding_model != "gemini-embedding-001" or not settings.gemini_api_key.get_secret_value():
         raise SearchError(503, "AI_UNAVAILABLE")
+    sent = {"count": 0}  # 실제로 보낸 횟수. 기한이 지나 보내지 못한 경우(0)와 보냈지만 실패한 경우를 구별한다
+    with observability.model_call(app, "embed", settings.embedding_model) as record:
+        try:
+            vector, attempts = await _embed_attempts(app, settings, query, deadline, sent)
+        except SearchError as exc:
+            record.attempts(sent["count"])
+            record.failed(exc.status, exc.code)
+            raise
+        record.attempts(attempts)
+        return vector, attempts
+
+
+async def _embed_attempts(
+    app: FastAPI, settings: Settings, query: str, deadline: datetime, sent: dict
+) -> tuple[list[float], int]:
     last = SearchError(503, "AI_UNAVAILABLE")
     sleep = getattr(app.state, "embedding_sleep", asyncio.sleep)
     async with httpx.AsyncClient(
@@ -61,6 +77,8 @@ async def embed(
             retry_after = None
             try:
                 async with asyncio.timeout(remaining(deadline)):
+                    left = remaining(deadline)  # 남은 시간 확인을 모두 마친 뒤에 보낸 횟수를 올린다
+                    sent["count"] = attempt
                     response = await client.post(
                         f"/v1beta/models/{settings.embedding_model}:embedContent",
                         json={
@@ -69,7 +87,7 @@ async def embed(
                             "taskType": "RETRIEVAL_QUERY",
                             "outputDimensionality": 1024,
                         },
-                        timeout=remaining(deadline),
+                        timeout=left,
                     )
                 if response.status_code in RETRYABLE_STATUS:
                     retry_after = response.headers.get("Retry-After")
