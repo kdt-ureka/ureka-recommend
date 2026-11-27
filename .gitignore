@@ -18,3 +18,8 @@ dist/
 # Local agent test-design artifacts
 .agent/
 .claude/
+
+# 평가 데이터와 결과는 저장소에 넣지 않는다(eval/README.md)
+eval/data/
+eval/out/
+results_*/

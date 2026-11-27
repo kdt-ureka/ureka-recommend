@@ -178,3 +178,7 @@ python -m pip install --no-deps -e .
 main 병합 시 CI가 이미지를 ECR에 게시합니다(태그 `sha-<커밋>`, digest는 실행 요약과 image-ref artifact). 이 작업은 기존 이미지 게시·검사 설정을 유지하며 Kubernetes 배포는 후속입니다.
 
 내부 인증 환경변수는 `INTERNAL_SERVICE_TOKEN`을 사용합니다. 기존 `INTERNAL_TOKEN`은 전환 기간에만 대체값으로 허용하며 사용 시 값 없이 폐기 예정 경고를 기록합니다. 두 변수가 함께 있으면 새 변수가 우선하며, 새 변수가 빈 값이어도 이전 값으로 대체하지 않습니다. HTTP 헤더 `X-Internal-Token`은 유지합니다.
+
+## 평가
+
+- 검색 평가(모델 호출 없음)는 [eval/README.md](eval/README.md)를 봅니다. 평가 데이터와 결과는 저장소에 넣지 않습니다.
