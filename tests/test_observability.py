@@ -551,3 +551,83 @@ def test_text_switch_on_the_api_records_the_question_and_the_interpretation(trac
         for name in ("genai_transport", "catalog_transport", "catalog_cache"):
             if hasattr(app.state, name):
                 delattr(app.state, name)
+
+
+def test_raw_model_output_is_sent_as_is_including_what_the_model_repeats(traced):
+    # 문장 스위치를 켜면 모델 출력 원문이 실린다. 모델이 뽑은 조건과 모델이 되풀이한 입력도 그대로다(README의 범위)
+    raw = {"intent": "refine", "filters": {"genres_any": ["드라마"]}, "unexpected": "되풀이한 입력 블록 HB5"}
+    application, exporter = traced(langfuse_capture_text=True)
+    application.state.genai_transport = httpx.MockTransport(lambda request: gemini_reply(raw))
+    asyncio.run(
+        generate_json(
+            application,
+            settings(),
+            SYSTEM_TEXT,
+            "모델에 보낸 사용자 입력 블록 HB5",
+            {"type": "object"},
+            deadline(),
+            label=("interpret", "v-test"),
+            trace_output=True,
+        )
+    )
+    by_name, finished = spans(application, exporter)
+    assert json.loads(attributes(by_name["interpret"])["output"]) == raw
+    assert not leaked(finished, SYSTEM_TEXT)  # 프롬프트 본문은 모델이 되풀이하지 않는 한 실리지 않는다
+
+
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+DATA_URI = f"data:image/png;base64,{PNG}"
+
+
+def test_text_is_sent_as_characters_only_and_nothing_is_queued_for_media_upload(traced):
+    # SDK는 기록 값의 data URI와 미디어 모양 값(문자열 안의 JSON 포함)을 풀어 파일로 따로 올린다.
+    # 문장 경로에서는 그 작업이 생기면 안 된다
+    encoded = DATA_URI.split(",", 1)[1]
+    raw = {
+        "note": DATA_URI,
+        "image": {"type": "base64", "media_type": "image/png", "data": encoded},
+        "part": {"inline_data": {"mime_type": "image/png", "data": encoded}},
+    }
+    application, exporter = traced(langfuse_capture_text=True)
+    application.state.genai_transport = httpx.MockTransport(lambda request: gemini_reply(raw))
+    queue = application.state.langfuse._resources._media_upload_queue
+    with observability.request_span(application, "req-media", "CHAT") as record:
+        record.question(DATA_URI)
+        asyncio.run(
+            generate_json(
+                application,
+                settings(),
+                SYSTEM_TEXT,
+                SENTENCE,
+                {"type": "object"},
+                deadline(),
+                label=("interpret", "v-test"),
+                trace_output=True,
+            )
+        )
+    by_name, finished = spans(application, exporter)
+    assert queue.qsize() == 0
+    assert attributes(by_name["recommend"])["input"] == DATA_URI  # 글자 그대로
+    output = attributes(by_name["interpret"])["output"]
+    assert isinstance(output, str) and json.loads(output) == raw  # 글자 그대로, 파일 참조로 바뀌지 않았다
+    assert "@@@langfuseMedia" not in "".join(str(value) for span in finished for value in span.attributes.values())
+
+
+def test_text_switch_stays_off_when_media_upload_is_not_confirmed_off(traced, monkeypatch, caplog):
+    monkeypatch.setattr(observability, "_media_off", lambda client: False)  # SDK 내부가 바뀌어 확인할 수 없는 경우
+    with caplog.at_level("WARNING"):
+        application, exporter = traced(langfuse_capture_text=True)
+    assert application.state.langfuse is not None and application.state.langfuse_capture_text is False
+    assert "media upload is not confirmed off" in caplog.text
+    with observability.request_span(application, "req-media-unknown", "CHAT") as record:
+        record.question(SENTENCE)
+    _, finished = spans(application, exporter)
+    assert len(finished) == 1 and not leaked(finished, SENTENCE)
+
+
+def test_output_that_cannot_be_written_as_json_is_not_sent_and_raises_nothing(traced, caplog):
+    application, exporter = traced(langfuse_capture_text=True)
+    with caplog.at_level("WARNING"), observability.model_call(application, "interpret", "model-x", "v-test") as record:
+        record.answer({"value": object()})
+    by_name, _ = spans(application, exporter)
+    assert "output" not in attributes(by_name["interpret"]) and "could not be serialized" in caplog.text

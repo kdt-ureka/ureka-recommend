@@ -6,8 +6,14 @@ langfuse는 개발용 의존성이라 서버 이미지에는 없다(로컬·평�
 
 보내는 것: 단계 이름, 프롬프트 버전, 모델 이름, 시도 횟수, 지연, 토큰 수, 오류 코드, 요청 ID, 요청 종류, HTTP 상태.
 기본으로는 보내지 않는 것: 사용자 문장, 모델 출력. 두 번째 스위치(`LANGFUSE_CAPTURE_TEXT`)를 켰을 때만
-`Record.question`(사용자 질문)과 `Record.answer`(모델 출력)가 보낸다. 로컬·평가에서 프롬프트를 볼 때 쓰는 값이다.
-어떤 경우에도 보내지 않는 것: 프롬프트 본문, 검색 조건. 이 모듈의 함수는 그런 값을 인자로 받지 않는다.
+`Record.question`(사용자 질문)과 `Record.answer`(모델 출력 원문)가 보낸다. 로컬·평가에서 프롬프트를 볼 때 쓰는 값이다.
+모델 출력은 검증·가공 전 원문이다. 모델이 뽑은 조건(filters)이 들어 있고, 모델이 입력(이전 대화 조건 포함)을
+되풀이하면 그 내용도 그대로 실린다. 그래서 이 스위치는 실제 사용자 문장이 있는 환경에서 켜지 않는다.
+이 모듈이 직접 싣지 않는 것: 프롬프트 본문(시스템 지시문), 코드가 조립한 모델 입력 블록, 코드가 만든 최종 검색
+명세. 이 모듈의 함수는 그런 값을 인자로 받지 않는다.
+문장은 글자로만 보낸다. Langfuse SDK는 기록의 값(문자열 안의 JSON 포함)에서 data URI나 미디어 모양의 값을 찾으면
+풀어서 파일로 따로 올린다. 그래서 클라이언트를 만들기 전에 SDK의 파일 올리기 기능을 끄고
+(`LANGFUSE_MEDIA_UPLOAD_ENABLED=false`, SDK가 직접 읽는 환경 변수), 꺼진 것이 확인될 때만 문장 스위치를 켠다.
 
 Langfuse로 나가는 통로는 이 모듈 전용이다. 프로세스 공용 OpenTelemetry 통로에 붙이지 않고, Langfuse SDK가
 직접 만든 관측만 내보낸다. 같은 프로세스에 다른 LLM 계측이 들어와도 그쪽이 모은 내용은 여기로 나가지 않는다.
@@ -19,7 +25,9 @@ Langfuse로 나가는 통로는 이 모듈 전용이다. 프로세스 공용 Ope
 """
 
 import asyncio
+import json
 import logging
+import os
 import threading
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -33,6 +41,7 @@ SHUTDOWN_SECONDS = 5.0  # 종료할 때 남은 기록을 보내려고 기다리�
 EXPORT_TIMEOUT_SECONDS = 5  # Langfuse로 보내는 요청 하나의 제한 시간(뒤에서 도는 전송 스레드에만 걸린다)
 SDK_SCOPE = "langfuse-sdk"  # Langfuse SDK가 만든 관측의 계측 이름. 이 이름의 관측만 내보낸다
 SERVICE_NAME = "ureka-recommend"  # Langfuse 기록에 찍히는 서비스 이름
+MEDIA_SWITCH = "LANGFUSE_MEDIA_UPLOAD_ENABLED"  # SDK가 직접 읽는다. 기록 값의 data URI를 파일로 올리는 기능
 
 
 def own_observation(span: object) -> bool:
@@ -63,6 +72,7 @@ def start(app: FastAPI, settings: Settings) -> None:
         logger.warning("Langfuse client could not start; tracing stays off", exc_info=True)
         return
     try:
+        os.environ[MEDIA_SWITCH] = "false"  # 이 서비스는 파일을 올리지 않는다. 클라이언트를 만들기 전에 꺼야 한다
         app.state.langfuse = Langfuse(
             public_key=public,
             secret_key=secret,
@@ -76,7 +86,11 @@ def start(app: FastAPI, settings: Settings) -> None:
             should_export_span=own_observation,
             span_exporter=getattr(app.state, "langfuse_exporter", None),  # 시험에서만 넣는다
         )
-        app.state.langfuse_capture_text = settings.langfuse_capture_text  # 클라이언트가 떴을 때만 의미가 있다
+        if settings.langfuse_capture_text:
+            # 문장은 글자로만 나가야 한다. SDK의 파일 올리기가 꺼진 것이 확인될 때만 켠다
+            app.state.langfuse_capture_text = _media_off(app.state.langfuse)
+            if not app.state.langfuse_capture_text:
+                logger.warning("LANGFUSE_CAPTURE_TEXT is true but media upload is not confirmed off; text is not sent")
     except Exception:
         logger.warning("Langfuse client could not start; tracing stays off", exc_info=True)
 
@@ -106,6 +120,12 @@ async def stop(app: FastAPI) -> None:
             logger.warning("Langfuse shutdown did not finish in %.1fs; unsent records are dropped", SHUTDOWN_SECONDS)
     except Exception:
         logger.warning("Langfuse shutdown did not finish cleanly", exc_info=True)
+
+
+def _media_off(client: object) -> bool:
+    """SDK의 파일 올리기가 꺼져 있는가. 확인할 수 없으면(SDK 내부가 바뀐 경우 포함) 꺼지지 않은 것으로 본다."""
+    manager = getattr(getattr(client, "_resources", None), "_media_manager", None)
+    return getattr(manager, "_enabled", None) is False
 
 
 def _capture(app: FastAPI) -> bool:
@@ -159,9 +179,15 @@ class Record:
             self._update(input=text)
 
     def answer(self, output: object) -> None:
-        """모델 출력. LANGFUSE_CAPTURE_TEXT가 켜져 있을 때만 보낸다."""
-        if self._capture and output is not None:
-            self._update(output=output)
+        """모델 출력 원문. LANGFUSE_CAPTURE_TEXT가 켜져 있을 때만 보낸다. 한글이 그대로 보이게 JSON 문자열로 넘긴다."""
+        if not self._capture or output is None:
+            return
+        try:
+            text = json.dumps(output, ensure_ascii=False)
+        except (TypeError, ValueError):
+            logger.warning("Langfuse output could not be serialized; it is not sent")
+            return
+        self._update(output=text)
 
 
 @contextmanager
