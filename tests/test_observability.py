@@ -706,23 +706,40 @@ def test_text_with_a_lone_surrogate_still_reaches_the_wire_format(traced):
 
 
 def test_two_starts_at_the_same_time_leave_the_media_switch_as_it_was(monkeypatch):
-    # 잠금이 없으면: A가 false로 바꾼 사이 B가 그 false를 원래 값으로 읽고, A가 되돌린 뒤 B가 false로 "되돌려" 남긴다
+    # 잠금이 없으면: A가 false로 바꾼 사이 B가 그 false를 원래 값으로 읽고, A가 되돌린 뒤 B가 false로 "되돌려" 남긴다.
+    # 순서는 시간이 아니라 신호로 맞춘다. 시간 제한은 멈췄을 때 실패로 끝내는 데만 쓴다.
     import langfuse
 
-    inside, second_inside, first_done = threading.Event(), threading.Event(), threading.Event()
-    calls = itertools.count(1)
+    class WatchedLock:
+        """진짜 잠금을 감싸, 두 번째 스레드가 잠금 앞에 도착한 순간을 알린다."""
 
-    def slow_client(**fields):
+        def __init__(self):
+            self._lock, self._count = threading.Lock(), itertools.count(1)
+
+        def __enter__(self):
+            if next(self._count) == 2:
+                second_arrived.set()
+            self._lock.acquire()
+
+        def __exit__(self, *error):
+            self._lock.release()
+
+    first_inside, second_arrived, first_done = threading.Event(), threading.Event(), threading.Event()
+    calls, reached = itertools.count(1), []
+
+    def client(**fields):
         if next(calls) == 1:
-            inside.set()
-            second_inside.wait(0.5)  # 잠금이 있으면 두 번째는 들어오지 못해 시간이 지나서 풀린다
+            first_inside.set()
+            # 두 번째가 잠금 앞에 왔거나(잠금 있음) 생성자까지 들어올 때(잠금 없음)까지 임시 값을 유지한다
+            reached.append(second_arrived.wait(10))
         else:
-            second_inside.set()
-            first_done.wait(2)  # 잠금이 없을 때 첫 번째가 먼저 되돌리게 한다
+            second_arrived.set()
+            reached.append(first_done.wait(10))  # 잠금이 없을 때: 첫 번째가 먼저 되돌린 뒤에 두 번째가 되돌리게 한다
         return object()
 
     monkeypatch.setenv(observability.MEDIA_SWITCH, "true")
-    monkeypatch.setattr(langfuse, "Langfuse", slow_client)
+    monkeypatch.setattr(observability, "_MEDIA_SWITCH_LOCK", WatchedLock())
+    monkeypatch.setattr(langfuse, "Langfuse", client)
     config = settings(**KEYS, langfuse_capture_text=True)
 
     def first():
@@ -731,9 +748,10 @@ def test_two_starts_at_the_same_time_leave_the_media_switch_as_it_was(monkeypatc
 
     threads = [threading.Thread(target=first), threading.Thread(target=observability.start, args=(bare_app(), config))]
     threads[0].start()
-    assert inside.wait(2)
+    assert first_inside.wait(10)
     threads[1].start()
     for thread in threads:
-        thread.join(5)
+        thread.join(30)
     assert not any(thread.is_alive() for thread in threads)
+    assert reached == [True, True]  # 두 생성자 모두 기다리던 신호를 받았다(시간 초과로 지나가지 않았다)
     assert os.environ[observability.MEDIA_SWITCH] == "true"
