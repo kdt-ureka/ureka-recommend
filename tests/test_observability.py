@@ -5,6 +5,7 @@ import builtins
 import contextlib
 import itertools
 import json
+import os
 import subprocess
 import sys
 import time
@@ -631,3 +632,73 @@ def test_output_that_cannot_be_written_as_json_is_not_sent_and_raises_nothing(tr
         record.answer({"value": object()})
     by_name, _ = spans(application, exporter)
     assert "output" not in attributes(by_name["interpret"]) and "could not be serialized" in caplog.text
+
+
+def test_media_switch_is_only_changed_while_the_client_is_created(traced, monkeypatch):
+    # 문장 스위치가 꺼져 있으면 건드리지 않고, 켜져 있어도 만든 뒤에는 원래 값으로 되돌린다
+    for before in (None, "true"):
+        if before is None:
+            monkeypatch.delenv(observability.MEDIA_SWITCH, raising=False)
+        else:
+            monkeypatch.setenv(observability.MEDIA_SWITCH, before)
+        plain, _ = traced()
+        assert os.environ.get(observability.MEDIA_SWITCH) == before
+        assert plain.state.langfuse._resources._media_manager._enabled is True  # 문장을 안 보내면 SDK 기본 그대로
+        capturing, _ = traced(langfuse_capture_text=True)
+        assert os.environ.get(observability.MEDIA_SWITCH) == before
+        assert capturing.state.langfuse_capture_text is True
+
+
+def test_media_switch_is_restored_when_the_client_cannot_be_created(monkeypatch):
+    import langfuse
+
+    def broken(**fields):
+        assert os.environ[observability.MEDIA_SWITCH] == "false"  # 만드는 동안에는 꺼져 있다
+        raise RuntimeError("client is broken")
+
+    monkeypatch.setenv(observability.MEDIA_SWITCH, "true")
+    monkeypatch.setattr(langfuse, "Langfuse", broken)
+    application = bare_app()
+    observability.start(application, settings(**KEYS, langfuse_capture_text=True))
+    assert application.state.langfuse is None and application.state.langfuse_capture_text is False
+    assert os.environ[observability.MEDIA_SWITCH] == "true"
+
+
+def test_text_with_a_lone_surrogate_still_reaches_the_wire_format(traced):
+    # 짝 없는 surrogate가 있으면 UTF-8로 못 바꿔 전송 인코더가 값 전체를 뺀다. 그 글자만 표기를 바꿔 나머지는 남긴다
+    from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+
+    raw = {"clarify_question": "깨진 글자 \ud83d 뒤의 문장 WV9"}
+    application, exporter = traced(langfuse_capture_text=True)
+    # 실제 응답처럼 짝 없는 surrogate가 \\uXXXX 이스케이프로 들어온다(본문은 ASCII)
+    reply = {
+        "candidates": [{"content": {"parts": [{"text": json.dumps(raw)}]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 900, "candidatesTokenCount": 60},
+    }
+    wire = json.dumps(reply).encode("ascii")
+    application.state.genai_transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, content=wire, headers={"Content-Type": "application/json"})
+    )
+    with observability.request_span(application, "req-surrogate", "CHAT") as record:
+        record.question("질문 \ud83d QX7")
+        asyncio.run(
+            generate_json(
+                application,
+                settings(),
+                SYSTEM_TEXT,
+                SENTENCE,
+                {"type": "object"},
+                deadline(),
+                label=("interpret", "v-test"),
+                trace_output=True,
+            )
+        )
+    _, finished = spans(application, exporter)
+    sent = {}
+    for resource in encode_spans(finished).resource_spans:
+        for scope in resource.scope_spans:
+            for span in scope.spans:
+                for item in span.attributes:
+                    sent[(span.name, item.key.removeprefix("langfuse.observation."))] = item.value.string_value
+    assert json.loads(sent[("interpret", "output")]) == raw  # 표기만 바뀌고 같은 값으로 읽힌다
+    assert sent[("recommend", "input")] == "질문 \\ud83d QX7"

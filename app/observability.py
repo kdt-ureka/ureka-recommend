@@ -12,8 +12,9 @@ langfuse는 개발용 의존성이라 서버 이미지에는 없다(로컬·평�
 이 모듈이 직접 싣지 않는 것: 프롬프트 본문(시스템 지시문), 코드가 조립한 모델 입력 블록, 코드가 만든 최종 검색
 명세. 이 모듈의 함수는 그런 값을 인자로 받지 않는다.
 문장은 글자로만 보낸다. Langfuse SDK는 기록의 값(문자열 안의 JSON 포함)에서 data URI나 미디어 모양의 값을 찾으면
-풀어서 파일로 따로 올린다. 그래서 클라이언트를 만들기 전에 SDK의 파일 올리기 기능을 끄고
-(`LANGFUSE_MEDIA_UPLOAD_ENABLED=false`, SDK가 직접 읽는 환경 변수), 꺼진 것이 확인될 때만 문장 스위치를 켠다.
+풀어서 파일로 따로 올린다. 그래서 문장 스위치가 켜져 있으면 클라이언트를 만드는 동안만 SDK의 파일 올리기 기능을
+끄고(`LANGFUSE_MEDIA_UPLOAD_ENABLED=false`, SDK가 만들 때 한 번 읽는 환경 변수. 만든 뒤 원래 값으로 되돌린다),
+꺼진 것이 확인될 때만 문장을 보낸다.
 이것은 보내는 쪽만 막는다. Langfuse 서버는 받은 값이 data URI면 자체적으로 파일로 저장해 참조로 바꾼다(막지 않는다).
 
 Langfuse로 나가는 통로는 이 모듈 전용이다. 프로세스 공용 OpenTelemetry 통로에 붙이지 않고, Langfuse SDK가
@@ -72,8 +73,12 @@ def start(app: FastAPI, settings: Settings) -> None:
     except Exception:  # 가져오는 중에 난 다른 오류도 서비스 시작을 막지 않는다
         logger.warning("Langfuse client could not start; tracing stays off", exc_info=True)
         return
+    # 문장을 보낼 때만 SDK의 파일 올리기를 끈다. SDK는 이 값을 클라이언트를 만들 때 한 번 읽으므로, 만드는 동안만
+    # 바꾸고 원래 값으로 되돌린다(같은 프로세스의 다른 Langfuse 클라이언트에 영향을 남기지 않는다)
+    previous = os.environ.get(MEDIA_SWITCH)
     try:
-        os.environ[MEDIA_SWITCH] = "false"  # 이 서비스는 파일을 올리지 않는다. 클라이언트를 만들기 전에 꺼야 한다
+        if settings.langfuse_capture_text:
+            os.environ[MEDIA_SWITCH] = "false"
         app.state.langfuse = Langfuse(
             public_key=public,
             secret_key=secret,
@@ -94,6 +99,12 @@ def start(app: FastAPI, settings: Settings) -> None:
                 logger.warning("LANGFUSE_CAPTURE_TEXT is true but media upload is not confirmed off; text is not sent")
     except Exception:
         logger.warning("Langfuse client could not start; tracing stays off", exc_info=True)
+    finally:
+        if settings.langfuse_capture_text:
+            if previous is None:
+                os.environ.pop(MEDIA_SWITCH, None)
+            else:
+                os.environ[MEDIA_SWITCH] = previous
 
 
 def _shutdown(client: object) -> None:
@@ -121,6 +132,18 @@ async def stop(app: FastAPI) -> None:
             logger.warning("Langfuse shutdown did not finish in %.1fs; unsent records are dropped", SHUTDOWN_SECONDS)
     except Exception:
         logger.warning("Langfuse shutdown did not finish cleanly", exc_info=True)
+
+
+def _sendable(text: str) -> str:
+    """UTF-8로 보낼 수 없는 글자(짝 없는 surrogate)만 \\uXXXX 표기로 바꾼다.
+
+    그대로 두면 전송 단계에서 값 전체가 빠진다.
+    """
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")
+    return text
 
 
 def _media_off(client: object) -> bool:
@@ -177,7 +200,7 @@ class Record:
     def question(self, text: str | None) -> None:
         """사용자 질문. LANGFUSE_CAPTURE_TEXT가 켜져 있을 때만 보낸다."""
         if self._capture and text:
-            self._update(input=text)
+            self._update(input=_sendable(text))
 
     def answer(self, output: object) -> None:
         """모델 출력 원문. LANGFUSE_CAPTURE_TEXT가 켜져 있을 때만 보낸다. 한글이 그대로 보이게 JSON 문자열로 넘긴다."""
@@ -188,7 +211,7 @@ class Record:
         except (TypeError, ValueError):
             logger.warning("Langfuse output could not be serialized; it is not sent")
             return
-        self._update(output=text)
+        self._update(output=_sendable(text))
 
 
 @contextmanager

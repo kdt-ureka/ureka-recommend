@@ -46,8 +46,8 @@ class Settings(BaseSettings):
     langfuse_enabled: bool = False
     # 사용자 질문과 해석 호출의 모델 출력 원문도 함께 보낸다. 기본은 꺼짐(숫자·버전만). 로컬·평가에서 프롬프트를
     # 볼 때만 켠다. 출력 원문에는 모델이 뽑은 조건이 들어 있고 모델이 입력을 되풀이하면 그것도 실리므로, 실제
-    # 사용자 문장이 있는 환경에서는 켜지 않는다. 프롬프트 본문은 켜도 보내지 않는다. langfuse_enabled가 꺼져 있으면
-    # 이 값은 쓰이지 않는다.
+    # 사용자 문장이 있는 환경에서는 켜지 않는다. 프롬프트 본문은 추적 코드가 직접 싣지 않는다(모델이 되풀이하면
+    # 출력에 실릴 수 있다). langfuse_enabled가 꺼져 있으면 이 값은 쓰이지 않는다.
     langfuse_capture_text: bool = False
     langfuse_public_key: SecretStr = SecretStr("")
     langfuse_secret_key: SecretStr = SecretStr("")
