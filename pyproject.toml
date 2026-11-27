@@ -10,13 +10,13 @@ dependencies = [
   "pydantic-settings>=2.6,<3",
   "psycopg[binary]>=3.2,<4",
   "httpx>=0.27,<1",
-  "langfuse>=5.2,<6",
 ]
 
 [project.optional-dependencies]
 dev = [
   "pytest>=8.3,<10",
   "ruff>=0.8,<1",
+  "langfuse>=5.2,<6",  # 로컬·평가 전용(이슈 #61). 서버 이미지에는 넣지 않는다
 ]
 
 [build-system]
