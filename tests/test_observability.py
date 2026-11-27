@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -702,3 +703,37 @@ def test_text_with_a_lone_surrogate_still_reaches_the_wire_format(traced):
                     sent[(span.name, item.key.removeprefix("langfuse.observation."))] = item.value.string_value
     assert json.loads(sent[("interpret", "output")]) == raw  # 표기만 바뀌고 같은 값으로 읽힌다
     assert sent[("recommend", "input")] == "질문 \\ud83d QX7"
+
+
+def test_two_starts_at_the_same_time_leave_the_media_switch_as_it_was(monkeypatch):
+    # 잠금이 없으면: A가 false로 바꾼 사이 B가 그 false를 원래 값으로 읽고, A가 되돌린 뒤 B가 false로 "되돌려" 남긴다
+    import langfuse
+
+    inside, second_inside, first_done = threading.Event(), threading.Event(), threading.Event()
+    calls = itertools.count(1)
+
+    def slow_client(**fields):
+        if next(calls) == 1:
+            inside.set()
+            second_inside.wait(0.5)  # 잠금이 있으면 두 번째는 들어오지 못해 시간이 지나서 풀린다
+        else:
+            second_inside.set()
+            first_done.wait(2)  # 잠금이 없을 때 첫 번째가 먼저 되돌리게 한다
+        return object()
+
+    monkeypatch.setenv(observability.MEDIA_SWITCH, "true")
+    monkeypatch.setattr(langfuse, "Langfuse", slow_client)
+    config = settings(**KEYS, langfuse_capture_text=True)
+
+    def first():
+        observability.start(bare_app(), config)
+        first_done.set()
+
+    threads = [threading.Thread(target=first), threading.Thread(target=observability.start, args=(bare_app(), config))]
+    threads[0].start()
+    assert inside.wait(2)
+    threads[1].start()
+    for thread in threads:
+        thread.join(5)
+    assert not any(thread.is_alive() for thread in threads)
+    assert os.environ[observability.MEDIA_SWITCH] == "true"

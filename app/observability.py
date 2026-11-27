@@ -44,6 +44,7 @@ EXPORT_TIMEOUT_SECONDS = 5  # Langfuse로 보내는 요청 하나의 제한 시�
 SDK_SCOPE = "langfuse-sdk"  # Langfuse SDK가 만든 관측의 계측 이름. 이 이름의 관측만 내보낸다
 SERVICE_NAME = "ureka-recommend"  # Langfuse 기록에 찍히는 서비스 이름
 MEDIA_SWITCH = "LANGFUSE_MEDIA_UPLOAD_ENABLED"  # SDK가 직접 읽는다. 기록 값의 data URI를 파일로 올리는 기능
+_MEDIA_SWITCH_LOCK = threading.Lock()  # 환경 변수를 잠깐 바꾸는 구간을 한 번에 하나만 지나가게 한다
 
 
 def own_observation(span: object) -> bool:
@@ -74,37 +75,42 @@ def start(app: FastAPI, settings: Settings) -> None:
         logger.warning("Langfuse client could not start; tracing stays off", exc_info=True)
         return
     # 문장을 보낼 때만 SDK의 파일 올리기를 끈다. SDK는 이 값을 클라이언트를 만들 때 한 번 읽으므로, 만드는 동안만
-    # 바꾸고 원래 값으로 되돌린다(같은 프로세스의 다른 Langfuse 클라이언트에 영향을 남기지 않는다)
-    previous = os.environ.get(MEDIA_SWITCH)
-    try:
-        if settings.langfuse_capture_text:
-            os.environ[MEDIA_SWITCH] = "false"
-        app.state.langfuse = Langfuse(
-            public_key=public,
-            secret_key=secret,
-            base_url=settings.langfuse_base_url,
-            environment=settings.langfuse_environment or None,
-            timeout=EXPORT_TIMEOUT_SECONDS,
-            # 전용 통로: 프로세스 공용 통로에 등록하지 않는다. 종료는 stop()이 맡는다
-            tracer_provider=TracerProvider(
-                resource=Resource.create({"service.name": SERVICE_NAME}), shutdown_on_exit=False
-            ),
-            should_export_span=own_observation,
-            span_exporter=getattr(app.state, "langfuse_exporter", None),  # 시험에서만 넣는다
-        )
-        if settings.langfuse_capture_text:
-            # 문장은 글자로만 나가야 한다. SDK의 파일 올리기가 꺼진 것이 확인될 때만 켠다
-            app.state.langfuse_capture_text = _media_off(app.state.langfuse)
-            if not app.state.langfuse_capture_text:
-                logger.warning("LANGFUSE_CAPTURE_TEXT is true but media upload is not confirmed off; text is not sent")
-    except Exception:
-        logger.warning("Langfuse client could not start; tracing stays off", exc_info=True)
-    finally:
-        if settings.langfuse_capture_text:
-            if previous is None:
-                os.environ.pop(MEDIA_SWITCH, None)
-            else:
-                os.environ[MEDIA_SWITCH] = previous
+    # 바꾸고 원래 값으로 되돌린다. 읽기부터 되돌리기까지 잠가서, 이 함수가 동시에 두 번 돌아도 서로의 임시 값을
+    # 원래 값으로 착각하지 않게 한다. 한계: 이 모듈 밖의 코드가 그 사이에 Langfuse 클라이언트를 만들면 임시 값을
+    # 읽을 수 있다(이 서비스에는 그런 코드가 없다).
+    with _MEDIA_SWITCH_LOCK:
+        previous = os.environ.get(MEDIA_SWITCH)
+        try:
+            if settings.langfuse_capture_text:
+                os.environ[MEDIA_SWITCH] = "false"
+            app.state.langfuse = Langfuse(
+                public_key=public,
+                secret_key=secret,
+                base_url=settings.langfuse_base_url,
+                environment=settings.langfuse_environment or None,
+                timeout=EXPORT_TIMEOUT_SECONDS,
+                # 전용 통로: 프로세스 공용 통로에 등록하지 않는다. 종료는 stop()이 맡는다
+                tracer_provider=TracerProvider(
+                    resource=Resource.create({"service.name": SERVICE_NAME}), shutdown_on_exit=False
+                ),
+                should_export_span=own_observation,
+                span_exporter=getattr(app.state, "langfuse_exporter", None),  # 시험에서만 넣는다
+            )
+            if settings.langfuse_capture_text:
+                # 문장은 글자로만 나가야 한다. SDK의 파일 올리기가 꺼진 것이 확인될 때만 켠다
+                app.state.langfuse_capture_text = _media_off(app.state.langfuse)
+                if not app.state.langfuse_capture_text:
+                    logger.warning(
+                        "LANGFUSE_CAPTURE_TEXT is true but media upload is not confirmed off; text is not sent"
+                    )
+        except Exception:
+            logger.warning("Langfuse client could not start; tracing stays off", exc_info=True)
+        finally:
+            if settings.langfuse_capture_text:
+                if previous is None:
+                    os.environ.pop(MEDIA_SWITCH, None)
+                else:
+                    os.environ[MEDIA_SWITCH] = previous
 
 
 def _shutdown(client: object) -> None:
