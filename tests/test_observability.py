@@ -722,10 +722,11 @@ def test_two_starts_at_the_same_time_leave_the_media_switch_as_it_was(monkeypatc
             self._lock.acquire()
 
         def __exit__(self, *error):
+            at_release.append(os.environ.get(observability.MEDIA_SWITCH))  # 잠금을 놓기 직전의 값
             self._lock.release()
 
     first_inside, second_arrived, first_done = threading.Event(), threading.Event(), threading.Event()
-    calls, reached = itertools.count(1), []
+    calls, reached, at_release = itertools.count(1), [], []
 
     def client(**fields):
         if next(calls) == 1:
@@ -754,4 +755,6 @@ def test_two_starts_at_the_same_time_leave_the_media_switch_as_it_was(monkeypatc
         thread.join(30)
     assert not any(thread.is_alive() for thread in threads)
     assert reached == [True, True]  # 두 생성자 모두 기다리던 신호를 받았다(시간 초과로 지나가지 않았다)
+    # 두 시작 모두 잠금을 놓기 전에 이미 원래 값으로 되돌렸다. 끝 값만 보면 되돌리기가 잠금 밖으로 나간 것을 놓친다
+    assert at_release == ["true", "true"]
     assert os.environ[observability.MEDIA_SWITCH] == "true"
