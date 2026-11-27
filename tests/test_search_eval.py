@@ -1,17 +1,36 @@
 """검색 평가 코드(eval/search_eval.py)의 조건 변환·지표 계산. DB와 실제 평가 데이터 없이 가짜 값으로만 본다."""
 
+import csv
+import importlib
 import json
+import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+
+from app.errors import SearchError
+from tests.test_search_v2 import make_result
 
 if not (Path(__file__).resolve().parents[1] / "eval" / "search_eval.py").is_file():
     # Docker 이미지의 테스트 단계는 app과 tests만 복사한다. eval은 이미지에 넣지 않으므로 거기서는 건너뛴다.
     pytest.skip("eval 폴더가 없는 환경", allow_module_level=True)
 
-from eval import search_eval  # noqa: E402
+# import 문으로 쓰지 않는다. eval 폴더가 없는 환경(Docker)에서는 ruff가 이 이름을 외부 패키지로 보고
+# import 순서를 다르게 요구한다(로컬과 Docker의 린트 결과가 달라진다).
+search_eval = importlib.import_module("eval.search_eval")
 
 PROVIDERS = {"netflix": "00000000-0000-7000-8000-000000000011", "watcha": "00000000-0000-7000-8000-000000000016"}
+
+
+def plain(raw, spec):
+    """계약 검사 없이 키만 꺼내는 판독기(채점·흐름 시험용). 실제 판독기는 따로 시험한다."""
+    make = SimpleNamespace
+    return make(
+        relevance=[make(content_key=row["content_key"]) for row in raw["relevance"]],
+        famous=[make(content_key=row["content_key"]) for row in raw["famous"]],
+        search_record={"semantic_pool_size": raw["metadata"].get("semantic_pool_size")},
+    )
 
 
 def question(qid: str, hard: dict, gold: list[str], text: str = "") -> dict:
@@ -33,7 +52,7 @@ def test_convert_moves_every_supported_condition():
         "release_year_min": "2010",
         "origin_country_any": ["KR"],
         "original_language": "ko",
-        "certification_any": ["전체관람가", "15세"],
+        "certification_any": ["전체관람가", "12", "15세"],
         "cast_names_any": ["가상 배우"],
         "on_netflix": True,
         "on_watcha": None,
@@ -60,6 +79,34 @@ def test_convert_reports_what_it_could_not_move():
     assert filters == {"genres_any": [18, 10766]}
     assert otts == []
     assert lost == ["genre:스포츠", "certification:미정", "ott:tving"]
+
+
+def test_convert_moves_excluded_genres():
+    filters, _, lost = search_eval.convert({"genres_none": ["공포", "로맨스", "스포츠"]}, {})
+    assert filters == {"genres_none": [27, 10749]} and lost == ["genre:스포츠"]
+    search_eval.build_spec(filters, [], 20)
+
+
+def test_convert_reports_unknown_keys_and_widened_conditions():
+    hard = {
+        "media_type": "tv",
+        "tv_type_any": ["Scripted", "Reality"],
+        "certification_any": ["12", "19"],
+        "keywords_any": ["가상"],
+        "content_group": "anime",
+        "empty_unknown": [],
+    }
+    filters, _, lost = search_eval.convert(hard, {})
+    assert filters == {"media": "tv", "rating_max": "19"}
+    assert lost == ["unknown:keywords_any", "approx:tv_type_any", "content_group:anime", "approx:certification_any"]
+    assert search_eval.convert({"media_type": "game"}, {})[2] == ["unknown:media_type=game"]
+    assert search_eval.convert({"genres_all": ["SF", "코미디"]}, {})[2] == ["approx:genres_all"]
+    assert search_eval.convert({"genres_all": ["SF"], "media_type": "movie"}, {})[2] == []
+
+
+def test_exact_rating_lists_are_not_marked_as_approximation():
+    assert search_eval.convert({"certification_any": ["전체관람가"]}, {}) == ({"rating_max": "ALL"}, [], [])
+    assert search_eval.convert({"certification_any": ["12", "ALL", "15세"]}, {}) == ({"rating_max": "15"}, [], [])
 
 
 @pytest.mark.parametrize(
@@ -102,6 +149,19 @@ def test_score_without_results_or_hits():
     assert (late["Hit@10"], late["MRR@10"], late["Recall@20"]) == (0.0, 0.0, 1.0)  # 11위는 상위 10편 밖이다
 
 
+def test_score_rejects_duplicate_keys():
+    with pytest.raises(ValueError, match="두 번"):
+        search_eval.score(["movie:1", "movie:1"], {"movie:1"}, {})
+
+
+def test_ndcg_is_not_a_lower_bound():
+    """돌려받은 상위 10편 안에서만 이상 순위를 만들기 때문에, 판정이 늘면 값이 내려갈 수 있다(README에 적은 한계)."""
+    ranked = ["movie:1", "movie:2", "movie:3"]
+    before = search_eval.score(ranked, {"movie:1"}, {})["nDCG@10"]
+    after = search_eval.score(ranked, {"movie:1"}, {"movie:3": 3})["nDCG@10"]
+    assert before == 1.0 and after < before
+
+
 def test_ndcg_rewards_earlier_hits():
     assert search_eval.ndcg([1, 0, 0]) == 1.0
     assert search_eval.ndcg([0, 0, 1]) < search_eval.ndcg([0, 1, 0]) < 1.0
@@ -122,7 +182,14 @@ def test_evaluate_sends_unit_vector_and_valid_spec():
 
     questions = [question("q1", {"media_type": "movie", "genres_any": ["스포츠"]}, ["movie:2", "movie:9"], "문장")]
     rows, raw = search_eval.evaluate(
-        questions, {"문장": [3.0, 4.0]}, {("q1", "movie:1"): 3, ("q2", "movie:2"): 0}, {}, {"movie:2"}, search, 20
+        questions,
+        {"문장": [3.0, 4.0]},
+        {("q1", "movie:1"): 3, ("q2", "movie:2"): 0},
+        {},
+        {"movie:2"},
+        search,
+        20,
+        plain,
     )
     vector, spec = calls[0]
     assert vector == [0.6, 0.8]
@@ -130,7 +197,7 @@ def test_evaluate_sends_unit_vector_and_valid_spec():
     assert spec["preference"]["genre_enabled"] is False and spec["excluded_content_ids"] == []
     row = rows[0]
     assert (row["P@10"], row["MRR@10"], row["Recall@20"], row["결과 수"], row["후보 풀"]) == (0.2, 0.5, 0.5, 2, 7)
-    assert (row["DB에 없는 정답"], row["옮기지 못한 조건"], row["오류"]) == (1, "genre:스포츠", "")
+    assert (row["DB에 없는 정답"], row["손실·근사 조건"], row["오류"]) == (1, "genre:스포츠", "")
     assert raw[0]["relevance"] == ["movie:1", "movie:2"] and raw[0]["famous"] == ["movie:3"]
 
 
@@ -143,6 +210,56 @@ def test_evaluate_keeps_failed_question_as_zero():
     assert search_eval.summarize(rows)["Hit@10"] == 0.0  # 오류 문항을 평균에서 빼지 않는다
 
 
+def run_one(result, hard=None, gold=("movie:1",)):
+    """실제 판독기(parse_result)로 한 문항을 돌린다. `result`는 보낸 spec을 받아 응답을 만드는 함수다."""
+    questions = [question("q1", hard or {}, list(gold))]
+    rows, raw = search_eval.evaluate(questions, {"q1": [1.0]}, {}, {}, set(), lambda vector, spec: result(spec), 20)
+    return rows[0], raw[0]
+
+
+def test_valid_contract_result_is_scored():
+    row, raw = run_one(lambda spec: make_result(spec, relevance=3, famous=1, preference=0.0))
+    assert row["오류"] == "" and row["status"] == "OK" and row["결과 수"] == 3
+    assert len(raw["relevance"]) == 3 and len(raw["famous"]) == 1
+
+
+def test_result_that_breaks_the_contract_is_not_scored():
+    """정답 작품이 들어 있어도 status가 OK가 아니거나 같은 작품이 두 번 오면 점수에 넣지 않는다."""
+
+    def bad_status(spec):
+        return {**make_result(spec, relevance=3, famous=0, preference=0.0), "status": "DEGRADED"}
+
+    def duplicated(spec):
+        result = make_result(spec, relevance=2, famous=0, preference=0.0)
+        return {**result, "relevance": [result["relevance"][0], result["relevance"][0]]}
+
+    for result in (bad_status, duplicated, lambda spec: None, lambda spec: {"relevance": [{"content_key": "movie:1"}]}):
+        gold = [row["content_key"] for row in make_result(search_eval.build_spec({}, [], 20), 3, 0, 0.0)["relevance"]]
+        row, raw = run_one(result, gold=gold)
+        assert row["오류"].startswith("SearchError") and row["status"] == "error"
+        assert (row["Hit@10"], row["Recall@20"], row["결과 수"], raw["relevance"]) == (0.0, 0.0, 0, [])
+
+
+def test_question_with_broken_conditions_fails_alone():
+    """조건 변환·입력 검사에서 실패한 문항만 오류가 되고 다음 문항은 계속 채점한다."""
+    questions = [
+        {**question("q1", {}, ["movie:1"]), "structured_query": "{깨진 JSON"},
+        question("q2", {"release_year_min": 2020, "release_year_max": 2010}, ["movie:1"]),
+        question("q3", {"runtime_max": "두 시간"}, ["movie:1"]),
+        question("q4", {}, ["movie:1"]),
+    ]
+    vectors = {q["qid"]: [1.0] for q in questions}
+    calls = []
+
+    def search(vector, spec):
+        calls.append(spec)
+        return make_result(spec, relevance=2, famous=0, preference=0.0)
+
+    rows, _ = search_eval.evaluate(questions, vectors, {}, {}, set(), search, 20)
+    assert [bool(row["오류"]) for row in rows] == [True, True, True, False]
+    assert rows[1]["오류"].startswith(SearchError.__name__) and len(calls) == 1  # 깨진 조건으로는 검색하지 않는다
+
+
 def test_evaluate_stops_when_a_vector_is_missing():
     with pytest.raises(SystemExit, match="q1"):
         search_eval.evaluate([question("q1", {}, ["movie:1"])], {}, {}, {}, set(), lambda v, s: {}, 20)
@@ -153,42 +270,88 @@ def test_unit_rejects_zero_vector():
         search_eval.unit([0.0, 0.0])
 
 
-def test_data_inside_repository_is_refused(tmp_path):
+def test_data_folder_inside_any_git_repository_is_refused(tmp_path):
     with pytest.raises(SystemExit, match="저장소 밖"):
-        search_eval.outside_repo(search_eval.REPO / "eval" / "data")
-    assert search_eval.outside_repo(tmp_path) == tmp_path.resolve()
+        search_eval.data_folder(Path(search_eval.__file__).parent)  # 이 저장소 안
+    other = tmp_path / "other-repo"
+    (other / ".git").mkdir(parents=True)
+    (other / "data").mkdir()
+    with pytest.raises(SystemExit, match="저장소 밖"):
+        search_eval.data_folder(other / "data")  # 다른 저장소 안
+    link = tmp_path / "link"
+    link.symlink_to(other / "data", target_is_directory=True)
+    with pytest.raises(SystemExit, match="저장소 밖"):
+        search_eval.data_folder(link)  # 링크로 가리켜도 실제 위치로 판단한다
+    with pytest.raises(SystemExit, match="없다"):
+        search_eval.data_folder(tmp_path / "missing")
+    plain_folder = tmp_path / "data"
+    plain_folder.mkdir()
+    assert search_eval.data_folder(plain_folder) == plain_folder.resolve()
 
 
-def test_main_writes_results_outside_repository(tmp_path, monkeypatch):
-    rows = [question("q1", {"media_type": "movie"}, ["movie:1"], "문장")]
-    with open(tmp_path / "questions.csv", "w", encoding="utf-8", newline="") as handle:
-        import csv
-
+def write_inputs(folder: Path) -> None:
+    rows = [question("q1", {"media_type": "movie", "genres_any": ["스포츠"]}, ["movie:1"], "문장")]
+    with open(folder / "questions.csv", "w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    (tmp_path / "query_vectors.json").write_text(json.dumps({"문장": [1.0, 0.0]}), encoding="utf-8")
+    (folder / "query_vectors.json").write_text(json.dumps({"문장": [1.0, 0.0]}), encoding="utf-8")
 
-    class Fake:
-        def __init__(self, *args):
-            pass
 
-        def rows(self, statement):
-            if "ott_providers" in statement:
-                return [["netflix", PROVIDERS["netflix"]]]
-            return [["1"]] if "count" in statement else [["movie:1"]]
+class FakeDatabase:
+    def __init__(self, *args):
+        pass
 
-        def search(self, vector, spec):
-            return {"status": "OK", "relevance": [{"content_key": "movie:1"}], "famous": [], "metadata": {}}
+    def rows(self, statement):
+        if "ott_providers" in statement:
+            return [["netflix", PROVIDERS["netflix"]]]
+        return [["1"]] if "count" in statement else [["movie:1"]]
 
-    monkeypatch.setattr(search_eval, "Database", Fake)
+    def search(self, vector, spec):
+        return make_result(spec, relevance=2, famous=0, preference=0.0)
+
+
+@pytest.mark.parametrize("name", ["/abs/path", "../up", "a/b", "", ".hidden", "이름", "a" * 65])
+def test_run_name_must_be_one_plain_path_element(tmp_path, monkeypatch, name):
+    write_inputs(tmp_path)
+    monkeypatch.setattr(search_eval, "Database", FakeDatabase)
+    with pytest.raises(SystemExit, match="실행 이름"):
+        search_eval.main(["--data", str(tmp_path), "--run", name])
+    assert not (tmp_path / "out").exists()
+
+
+def test_links_that_leave_the_data_folder_are_refused(tmp_path, monkeypatch):
+    """결과 폴더나 입력 파일이 링크로 데이터 폴더 밖을 가리키면 읽지도 쓰지도 않는다."""
+    monkeypatch.setattr(search_eval, "Database", FakeDatabase)
+    data, elsewhere = tmp_path / "data", tmp_path / "elsewhere"
+    data.mkdir()
+    elsewhere.mkdir()
+    write_inputs(data)
+    (data / "out").symlink_to(elsewhere, target_is_directory=True)
+    with pytest.raises(SystemExit, match="데이터 폴더 밖"):
+        search_eval.main(["--data", str(data), "--run", "r1"])
+    assert os.listdir(elsewhere) == []
+
+    (data / "out").unlink()
+    write_inputs(elsewhere)
+    (data / "questions.csv").unlink()
+    (data / "questions.csv").symlink_to(elsewhere / "questions.csv")
+    with pytest.raises(SystemExit, match="데이터 폴더 밖"):
+        search_eval.main(["--data", str(data), "--run", "r1"])
+    assert not (data / "out").exists()
+
+
+def test_main_writes_files_and_prints_no_scores(tmp_path, monkeypatch, capsys):
+    write_inputs(tmp_path)
+    monkeypatch.setattr(search_eval, "Database", FakeDatabase)
     assert search_eval.main(["--data", str(tmp_path), "--run", "r1"]) == 0
     summary = json.loads((tmp_path / "out" / "r1" / "summary.json").read_text(encoding="utf-8"))
-    assert (
-        summary["전체"]["Hit@10"] == 1.0
-        and summary["errors"] == []
-        and set(summary["inputs"]) == {"questions", "vectors"}
-    )
+    assert summary["errors"] == [] and set(summary["inputs"]) == {"questions", "vectors"}
+    assert summary["lostConditions"] == {"q1": "genre:스포츠"} and summary["전체"]["문항"] == 1
     assert (tmp_path / "out" / "r1" / "per_question.csv").is_file()
+    printed = capsys.readouterr().out
+    assert '"문항": 1' in printed and '"오류": 0' in printed and '"손실·근사 문항": 1' in printed
+    for hidden in ("Hit@10", "MRR@10", "P@10", "Recall@20", "스포츠", "movie:"):
+        assert hidden not in printed  # 수치·조건 원문·작품 키는 화면에 찍지 않는다
     with pytest.raises(SystemExit, match="이미 있는"):
         search_eval.main(["--data", str(tmp_path), "--run", "r1"])

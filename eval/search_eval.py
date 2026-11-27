@@ -3,7 +3,8 @@
 해석(LLM)과 추천 이유 생성은 거치지 않는다. 모델을 부르지 않으므로 비용이 없다. 질문 벡터는 미리 저장한 파일에서만
 읽고, 파일에 없는 질문이 있으면 임베딩하지 않고 멈춘다. 사용법과 준비물은 eval/README.md.
 
-정답표·질문 벡터·판정 기록·결과는 저장소에 넣지 않는다(TMDB 데이터 포함). 저장소 안의 경로를 주면 시작하지 않는다.
+정답표·질문 벡터·판정 기록·결과는 저장소에 넣지 않는다(TMDB 데이터 포함). 데이터 폴더가 git 저장소 안이거나 입력·결과의
+실제 위치(링크를 따라간 곳)가 데이터 폴더 밖이면 시작하지 않는다. 화면에는 수치를 찍지 않고 파일에만 남긴다.
 """
 
 import argparse
@@ -12,16 +13,17 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
 
 from app import genres
+from app.candidates import CandidateSet
 from app.mapping import PROFILE
-from app.search_v2 import CONTRACT_VERSION, POLICY_VERSION, RATING_RANK, validate_body
+from app.search_v2 import CONTRACT_VERSION, POLICY_VERSION, RATING_RANK, parse_result, validate_body
 
-REPO = Path(__file__).resolve().parents[1]
 DSN_ENV = "EVAL_PG_DSN"
 MAPPING_VERSION = "genre-map-v1"
 GENRE_ALIAS = {"Adventure": "모험", "Fantasy": "판타지"}  # 정답표에 영어로 적힌 장르
@@ -44,20 +46,30 @@ INT_KEYS = (
     "release_year_min",
     "release_year_max",
 )
+KNOWN_KEYS = frozenset(
+    {"media_type", "tv_type_any", "content_group", "genres_any", "genres_all", "genres_none", "cast_names_any"}
+    | {"origin_country_any", "original_language", "certification_any", *INT_KEYS, *OTT_CODES}
+)
+EMPTY = (None, "", [], False)
+RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 METRICS = ("P@10", "P@10(정답표만)", "nDCG@10", "Hit@10", "MRR@10", "Recall@20")
-Search = Callable[[list[float], dict], dict]
+Search = Callable[[list[float], dict], object]
+Parse = Callable[[object, dict], CandidateSet]
 
 
 # ---------------------------------------------------------------- 정답 조건 → 검색 입력
 
 
 def convert(hard: dict, providers: dict[str, str]) -> tuple[dict, list[str], list[str]]:
-    """정답표의 hard_filters를 (v2 filters, OTT 제공자 ID, 옮기지 못한 조건)으로 바꾼다.
+    """정답표의 hard_filters를 (v2 filters, OTT 제공자 ID, 손실·근사 목록)으로 바꾼다.
 
-    옮기지 못한 조건은 조용히 버리지 않고 이름을 돌려줘 결과에 남긴다(예: TMDB 장르에 없는 "스포츠").
+    조건을 조용히 버리거나 넓히지 않는다. 세 번째 값에 이름을 남긴다.
+      `genre:`·`certification:`·`ott:`·`content_group:` 값을 검색 입력으로 옮기지 못해 그 조건 없이 검색한다
+      `unknown:` 이 코드가 모르는 키에 값이 있다(그 조건 없이 검색한다)
+      `approx:` 옮겼지만 뜻이 정답표보다 넓다(아래 각 줄의 설명)
     """
     filters: dict = {}
-    lost: list[str] = []
+    lost: list[str] = [f"unknown:{key}" for key in hard if key not in KNOWN_KEYS and hard[key] not in EMPTY]
     media, tv_types = hard.get("media_type"), set(hard.get("tv_type_any") or [])
     if media == "movie":
         filters["media"] = "movie"
@@ -68,19 +80,32 @@ def convert(hard: dict, providers: dict[str, str]) -> tuple[dict, list[str], lis
             filters["media"] = "series"
         else:
             filters["media"] = "tv"
+            if tv_types:
+                lost.append("approx:tv_type_any")  # 섞인 종류나 모르는 종류는 TV 전체로 넓어진다
+    elif media not in EMPTY:
+        lost.append(f"unknown:media_type={media}")
     tv = filters.get("media") in ("tv", "series", "variety")
 
     any_names = [GENRE_ALIAS.get(name, name) for name in hard.get("genres_any") or []]
-    if hard.get("content_group") in ("documentary", "다큐멘터리"):
+    group = hard.get("content_group")
+    if group in ("documentary", "다큐멘터리"):
         any_names.append("다큐멘터리")
+    elif group not in EMPTY:
+        lost.append(f"content_group:{group}")
     all_names = [GENRE_ALIAS.get(name, name) for name in hard.get("genres_all") or []]
-    lost += [f"genre:{name}" for name in [*any_names, *all_names] if name not in genres.COMMON_GENRES]
+    none_names = [GENRE_ALIAS.get(name, name) for name in hard.get("genres_none") or []]
+    lost += [f"genre:{name}" for name in [*any_names, *all_names, *none_names] if name not in genres.COMMON_GENRES]
     any_names = [name for name in any_names if name in genres.COMMON_GENRES]
     all_names = [name for name in all_names if name in genres.COMMON_GENRES]
+    none_names = [name for name in none_names if name in genres.COMMON_GENRES]
     if any_names:
         filters["genres_any"] = genres.any_ids(any_names, tv)
     if all_names:
         filters["genres_all"] = genres.all_ids(all_names, tv)
+        if "media" not in filters and any(name in genres.TV_REPLACEMENT_IDS for name in all_names):
+            lost.append("approx:genres_all")  # 매체가 없으면 영화 번호만 써서 TV 번호를 가진 작품이 빠진다
+    if none_names:
+        filters["genres_none"] = genres.any_ids(none_names, tv)
 
     for key in INT_KEYS:
         if hard.get(key) not in (None, "", []):
@@ -98,7 +123,10 @@ def convert(hard: dict, providers: dict[str, str]) -> tuple[dict, list[str], lis
         else:
             ratings.append(rating)
     if ratings:
-        filters["rating_max"] = max(ratings, key=RATING_RANK.__getitem__)
+        top = max(ratings, key=RATING_RANK.__getitem__)
+        filters["rating_max"] = top
+        if set(ratings) != {name for name, rank in RATING_RANK.items() if rank <= RATING_RANK[top]}:
+            lost.append("approx:certification_any")  # 목록을 "이 등급 이하"로 바꿔 목록에 없는 낮은 등급도 들어온다
     if hard.get("cast_names_any"):
         filters["people"] = list(hard["cast_names_any"])
 
@@ -152,9 +180,13 @@ def ndcg(relevances: list[float], k: int = 10) -> float:
 def score(ranked: list[str], gold: set[str], judged: dict[str, int]) -> dict:
     """한 문항의 지표. `ranked`는 검색이 돌려준 순서, `judged`는 이 문항의 작품별 판정 점수(0~3).
 
-    맞음 = 정답표 작품이거나 판정 2점 이상. 판정 기록이 없는 작품은 틀림으로 세므로 P@10·nDCG@10은 하한이다.
+    맞음 = 정답표 작품이거나 판정 2점 이상. 판정 기록이 없는 작품은 틀림으로 세므로 P@10은 하한이다.
     P@10(정답표만)·Hit@10·MRR@10·Recall@20은 정답표만 쓴다. P@10의 분모는 결과가 10편보다 적어도 10이다.
+    nDCG@10은 예전 평가(평가 v4)와 같은 정의다: 이상 순위를 돌려받은 상위 10편 안에서만 만든다. 돌려받지 못한 정답은
+    분모에 없어서 하한이 아니고, 판정이 늘면 내려갈 수도 있다. 과거 수치와 맞춰 볼 때만 쓰고 전후 비교에는 쓰지 않는다.
     """
+    if len(set(ranked)) != len(ranked):
+        raise ValueError("순위에 같은 작품이 두 번 있다")
     top10 = ranked[:10]
     okay = [key in gold or judged.get(key, -1) >= 2 for key in top10]
     hit = [key in gold for key in ranked]
@@ -190,8 +222,13 @@ def evaluate(
     known: set[str],
     search: Search,
     limit: int,
+    parse: Parse = parse_result,
 ) -> tuple[list[dict], list[dict]]:
-    """문항마다 검색을 한 번 부르고 (문항별 지표, 원본 결과)를 돌려준다. 검색 오류는 그 문항의 오류로 남긴다."""
+    """문항마다 검색을 한 번 부르고 (문항별 지표, 원본 결과)를 돌려준다.
+
+    응답은 서비스 어댑터의 결과 검사(`parse_result`)를 통과해야 채점한다. 조건 변환·입력 검사·검색·결과 검사 중 어디서
+    실패하든 그 문항만 오류(0점)로 남기고 계속한다. 질문 벡터가 없는 문항이 있으면 시작 전에 멈춘다(입력 파일의 문제다).
+    """
     missing = [q["qid"] for q in questions if q["question"] not in vectors]
     if missing:
         raise SystemExit(f"질문 벡터가 없는 문항(임베딩하지 않고 멈춤): {missing}")
@@ -199,41 +236,35 @@ def evaluate(
     for q in questions:
         qid = q["qid"]
         gold = {key for key in q["relevant_content_keys"].split("|") if key}
-        filters, otts, lost = convert(json.loads(q["structured_query"]).get("hard_filters") or {}, providers)
-        spec = build_spec(filters, otts, limit)
+        filters, otts, lost, ranked, famous, pool, error = {}, [], [], [], [], None, ""
         started = time.perf_counter()
         try:
-            result, error = search(unit(vectors[q["question"]]), spec), ""
+            filters, otts, lost = convert(json.loads(q["structured_query"]).get("hard_filters") or {}, providers)
+            spec = build_spec(filters, otts, limit)
+            found = parse(search(unit(vectors[q["question"]]), spec), spec)
+            ranked = [c.content_key for c in found.relevance]
+            famous = [c.content_key for c in found.famous]
+            pool = (found.search_record or {}).get("semantic_pool_size")
+            metrics = score(ranked, gold, {key: value for (owner, key), value in judged.items() if owner == qid})
         except Exception as exc:  # 한 문항의 실패로 전체를 버리지 않는다. 오류 문항은 요약에 따로 적는다
-            result, error = {}, f"{type(exc).__name__}: {str(exc)[:300]}"
-        seconds = round(time.perf_counter() - started, 2)
-        ranked = [c["content_key"] for c in result.get("relevance") or []]
-        metadata = result.get("metadata") or {}
+            error, ranked, famous = f"{type(exc).__name__}: {str(exc)[:300]}", [], []
+            metrics = score([], gold, {})
         rows.append(
             {
                 "qid": qid,
                 "유형": q.get("question_type", ""),
-                "status": result.get("status", "error"),
+                "status": "error" if error else "OK",
                 "결과 수": len(ranked),
-                "후보 풀": metadata.get("semantic_pool_size"),
-                **score(ranked, gold, {key: value for (owner, key), value in judged.items() if owner == qid}),
+                "후보 풀": pool,
+                **metrics,
                 "정답 수": len(gold),
                 "DB에 없는 정답": len(gold - known),
-                "옮기지 못한 조건": "|".join(lost),
-                "초": seconds,
+                "손실·근사 조건": "|".join(lost),
+                "초": round(time.perf_counter() - started, 2),
                 "오류": error,
             }
         )
-        raw.append(
-            {
-                "qid": qid,
-                "filters": filters,
-                "ott_provider_ids": otts,
-                "relevance": ranked,
-                "famous": [c["content_key"] for c in result.get("famous") or []],
-                "metadata": metadata,
-            }
-        )
+        raw.append({"qid": qid, "filters": filters, "ott_provider_ids": otts, "relevance": ranked, "famous": famous})
     return rows, raw
 
 
@@ -284,10 +315,22 @@ class Database:
             return conn.execute(query, (json.dumps(vector), json.dumps(spec))).fetchone()[0]
 
 
-def outside_repo(path: Path) -> Path:
+def data_folder(path: Path) -> Path:
+    """평가 데이터 폴더. 링크를 따라간 실제 위치가 어떤 git 저장소 안이면 받지 않는다(이 저장소가 아니어도)."""
     resolved = path.expanduser().resolve()
-    if resolved == REPO or REPO in resolved.parents:
-        raise SystemExit(f"평가 데이터와 결과는 저장소 밖에 둔다: {resolved}")
+    if not resolved.is_dir():
+        raise SystemExit(f"데이터 폴더가 없다: {resolved}")
+    for folder in (resolved, *resolved.parents):
+        if (folder / ".git").exists():
+            raise SystemExit(f"평가 데이터와 결과는 git 저장소 밖에 둔다: {resolved} (저장소: {folder})")
+    return resolved
+
+
+def inside(data: Path, path: Path) -> Path:
+    """`path`의 실제 위치(링크를 따라간 곳)가 데이터 폴더 안일 때만 돌려준다."""
+    resolved = path.resolve()
+    if not resolved.is_relative_to(data):
+        raise SystemExit(f"데이터 폴더 밖을 가리킨다: {path} → {resolved}")
     return resolved
 
 
@@ -306,11 +349,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--only", default="", help="쉼표로 구분한 qid만 실행")
     a = parser.parse_args(argv)
 
-    data = outside_repo(Path(a.data))
-    out = data / "out" / a.run
+    if not RUN_NAME.fullmatch(a.run):
+        raise SystemExit("실행 이름은 글자·숫자로 시작하고 글자·숫자·점·밑줄·붙임표만 쓴다(경로는 받지 않는다)")
+    data = data_folder(Path(a.data))
+    out = inside(data, data / "out" / a.run)
     if out.exists():
         raise SystemExit(f"이미 있는 실행 이름: {out}")
-    inputs = {"questions": data / "questions.csv", "vectors": data / "query_vectors.json"}
+    inputs = {
+        name: inside(data, data / file)
+        for name, file in (("questions", "questions.csv"), ("vectors", "query_vectors.json"))
+    }
     with open(inputs["questions"], encoding="utf-8-sig", newline="") as handle:
         questions = list(csv.DictReader(handle))
     if a.only:
@@ -320,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
     vectors = json.loads(inputs["vectors"].read_text(encoding="utf-8"))
     judged: dict[tuple[str, str], int] = {}
     if (data / "judgments.csv").is_file():  # 없어도 된다. 없으면 P@10은 정답표만 쓴 값과 같다
-        inputs["judgments"] = data / "judgments.csv"
+        inputs["judgments"] = inside(data, data / "judgments.csv")
         with open(inputs["judgments"], encoding="utf-8-sig", newline="") as handle:
             judged = {(row["qid"], row["content_key"]): int(row["score"]) for row in csv.DictReader(handle)}
 
@@ -334,6 +382,7 @@ def main(argv: list[str] | None = None) -> int:
     rows, raw = evaluate(questions, vectors, judged, providers, known, db.search, a.limit)
 
     out.mkdir(parents=True)
+    inside(data, out)
     with open(out / "per_question.csv", "w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -353,17 +402,15 @@ def main(argv: list[str] | None = None) -> int:
         "searchableContents": int(searchable),
         "errors": [row["qid"] for row in rows if row["오류"]],
         "empty": [row["qid"] for row in rows if not row["결과 수"] and not row["오류"]],
-        "lostConditions": {row["qid"]: row["옮기지 못한 조건"] for row in rows if row["옮기지 못한 조건"]},
+        "lostConditions": {row["qid"]: row["손실·근사 조건"] for row in rows if row["손실·근사 조건"]},
         "전체": summarize(rows),
         "유형별": {name: summarize([row for row in rows if row["유형"] == name]) for name in types},
         "seconds": {"p50": seconds[len(seconds) // 2], "max": seconds[-1]},
     }
     (out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(
-        json.dumps(
-            {key: summary[key] for key in ("run", "errors", "empty", "lostConditions", "전체")}, ensure_ascii=False
-        )
-    )
+    # 수치와 조건 원문은 화면에 찍지 않는다(로그로 복사될 수 있다). 파일에만 남긴다
+    counts = {"문항": len(rows), "오류": len(summary["errors"]), "빈 결과": len(summary["empty"])}
+    print(json.dumps({"run": a.run, **counts, "손실·근사 문항": len(summary["lostConditions"])}, ensure_ascii=False))
     print(f"결과: {out}")
     return 1 if summary["errors"] else 0
 
