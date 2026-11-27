@@ -92,7 +92,13 @@ async def recommend(
         generation = None
         try:
             raw, metrics = await generate_json(
-                app, settings, GEN_SYSTEM, generation_input(query, summary, usable), GEN_SCHEMA, deadline
+                app,
+                settings,
+                GEN_SYSTEM,
+                generation_input(query, summary, usable),
+                GEN_SCHEMA,
+                deadline,
+                label=("generate", GEN_VERSION),
             )
             record(execution, versions, "generate", GEN_VERSION, metrics)
             generation = parse_generation(raw)  # 형식이 틀리면 None = 생성 실패
@@ -158,7 +164,13 @@ async def backfill(
         return picks  # 보충 호출을 시작하기에 시간이 부족: 부족 결과를 허용한다
     try:
         raw, metrics = await generate_json(
-            app, settings, BACKFILL_SYSTEM, backfill_input(query, summary, chosen), BACKFILL_SCHEMA, deadline
+            app,
+            settings,
+            BACKFILL_SYSTEM,
+            backfill_input(query, summary, chosen),
+            BACKFILL_SCHEMA,
+            deadline,
+            label=("backfill", BACKFILL_VERSION),
         )
         record(execution, versions, "backfill", BACKFILL_VERSION, metrics)
         answers = parse_backfill(raw)

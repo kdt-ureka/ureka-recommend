@@ -14,15 +14,29 @@ from datetime import datetime
 import httpx
 from fastapi import FastAPI
 
+from app import observability
 from app.config import Settings
 from app.embedding import RETRYABLE_STATUS, remaining, retry_delay
 from app.errors import SearchError
 
 
 async def generate_json(
-    app: FastAPI, settings: Settings, system: str, user: str, schema: dict, deadline: datetime
+    app: FastAPI,
+    settings: Settings,
+    system: str,
+    user: str,
+    schema: dict,
+    deadline: datetime,
+    *,
+    label: tuple[str, str] | None = None,
+    trace_output: bool = False,
 ) -> tuple[dict, dict]:
-    """JSON 객체 하나를 생성해 (결과, 실행 기록)을 돌려준다. 실행 기록은 metadata.execution 한 단계 형식이다."""
+    """JSON 객체 하나를 생성해 (결과, 실행 기록)을 돌려준다. 실행 기록은 metadata.execution 한 단계 형식이다.
+
+    label은 (단계 이름, 프롬프트 버전)이다. 추적(app/observability.py)에만 쓰고 호출 내용에는 영향을 주지 않는다.
+    trace_output이 참이면 추적에 모델 출력 원문(검증 전)을 넘긴다. 실제로 보내는지는 LANGFUSE_CAPTURE_TEXT가
+    정한다(기본 안 보냄).
+    """
     if not settings.gemini_api_key.get_secret_value() or not settings.generation_model:
         raise SearchError(503, "AI_UNAVAILABLE")
     body = {
@@ -39,12 +53,20 @@ async def generate_json(
     metrics = {"attempts": 0, "latencyMs": None, "inputTokens": None, "outputTokens": None, "estimatedCostUsd": None}
     last = SearchError(503, "AI_UNAVAILABLE")
     sleep = getattr(app.state, "genai_sleep", asyncio.sleep)
-    try:
-        return await _attempts(app, settings, body, deadline, metrics, started, last, sleep)
-    except SearchError as exc:
-        # 실패해도 시도 횟수를 알 수 있게 실행 기록을 오류에 붙인다
-        exc.metrics = metrics
-        raise
+    stage, prompt_version = label or ("generate_json", None)
+    with observability.model_call(app, stage, settings.generation_model, prompt_version) as record:
+        try:
+            result = await _attempts(app, settings, body, deadline, metrics, started, last, sleep)
+        except SearchError as exc:
+            # 실패해도 시도 횟수를 알 수 있게 실행 기록을 오류에 붙인다
+            exc.metrics = metrics
+            record.metrics(metrics)
+            record.failed(exc.status, exc.code)
+            raise
+        record.metrics(metrics)
+        if trace_output:
+            record.answer(result[0])
+        return result
 
 
 async def _attempts(app, settings, body, deadline, metrics, started, last, sleep) -> tuple[dict, dict]:

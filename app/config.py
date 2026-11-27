@@ -39,6 +39,21 @@ class Settings(BaseSettings):
     # 꺼져 있으면 기존처럼 503이다. 미지원 조건 검사는 이 스위치와 상관없이 항상 검색보다 앞에 둔다(켜져 있어도
     # 미지원 조건이 남은 요청은 검색하지 않는다). 환경 설정이라 바꾸면 재시작해야 반영된다.
     search_enabled: bool = False
+    # Gemini 호출 기록(단계·프롬프트 버전·모델·토큰·지연·시도·오류 코드)을 Langfuse에 보낸다(이슈 #61).
+    # 꺼 두고 병합한다.
+    # 꺼져 있으면 langfuse를 가져오지도 않고 외부로 아무것도 보내지 않는다. 키가 비어 있으면 켜도 보내지 않는다.
+    # langfuse는 개발용 의존성이라 서버 이미지에는 없다(로컬·평가 전용).
+    langfuse_enabled: bool = False
+    # 사용자 질문과 해석 호출의 모델 출력 원문도 함께 보낸다. 기본은 꺼짐(숫자·버전만). 로컬·평가에서 프롬프트를
+    # 볼 때만 켠다. 출력 원문에는 모델이 뽑은 조건이 들어 있고 모델이 입력을 되풀이하면 그것도 실리므로, 실제
+    # 사용자 문장이 있는 환경에서는 켜지 않는다. 프롬프트 본문은 추적 코드가 직접 싣지 않는다(모델이 되풀이하면
+    # 출력에 실릴 수 있다). langfuse_enabled가 꺼져 있으면 이 값은 쓰이지 않는다.
+    langfuse_capture_text: bool = False
+    langfuse_public_key: SecretStr = SecretStr("")
+    langfuse_secret_key: SecretStr = SecretStr("")
+    langfuse_base_url: str = "https://cloud.langfuse.com"
+    # Langfuse 화면에서 환경을 나눠 보는 이름(예: local, dev, prod). 비우면 Langfuse 기본값
+    langfuse_environment: str = Field(default="", pattern=r"^[a-z0-9_-]{0,40}$")
     # 모의 추천 작품 ID(지어낸 값). 3편 응답을 만들 수 있게 3개를 둔다.
     mock_content_ids: list[str] = [
         "00000000-0000-7000-8000-000000000020",
