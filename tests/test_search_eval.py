@@ -471,13 +471,148 @@ def test_nested_repository_inside_the_data_folder_is_refused(tmp_path, monkeypat
     assert search_eval.main(["--data", str(data), "--run", "r1"]) == 0
 
 
+VECTOR = [1.0, *[0.0] * (search_eval.PROFILE["dimension"] - 1)]  # 서비스 임베딩 차원과 같은 길이
+
+
+def write_csv(path: Path, header: list[str], rows: list[list]) -> None:
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(header)
+        writer.writerows(rows)
+
+
 def write_inputs(folder: Path) -> None:
     rows = [question("q1", {"media_type": "movie", "genres_any": ["스포츠"]}, ["movie:1"], "문장")]
-    with open(folder / "questions.csv", "w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
-    (folder / "query_vectors.json").write_text(json.dumps({"문장": [1.0, 0.0]}), encoding="utf-8")
+    write_csv(folder / "questions.csv", list(rows[0]), [list(row.values()) for row in rows])
+    (folder / "query_vectors.json").write_text(json.dumps({"문장": VECTOR}), encoding="utf-8")
+
+
+QUESTION_HEADER = ["qid", "question", "question_type", "structured_query", "relevant_content_keys"]
+GOOD_QUESTION = ["q1", "문장", "유형", '{"hard_filters": {}}', "movie:1|tv:2"]
+GOOD_JUDGMENT = ["q1", "movie:3", "2", "judge"]
+
+
+def question_row(**changes) -> list:
+    return [changes.get(name, value) for name, value in zip(QUESTION_HEADER, GOOD_QUESTION, strict=True)]
+
+
+def test_good_input_files_load(tmp_path):
+    write_csv(tmp_path / "questions.csv", QUESTION_HEADER, [GOOD_QUESTION, question_row(qid="q2")])
+    questions = search_eval.load_questions(tmp_path / "questions.csv")
+    assert [q["qid"] for q in questions] == ["q1", "q2"]  # 같은 질문 문장을 두 문항이 써도 된다
+    header = ["qid", "content_key", "score", "source"]  # 평가 v4 판정 기록처럼 다른 열이 더 있어도 된다
+    write_csv(tmp_path / "judgments.csv", header, [GOOD_JUDGMENT, ["q1", "tv:4", "0", ""], ["q9", "movie:3", "3", ""]])
+    assert search_eval.load_judgments(tmp_path / "judgments.csv") == {
+        ("q1", "movie:3"): 2,
+        ("q1", "tv:4"): 0,
+        ("q9", "movie:3"): 3,  # 이번 실행에 없는 문항의 판정이 섞여 있어도 된다
+    }
+    (tmp_path / "query_vectors.json").write_text(
+        json.dumps({"문장": VECTOR, "다른 문장": "쓰지 않음"}), encoding="utf-8"
+    )
+    assert search_eval.load_vectors(tmp_path / "query_vectors.json", questions)["문장"] == VECTOR
+
+
+@pytest.mark.parametrize(
+    ("score", "ok"),
+    [("0", True), ("1", True), ("2", True), ("3", True), ("4", False), ("-1", False), ("2.0", False), ("", False)]
+    + [(" 2", False), ("02", False), ("true", False), ("３", False), ("10", False)],
+)
+def test_judgment_score_must_be_a_single_digit_from_0_to_3(tmp_path, score, ok):
+    write_csv(tmp_path / "judgments.csv", ["qid", "content_key", "score"], [["q1", "movie:3", score]])
+    if ok:
+        assert search_eval.load_judgments(tmp_path / "judgments.csv") == {("q1", "movie:3"): int(score)}
+    else:
+        with pytest.raises(SystemExit, match="judgments.csv 2행: 점수"):
+            search_eval.load_judgments(tmp_path / "judgments.csv")
+
+
+@pytest.mark.parametrize(
+    ("header", "rows", "reason"),
+    [
+        (["qid", "content_key"], [["q1", "movie:3"]], "열이 없다"),
+        (["qid", "content_key", "score"], [["q1", "movie:3"]], "칸 수"),
+        (["qid", "content_key", "score"], [["q1", "movie:3", "2", "남는 칸"]], "칸 수"),
+        (["qid", "content_key", "score"], [["q1", "영화:3", "2"]], "작품 키"),
+        (["qid", "content_key", "score"], [["q1", "movie:3 ", "2"]], "작품 키"),
+        (["qid", "content_key", "score"], [[" ", "movie:3", "2"]], "문항 번호"),
+        (["qid", "content_key", "score"], [["q1", "movie:3", "2"], ["q1", "movie:3", "0"]], "두 번"),
+        (["qid", "content_key", "score"], [["q1", "movie:3", "2"], ["q1", "movie:3", "2"]], "두 번"),
+    ],
+)
+def test_broken_judgment_file_is_refused(tmp_path, header, rows, reason):
+    write_csv(tmp_path / "judgments.csv", header, rows)
+    with pytest.raises(SystemExit, match=reason):
+        search_eval.load_judgments(tmp_path / "judgments.csv")
+
+
+@pytest.mark.parametrize(
+    ("rows", "reason"),
+    [
+        ([question_row(qid="")], "문항 번호"),
+        ([question_row(qid=" q1")], "문항 번호"),
+        ([GOOD_QUESTION, GOOD_QUESTION], "겹친다"),
+        ([question_row(question="  ")], "질문이 비었다"),
+        ([question_row(relevant_content_keys="")], "정답 작품"),
+        ([question_row(relevant_content_keys="movie:1|")], "정답 작품"),
+        ([question_row(relevant_content_keys="movie:1|영화:2")], "정답 작품"),
+        ([question_row(relevant_content_keys="movie:1, tv:2")], "정답 작품"),
+        ([question_row(relevant_content_keys="movie:1|movie:1")], "두 번"),
+        ([GOOD_QUESTION[:-1]], "칸 수"),
+    ],
+)
+def test_broken_question_file_is_refused(tmp_path, rows, reason):
+    write_csv(tmp_path / "questions.csv", QUESTION_HEADER, rows)
+    with pytest.raises(SystemExit, match=reason):
+        search_eval.load_questions(tmp_path / "questions.csv")
+    write_csv(tmp_path / "questions.csv", QUESTION_HEADER[:-1], [GOOD_QUESTION[:-1]])
+    with pytest.raises(SystemExit, match="열이 없다"):
+        search_eval.load_questions(tmp_path / "questions.csv")
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["[]", '"문자열"', "{깨진", json.dumps({"문장": VECTOR[:-1]}), json.dumps({"문장": [*VECTOR, 0.0]})]
+    + [json.dumps({"문장": bad}) for bad in ("벡터", 1.0, {"a": 1}, ["1.0", *VECTOR[1:]], [True, *VECTOR[1:]], [])]
+    + ['{"문장": [NaN' + ", 0.0" * 1023 + "]}", '{"문장": [Infinity' + ", 0.0" * 1023 + "]}"],
+)
+def test_broken_vector_file_is_refused(tmp_path, content):
+    (tmp_path / "query_vectors.json").write_text(content, encoding="utf-8")
+    with pytest.raises(SystemExit, match="query_vectors.json"):
+        search_eval.load_vectors(
+            tmp_path / "query_vectors.json", [dict(zip(QUESTION_HEADER, GOOD_QUESTION, strict=True))]
+        )
+
+
+def test_input_errors_do_not_print_file_contents(tmp_path):
+    """오류 문구에는 파일 이름·행·사유만 있고 문항·작품 키·점수 값은 없다."""
+    write_csv(tmp_path / "judgments.csv", ["qid", "content_key", "score"], [["q1", "movie:777", "9"]])
+    with pytest.raises(SystemExit) as stopped:
+        search_eval.load_judgments(tmp_path / "judgments.csv")
+    assert "777" not in str(stopped.value) and "9" not in str(stopped.value).replace("0~3", "")
+
+
+def test_out_of_range_judgment_stops_the_run_before_any_search(tmp_path, monkeypatch):
+    """범위 밖 점수가 "판정 있음"으로 세어져 미판정 0으로 통과하는 일이 없다(F-SE007). 검색도 부르지 않는다."""
+    write_inputs(tmp_path)
+    calls = []
+
+    class Recording(FakeDatabase):
+        def search(self, vector, spec):
+            calls.append(spec)
+            return super().search(vector, spec)
+
+    monkeypatch.setattr(search_eval, "Database", Recording)
+    keys = [row["content_key"] for row in make_result(search_eval.build_spec({}, [], 20), 2, 0, 0.0)["relevance"]]
+    write_csv(tmp_path / "judgments.csv", ["qid", "content_key", "score"], [["q1", keys[0], "2"], ["q1", keys[1], "4"]])
+    with pytest.raises(SystemExit, match="점수가 0~3"):
+        search_eval.main(["--data", str(tmp_path), "--run", "r1"])
+    assert calls == [] and not (tmp_path / "out").exists()
+
+    write_csv(tmp_path / "judgments.csv", ["qid", "content_key", "score"], [["q1", keys[0], "2"], ["q1", keys[1], "1"]])
+    assert search_eval.main(["--data", str(tmp_path), "--run", "r1"]) == 0  # 대조군: 범위 안이면 같은 입력이 돈다
+    summary = json.loads((tmp_path / "out" / "r1" / "summary.json").read_text(encoding="utf-8"))
+    assert len(calls) == 1 and summary["unjudged"]["pairs"] == 0 and summary["전체"]["P@10"] == 0.1
 
 
 class FakeDatabase:

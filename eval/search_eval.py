@@ -20,7 +20,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from app import genres
-from app.candidates import CandidateSet
+from app.candidates import CONTENT_KEY, CandidateSet
 from app.mapping import PROFILE
 from app.search_v2 import CONTRACT_VERSION, POLICY_VERSION, RATING_RANK, parse_result, validate_body
 
@@ -415,6 +415,93 @@ def inside(data: Path, path: Path) -> Path:
     return outside_git(resolved)
 
 
+# ---------------------------------------------------------------- 입력 파일
+#
+# 세 파일은 읽을 때 한 번에 검사하고, 어긋나면 측정을 시작하지 않는다(파일 자체의 문제는 문항 오류로 넘기지 않는다).
+# 오류 문구에는 파일 이름·행 번호·사유만 넣고 값은 싣지 않는다. 문항별 조건(structured_query)의 내용은 여기서 보지
+# 않는다: 그것은 문항 단위 오류로 남는다.
+
+
+def invalid(name: str, line: int | None, reason: str) -> SystemExit:
+    where = f"{name} {line}행" if line else name
+    return SystemExit(f"입력 파일이 맞지 않는다: {where}: {reason}")
+
+
+def read_rows(path: Path, name: str, required: tuple[str, ...]) -> list[tuple[int, dict]]:
+    with open(path, encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        missing = [column for column in required if column not in (reader.fieldnames or [])]
+        if missing:
+            raise invalid(name, None, f"열이 없다: {missing}")
+        rows = []
+        for line, row in enumerate(reader, start=2):  # 1행은 열 이름이다
+            if None in row or any(row[column] is None for column in required):
+                raise invalid(name, line, "칸 수가 열 이름과 다르다")
+            rows.append((line, row))
+    return rows
+
+
+def load_questions(path: Path) -> list[dict]:
+    """문항 파일. 문항 번호는 비어 있지 않고 겹치지 않아야 하며, 정답 작품은 하나 이상이고 형식이 맞아야 한다."""
+    name, seen, questions = path.name, set(), []
+    for line, row in read_rows(path, name, ("qid", "question", "structured_query", "relevant_content_keys")):
+        if not row["qid"].strip() or row["qid"] != row["qid"].strip():
+            raise invalid(name, line, "문항 번호가 비었거나 앞뒤에 공백이 있다")
+        if row["qid"] in seen:
+            raise invalid(name, line, "문항 번호가 겹친다")
+        seen.add(row["qid"])
+        if not row["question"].strip():
+            raise invalid(name, line, "질문이 비었다")
+        gold = row["relevant_content_keys"].split("|")
+        if not all(CONTENT_KEY.fullmatch(key) for key in gold):
+            raise invalid(name, line, "정답 작품이 없거나 작품 키 형식(movie:숫자, tv:숫자)이 아니다")
+        if len(set(gold)) != len(gold):
+            raise invalid(name, line, "같은 정답 작품이 두 번 있다")
+        questions.append(row)
+    return questions
+
+
+def load_judgments(path: Path) -> dict[tuple[str, str], int]:
+    """판정 기록. 점수는 0~3의 정수 한 글자여야 한다.
+
+    같은 문항·작품이 두 번 나오면 어느 점수인지 정할 수 없어 받지 않는다."""
+    name, judged = path.name, {}
+    for line, row in read_rows(path, name, ("qid", "content_key", "score")):
+        if not re.fullmatch(r"[0-3]", row["score"]):
+            raise invalid(name, line, "점수가 0~3의 정수가 아니다")
+        if not row["qid"].strip() or not CONTENT_KEY.fullmatch(row["content_key"]):
+            raise invalid(name, line, "문항 번호가 비었거나 작품 키 형식이 아니다")
+        pair = (row["qid"], row["content_key"])
+        if pair in judged:
+            raise invalid(name, line, "같은 문항·작품의 판정이 두 번 있다")
+        judged[pair] = int(row["score"])
+    return judged
+
+
+def load_vectors(path: Path, questions: list[dict]) -> dict[str, list[float]]:
+    """질문 벡터. 실행할 문항의 벡터만 검사한다: 유한한 숫자의 목록이고 길이가 서비스 임베딩 차원과 같아야 한다.
+
+    벡터가 없는 문항은 여기서 막지 않는다(`evaluate`가 문항 번호와 함께 멈춘다).
+    """
+    name = path.name
+    try:
+        vectors = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        raise invalid(name, None, "JSON이 아니다") from None
+    if not isinstance(vectors, dict):
+        raise invalid(name, None, "질문을 키로 하는 객체가 아니다")
+    for question in questions:
+        vector = vectors.get(question["question"])
+        if vector is None:
+            continue
+        numbers = isinstance(vector, list) and all(type(x) in (int, float) and math.isfinite(x) for x in vector)
+        if not numbers or len(vector) != PROFILE["dimension"]:
+            raise invalid(
+                name, None, f"문항 {question['qid']}의 벡터가 길이 {PROFILE['dimension']}의 숫자 목록이 아니다"
+            )
+    return vectors
+
+
 def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -440,18 +527,16 @@ def main(argv: list[str] | None = None) -> int:
         name: inside(data, data / file)
         for name, file in (("questions", "questions.csv"), ("vectors", "query_vectors.json"))
     }
-    with open(inputs["questions"], encoding="utf-8-sig", newline="") as handle:
-        questions = list(csv.DictReader(handle))
+    questions = load_questions(inputs["questions"])
     if a.only:
         questions = [q for q in questions if q["qid"] in a.only.split(",")]
     if not questions:
         raise SystemExit("실행할 문항이 없다")
-    vectors = json.loads(inputs["vectors"].read_text(encoding="utf-8"))
+    vectors = load_vectors(inputs["vectors"], questions)
     judged: dict[tuple[str, str], int] = {}
-    if (data / "judgments.csv").is_file():  # 없어도 된다. 없으면 P@10은 정답표만 쓴 값과 같다
+    if (data / "judgments.csv").is_file():  # 없어도 된다. 없으면 정답표 밖 작품은 모두 미판정이다
         inputs["judgments"] = inside(data, data / "judgments.csv")
-        with open(inputs["judgments"], encoding="utf-8-sig", newline="") as handle:
-            judged = {(row["qid"], row["content_key"]): int(row["score"]) for row in csv.DictReader(handle)}
+        judged = load_judgments(inputs["judgments"])
 
     db = Database(a.docker, a.database, a.vector_schema)
     providers = dict(db.rows("select code, ott_provider_id::text from catalog.ott_providers where is_active"))
