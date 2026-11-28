@@ -59,6 +59,21 @@ Parse = Callable[[object, dict], CandidateSet]
 # ---------------------------------------------------------------- 정답 조건 → 검색 입력
 
 
+def strict_json(text: str) -> object:
+    """JSON을 읽되 조용히 값이 바뀌는 두 경우를 거절한다: 같은 키가 두 번 나옴(뒤 값이 앞 값을 덮는다), NaN·Infinity."""
+
+    def pairs(items: list[tuple[str, object]]) -> dict:
+        keys = [key for key, _ in items]
+        if len(set(keys)) != len(keys):
+            raise ValueError("JSON 객체에 같은 키가 두 번 있다")
+        return dict(items)
+
+    def constant(name: str) -> None:
+        raise ValueError("JSON에 NaN·Infinity가 있다")
+
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+
+
 def empty(value: object) -> bool:
     """이 코드가 모르는 키에서 "값 없음"으로 볼 것. 0은 값이다(0 == False라서 목록 비교로 쓰지 않는다).
 
@@ -311,8 +326,9 @@ def evaluate(
         filters, otts, lost, ranked, famous, pool, error = {}, [], [], [], [], None, ""
         started = time.perf_counter()
         try:
-            # 모양이 다르면(객체가 아님, hard_filters가 없거나 객체가 아님) 여기서 예외가 나 문항 오류가 된다
-            filters, otts, lost = convert(json.loads(q["structured_query"])["hard_filters"], providers)
+            # 모양이 다르면(객체가 아님, hard_filters가 없거나 객체가 아님, 같은 키가 두 번) 여기서 예외가 나
+            # 문항 오류가 된다
+            filters, otts, lost = convert(strict_json(q["structured_query"])["hard_filters"], providers)
             spec = build_spec(filters, otts, limit)
             found = parse(search(unit(vectors[q["question"]]), spec), spec)
             ranked = [c.content_key for c in found.relevance]
@@ -430,7 +446,11 @@ def invalid(name: str, line: int | None, reason: str) -> SystemExit:
 def read_rows(path: Path, name: str, required: tuple[str, ...]) -> list[tuple[int, dict]]:
     with open(path, encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
-        missing = [column for column in required if column not in (reader.fieldnames or [])]
+        header = reader.fieldnames or []
+        # DictReader는 같은 이름의 열이 둘이면 뒤 칸으로 앞 칸을 덮는다. 행을 읽기 전에 열 이름부터 본다
+        if any(not column or column != column.strip() for column in header) or len(set(header)) != len(header):
+            raise invalid(name, 1, "열 이름이 비었거나 앞뒤에 공백이 있거나 겹친다")
+        missing = [column for column in required if column not in header]
         if missing:
             raise invalid(name, None, f"열이 없다: {missing}")
         rows = []
@@ -479,22 +499,26 @@ def load_judgments(path: Path) -> dict[tuple[str, str], int]:
 
 
 def load_vectors(path: Path, questions: list[dict]) -> dict[str, list[float]]:
-    """질문 벡터. 실행할 문항의 벡터만 검사한다: 유한한 숫자의 목록이고 길이가 서비스 임베딩 차원과 같아야 한다.
+    """질문 벡터. 실행할 문항마다 벡터가 있고, 유한한 숫자의 목록이며, 길이가 서비스 임베딩 차원과 같아야 한다.
 
-    벡터가 없는 문항은 여기서 막지 않는다(`evaluate`가 문항 번호와 함께 멈춘다).
+    DB에 접속하기 전에 부른다. 벡터가 없는 문항이 있으면 임베딩하지 않고 여기서 멈춘다.
     """
     name = path.name
     try:
-        vectors = json.loads(path.read_text(encoding="utf-8"))
+        vectors = strict_json(path.read_text(encoding="utf-8"))
     except ValueError:
-        raise invalid(name, None, "JSON이 아니다") from None
+        raise invalid(name, None, "JSON이 아니거나 같은 키가 두 번 있거나 NaN·Infinity가 있다") from None
     if not isinstance(vectors, dict):
         raise invalid(name, None, "질문을 키로 하는 객체가 아니다")
+    missing = [question["qid"] for question in questions if question["question"] not in vectors]
+    if missing:
+        raise invalid(name, None, f"질문 벡터가 없는 문항(임베딩하지 않고 멈춤): {missing}")
     for question in questions:
-        vector = vectors.get(question["question"])
-        if vector is None:
-            continue
-        numbers = isinstance(vector, list) and all(type(x) in (int, float) and math.isfinite(x) for x in vector)
+        vector = vectors[question["question"]]
+        try:
+            numbers = isinstance(vector, list) and all(type(x) in (int, float) and math.isfinite(x) for x in vector)
+        except OverflowError:  # float로 바꿀 수 없을 만큼 큰 정수
+            numbers = False
         if not numbers or len(vector) != PROFILE["dimension"]:
             raise invalid(
                 name, None, f"문항 {question['qid']}의 벡터가 길이 {PROFILE['dimension']}의 숫자 목록이 아니다"

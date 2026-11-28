@@ -584,6 +584,115 @@ def test_broken_vector_file_is_refused(tmp_path, content):
         )
 
 
+def write_raw(path: Path, lines: list[str]) -> None:
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "qid,content_key,score,score",
+        "qid,qid,content_key,score",
+        "qid,content_key,score,",
+        "qid,content_key, score,score",
+    ]
+    + ["qid,content_key,score ,note", "qid,content_key,score,note,note"],
+)
+def test_duplicate_or_blank_column_names_are_refused(tmp_path, header):
+    """같은 이름의 열이 둘이면 뒤 칸이 앞 칸을 덮어, 앞 칸의 범위 밖 점수가 검사를 빠져나간다(F-SE007 잔여)."""
+    cells = ["q1", "movie:3", "4", "3", "3"][: header.count(",") + 1]
+    write_raw(tmp_path / "judgments.csv", [header, ",".join(cells)])
+    with pytest.raises(SystemExit, match="judgments.csv 1행: 열 이름"):
+        search_eval.load_judgments(tmp_path / "judgments.csv")
+    question_header = ",".join([*QUESTION_HEADER, "relevant_content_keys"])
+    write_raw(tmp_path / "questions.csv", [question_header, "q1,문장,유형,{},movie:1,movie:2"])
+    with pytest.raises(SystemExit, match="questions.csv 1행: 열 이름"):
+        search_eval.load_questions(tmp_path / "questions.csv")
+
+
+def test_strict_json_refuses_duplicate_keys_and_non_finite_constants():
+    assert search_eval.strict_json('{"a": {"b": 1}, "c": [1.5, 2]}') == {"a": {"b": 1}, "c": [1.5, 2]}
+    for text in (
+        '{"a": 1, "a": 2}',
+        '{"a": {"b": 1, "b": 1}}',
+        '[{"a": 1, "a": 2}]',
+        "[NaN]",
+        "[Infinity]",
+        "[-Infinity]",
+    ):
+        with pytest.raises(ValueError):
+            search_eval.strict_json(text)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        '{"hard_filters": {"media_type": "movie"}, "hard_filters": {}}',
+        '{"hard_filters": {"runtime_max": 90, "runtime_max": 120}}',
+        '{"hard_filters": {"genres_none": ["공포"], "genres_none": []}}',
+    ],
+)
+def test_structured_query_with_duplicate_keys_is_a_question_error(query):
+    """같은 조건이 두 번 적힌 문항은 뒤 값으로 조용히 검색하지 않고 그 문항의 오류로 남긴다."""
+    calls = []
+    item = {**question("q1", {}, ["movie:1"]), "structured_query": query}
+    rows, raw = search_eval.evaluate([item], {"q1": [1.0]}, {}, {}, set(), recorder(calls), 20)
+    assert calls == [] and rows[0]["status"] == "error" and raw[0]["filters"] == {}
+
+
+class CountingDatabase:
+    """만들어지거나 불리면 기록한다. 입력 파일 문제는 DB에 닿기 전에 끝나야 한다."""
+
+    touched: list[str] = []
+
+    def __init__(self, *args):
+        self.touched.append("init")
+
+    def rows(self, statement):
+        self.touched.append("rows")
+        return FakeDatabase().rows(statement)
+
+    def search(self, vector, spec):
+        self.touched.append("search")
+        return FakeDatabase().search(vector, spec)
+
+
+def huge_number_vector() -> str:
+    return '{"문장": [' + "1" + "0" * 400 + ", 0.0" * (len(VECTOR) - 1) + "]}"
+
+
+@pytest.mark.parametrize(
+    ("vectors", "judgments"),
+    [
+        ('{"다른 문장": ' + json.dumps(VECTOR) + "}", None),  # 실행할 문항의 키가 없음
+        ('{"문장": null}', None),  # 키는 있지만 값이 비어 있음
+        (huge_number_vector(), None),  # float로 바꿀 수 없는 큰 정수
+        ('{"문장": ' + json.dumps(VECTOR) + ', "문장": ' + json.dumps(VECTOR) + "}", None),  # 같은 질문이 두 번
+        ('{"문장": [1e999' + ", 0.0" * (len(VECTOR) - 1) + "]}", None),  # 무한대로 읽히는 수
+        (json.dumps({"문장": VECTOR}), ["qid,content_key,score,score", "q1,movie:3,4,3"]),  # 겹치는 점수 열
+    ],
+)
+def test_input_file_problems_stop_before_the_database_is_touched(tmp_path, monkeypatch, capsys, vectors, judgments):
+    write_inputs(tmp_path)
+    (tmp_path / "query_vectors.json").write_text(vectors, encoding="utf-8")
+    if judgments:
+        write_raw(tmp_path / "judgments.csv", judgments)
+    CountingDatabase.touched = []
+    monkeypatch.setattr(search_eval, "Database", CountingDatabase)
+    with pytest.raises(SystemExit, match="입력 파일이 맞지 않는다"):
+        search_eval.main(["--data", str(tmp_path), "--run", "r1"])
+    assert CountingDatabase.touched == [] and not (tmp_path / "out").exists()
+
+
+def test_counting_database_is_touched_for_valid_inputs(tmp_path, monkeypatch):
+    """대조군: 정상 입력에서는 같은 가짜 DB가 실제로 만들어지고 불린다."""
+    write_inputs(tmp_path)
+    CountingDatabase.touched = []
+    monkeypatch.setattr(search_eval, "Database", CountingDatabase)
+    assert search_eval.main(["--data", str(tmp_path), "--run", "r1"]) == 0
+    assert CountingDatabase.touched[0] == "init" and "search" in CountingDatabase.touched
+
+
 def test_input_errors_do_not_print_file_contents(tmp_path):
     """오류 문구에는 파일 이름·행·사유만 있고 문항·작품 키·점수 값은 없다."""
     write_csv(tmp_path / "judgments.csv", ["qid", "content_key", "score"], [["q1", "movie:777", "9"]])
