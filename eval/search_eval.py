@@ -252,6 +252,7 @@ def score(ranked: list[str], gold: set[str], judged: dict[str, int]) -> dict:
 
     맞음 = 정답표 작품이거나 판정 2점 이상. 판정 기록이 없는 작품은 틀림으로 세므로 P@10은 하한이다.
     P@10(정답표만)·Hit@10·MRR@10·Recall@20은 정답표만 쓴다. P@10의 분모는 결과가 10편보다 적어도 10이다.
+    판정 커버리지의 분모는 돌려받은 상위 작품 수다(결과가 없으면 None). 미판정 작품 수가 0이어야 P@10이 하한이 아니다.
     nDCG@10은 예전 평가(평가 v4)와 같은 정의다: 이상 순위를 돌려받은 상위 10편 안에서만 만든다. 돌려받지 못한 정답은
     분모에 없어서 하한이 아니고, 판정이 늘면 내려갈 수도 있다. 과거 수치와 맞춰 볼 때만 쓰고 전후 비교에는 쓰지 않는다.
     """
@@ -268,6 +269,7 @@ def score(ranked: list[str], gold: set[str], judged: dict[str, int]) -> dict:
         "MRR@10": next((1 / (i + 1) for i, found in enumerate(hit[:10]) if found), 0.0),
         "Recall@20": sum(hit[:20]) / len(gold) if gold else 0.0,
         "판정 커버리지": sum(key in gold or key in judged for key in top10) / len(top10) if top10 else None,
+        "미판정 작품 수": sum(key not in gold and key not in judged for key in top10),
     }
 
 
@@ -482,6 +484,11 @@ def main(argv: list[str] | None = None) -> int:
         "errors": [row["qid"] for row in rows if row["오류"]],
         "empty": [row["qid"] for row in rows if not row["결과 수"] and not row["오류"]],
         "lostConditions": {row["qid"]: row["손실·근사 조건"] for row in rows if row["손실·근사 조건"]},
+        # 판정 커버리지 평균은 반올림되고 오류·빈 결과 문항이 빠진다. P@10을 판단에 써도 되는지는 이 정수로 본다
+        "unjudged": {
+            "pairs": sum(row["미판정 작품 수"] for row in rows),
+            "questions": [row["qid"] for row in rows if row["미판정 작품 수"]],
+        },
         "전체": summarize(rows),
         "유형별": {name: summarize([row for row in rows if row["유형"] == name]) for name in types},
         "seconds": {"p50": seconds[len(seconds) // 2], "max": seconds[-1]},
@@ -489,7 +496,8 @@ def main(argv: list[str] | None = None) -> int:
     (out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     # 수치와 조건 원문은 화면에 찍지 않는다(로그로 복사될 수 있다). 파일에만 남긴다
     counts = {"문항": len(rows), "오류": len(summary["errors"]), "빈 결과": len(summary["empty"])}
-    print(json.dumps({"run": a.run, **counts, "손실·근사 문항": len(summary["lostConditions"])}, ensure_ascii=False))
+    counts |= {"손실·근사 문항": len(summary["lostConditions"]), "미판정 쌍": summary["unjudged"]["pairs"]}
+    print(json.dumps({"run": a.run, **counts}, ensure_ascii=False))
     print(f"결과: {out}")
     return 1 if summary["errors"] else 0
 

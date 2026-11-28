@@ -247,6 +247,7 @@ def test_score_uses_gold_and_judgments_separately():
     assert result["MRR@10"] == 0.5
     assert result["Recall@20"] == pytest.approx(2 / 3)
     assert result["판정 커버리지"] == 0.4  # 정답표 1 + 판정 기록 3
+    assert result["미판정 작품 수"] == 6  # 상위 10편 중 정답표에도 판정 기록에도 없는 작품
     assert 0 < result["nDCG@10"] < 1
 
 
@@ -261,6 +262,41 @@ def test_score_without_results_or_hits():
     )
     late = search_eval.score([f"movie:{n}" for n in range(1, 21)], {"movie:11"}, {})
     assert (late["Hit@10"], late["MRR@10"], late["Recall@20"]) == (0.0, 0.0, 1.0)  # 11위는 상위 10편 밖이다
+
+
+def test_precision_and_coverage_use_different_denominators():
+    """결과가 2편뿐이고 둘 다 정답이면 P@10은 0.2(분모 10), 판정 커버리지는 1.0(분모는 돌려받은 2편)이다."""
+    result = search_eval.score(["movie:1", "movie:2"], {"movie:1", "movie:2"}, {})
+    assert (result["P@10"], result["판정 커버리지"], result["미판정 작품 수"]) == (0.2, 1.0, 0)
+
+
+def test_summary_counts_unjudged_pairs_that_the_rounded_average_hides(tmp_path, monkeypatch):
+    """250문항 중 한 문항에 미판정 1편: 평균 커버리지는 반올림해 1.0이지만 미판정 쌍은 정수 1로 남는다.
+
+    오류 문항은 커버리지 평균에서 빠지므로(값 없음) errors로 따로 드러나야 한다.
+    """
+    full = [
+        "movie:1",
+        "movie:2",
+        "movie:3",
+        "movie:4",
+        "movie:5",
+        "movie:6",
+        "movie:7",
+        "movie:8",
+        "movie:9",
+        "movie:10",
+    ]
+    rows = []
+    for n in range(250):
+        ranked = [*full[:9], "movie:99"] if n == 0 else full
+        rows.append({"qid": f"q{n}", "오류": "", **search_eval.score(ranked, set(full), {})})
+    rows.append({"qid": "broken", "오류": "ValueError: 가짜", **search_eval.score([], set(full), {})})
+    block = search_eval.summarize(rows)
+    assert block["판정 커버리지"] == 1.0 and block["문항"] == 251
+    assert sum(row["미판정 작품 수"] for row in rows) == 1
+    assert [row["qid"] for row in rows if row["미판정 작품 수"]] == ["q0"]
+    assert rows[-1]["판정 커버리지"] is None and rows[-1]["미판정 작품 수"] == 0
 
 
 def test_score_rejects_duplicate_keys():
@@ -497,6 +533,9 @@ def test_main_writes_files_and_prints_no_scores(tmp_path, monkeypatch, capsys):
     assert (tmp_path / "out" / "r1" / "per_question.csv").is_file()
     printed = capsys.readouterr().out
     assert '"문항": 1' in printed and '"오류": 0' in printed and '"손실·근사 문항": 1' in printed
+    # 가짜 검색이 돌려준 2편은 정답표(movie:1)에 없고 판정 기록 파일도 없다
+    assert summary["unjudged"] == {"pairs": 2, "questions": ["q1"]} and '"미판정 쌍": 2' in printed
+    assert summary["전체"]["Hit@10"] == 0.0
     for hidden in ("Hit@10", "MRR@10", "P@10", "Recall@20", "스포츠", "movie:"):
         assert hidden not in printed  # 수치·조건 원문·작품 키는 화면에 찍지 않는다
     with pytest.raises(SystemExit, match="이미 있는"):
