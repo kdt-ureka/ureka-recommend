@@ -60,32 +60,78 @@ Parse = Callable[[object, dict], CandidateSet]
 
 
 def empty(value: object) -> bool:
-    """정답표에서 "조건 없음"을 뜻하는 값. 0은 조건이다(0 == False라서 목록 비교로 쓰지 않는다)."""
+    """이 코드가 모르는 키에서 "값 없음"으로 볼 것. 0은 값이다(0 == False라서 목록 비교로 쓰지 않는다).
+
+    아는 키에는 쓰지 않는다. 아는 키는 아래 판독 함수가 키마다 받을 자료형을 정하고, 그 밖의 값은 ValueError다.
+    """
     return value is None or value is False or (isinstance(value, str | list) and len(value) == 0)
 
 
-def whole(key: str, value: object) -> int:
-    """정수 조건. 정수나 숫자로만 된 문자열만 받는다. 120.9나 true를 조용히 정수로 바꾸지 않는다."""
+def wrong(key: str) -> ValueError:
+    return ValueError(f"조건 값의 자료형이 다르다: {key}")  # 값은 싣지 않는다(정답표 내용이 화면·로그에 남지 않게)
+
+
+def whole(hard: dict, key: str) -> int | None:
+    """정수 조건. 없음 = null·빈 문자열. 정수나 숫자로만 된 문자열만 받는다(true·false·120.9는 오류)."""
+    value = hard.get(key)
+    if value is None or value == "":
+        return None
     if type(value) is int:
         return value
     if isinstance(value, str) and re.fullmatch(r"[0-9]{1,9}", value):
         return int(value)
-    raise ValueError(f"정수가 아닌 조건 값: {key}")
+    raise wrong(key)
+
+
+def text(hard: dict, key: str) -> str | None:
+    """문자열 조건. 없음 = null·빈 문자열."""
+    value = hard.get(key)
+    if value is None or value == "":
+        return None
+    if isinstance(value, str):
+        return value
+    raise wrong(key)
+
+
+def texts(hard: dict, key: str, numbers: bool = False) -> list[str]:
+    """문자열 목록 조건. 없음 = null·빈 목록. 원소는 빈 문자열이 아닌 문자열(`numbers`면 정수도)이어야 한다."""
+    value = hard.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise wrong(key)
+    for item in value:
+        if not ((isinstance(item, str) and item) or (numbers and type(item) is int)):
+            raise wrong(key)
+    return [str(item) for item in value]
+
+
+def flag(hard: dict, key: str) -> bool:
+    """켜고 끄는 조건(OTT). 없음 = null·false. true만 조건이다."""
+    value = hard.get(key)
+    if value is None or value is False:
+        return False
+    if value is True:
+        return True
+    raise wrong(key)
 
 
 def convert(hard: dict, providers: dict[str, str]) -> tuple[dict, list[str], list[str]]:
     """정답표의 hard_filters를 (v2 filters, OTT 제공자 ID, 손실·근사 목록)으로 바꾼다.
 
-    조건을 조용히 버리거나 넓히지 않는다. 세 번째 값에 이름을 남긴다.
+    조건을 조용히 버리거나 바꾸지 않는다. 세 번째 값에 이름을 남긴다.
       `genre:`·`certification:`·`ott:`·`content_group:` 값을 검색 입력으로 옮기지 못해 그 조건 없이 검색한다
       `unknown:` 이 코드가 모르는 키에 값이 있다(그 조건 없이 검색한다)
       `tv_type_any` TV 종류 조건이 있는데 매체가 TV가 아니라 옮길 곳이 없다(그 조건 없이 검색한다)
       `approx:` 옮겼지만 뜻이 정답표와 같지 않다(넓어지거나 좁아진다. 아래 각 줄의 설명)
-    정수 조건의 값이 정수가 아니면 ValueError다(문항 오류로 남는다).
+    아는 키의 값이 정해진 자료형이 아니면 ValueError다(문항 오류로 남는다). "없음"으로 읽는 값은 키 종류마다 다르다:
+    정수·문자열은 null과 빈 문자열, 목록은 null과 빈 목록, OTT는 null과 false. 그 밖의 false·true·숫자는 오류다.
     """
+    if not isinstance(hard, dict):
+        raise wrong("hard_filters")
     filters: dict = {}
     lost: list[str] = [f"unknown:{key}" for key in hard if key not in KNOWN_KEYS and not empty(hard[key])]
-    media, tv_types = hard.get("media_type"), set(hard.get("tv_type_any") or [])
+    media, tv_types = text(hard, "media_type"), set(texts(hard, "tv_type_any"))
     if media == "movie":
         filters["media"] = "movie"
     elif media == "tv":
@@ -100,20 +146,20 @@ def convert(hard: dict, providers: dict[str, str]) -> tuple[dict, list[str], lis
             # (검색 함수 v2 정의서 "TV 종류의 판정").
             # variety는 고른 종류보다 넓고, series는 "나머지"라 넓거나 좁다. 섞인 종류는 TV 전체로 넓어진다
             lost.append("approx:tv_type_any")
-    elif not empty(media):
+    elif media is not None:
         lost.append(f"unknown:media_type={media}")
     if tv_types and media != "tv":
         lost.append("tv_type_any")
     tv = filters.get("media") in ("tv", "series", "variety")
 
-    any_names = [GENRE_ALIAS.get(name, name) for name in hard.get("genres_any") or []]
-    group = hard.get("content_group")
+    any_names = [GENRE_ALIAS.get(name, name) for name in texts(hard, "genres_any")]
+    group = text(hard, "content_group")
     if group in ("documentary", "다큐멘터리"):
         any_names.append("다큐멘터리")
-    elif not empty(group):
+    elif group is not None:
         lost.append(f"content_group:{group}")
-    all_names = [GENRE_ALIAS.get(name, name) for name in hard.get("genres_all") or []]
-    none_names = [GENRE_ALIAS.get(name, name) for name in hard.get("genres_none") or []]
+    all_names = [GENRE_ALIAS.get(name, name) for name in texts(hard, "genres_all")]
+    none_names = [GENRE_ALIAS.get(name, name) for name in texts(hard, "genres_none")]
     lost += [f"genre:{name}" for name in [*any_names, *all_names, *none_names] if name not in genres.COMMON_GENRES]
     any_names = [name for name in any_names if name in genres.COMMON_GENRES]
     all_names = [name for name in all_names if name in genres.COMMON_GENRES]
@@ -128,16 +174,19 @@ def convert(hard: dict, providers: dict[str, str]) -> tuple[dict, list[str], lis
         filters["genres_none"] = genres.any_ids(none_names, tv)
 
     for key in INT_KEYS:
-        if not empty(hard.get(key)):
-            filters[key] = whole(key, hard[key])
-    if hard.get("origin_country_any"):
-        filters["countries"] = list(hard["origin_country_any"])
-    language = hard.get("original_language")
-    if language:
-        filters["languages"] = [language] if isinstance(language, str) else list(language)
+        number = whole(hard, key)
+        if number is not None:
+            filters[key] = number
+    countries = texts(hard, "origin_country_any")
+    if countries:
+        filters["countries"] = countries
+    language = hard.get("original_language")  # 문자열 하나 또는 목록
+    languages = texts(hard, "original_language") if isinstance(language, list) else [text(hard, "original_language")]
+    if languages != [None] and languages:
+        filters["languages"] = languages
     ratings = []
-    for value in hard.get("certification_any") or []:
-        rating = RATING.get(str(value).replace(" ", ""))
+    for value in texts(hard, "certification_any", numbers=True):
+        rating = RATING.get(value.replace(" ", ""))
         if rating is None:
             lost.append(f"certification:{value}")
         else:
@@ -147,12 +196,13 @@ def convert(hard: dict, providers: dict[str, str]) -> tuple[dict, list[str], lis
         filters["rating_max"] = top
         if set(ratings) != {name for name, rank in RATING_RANK.items() if rank <= RATING_RANK[top]}:
             lost.append("approx:certification_any")  # 목록을 "이 등급 이하"로 바꿔 목록에 없는 낮은 등급도 들어온다
-    if hard.get("cast_names_any"):
-        filters["people"] = list(hard["cast_names_any"])
+    people = texts(hard, "cast_names_any")
+    if people:
+        filters["people"] = people
 
     otts = []
     for key, code in OTT_CODES.items():
-        if hard.get(key) is True:
+        if flag(hard, key):
             if code in providers:
                 otts.append(providers[code])
             else:
@@ -259,7 +309,8 @@ def evaluate(
         filters, otts, lost, ranked, famous, pool, error = {}, [], [], [], [], None, ""
         started = time.perf_counter()
         try:
-            filters, otts, lost = convert(json.loads(q["structured_query"]).get("hard_filters") or {}, providers)
+            # 모양이 다르면(객체가 아님, hard_filters가 없거나 객체가 아님) 여기서 예외가 나 문항 오류가 된다
+            filters, otts, lost = convert(json.loads(q["structured_query"])["hard_filters"], providers)
             spec = build_spec(filters, otts, limit)
             found = parse(search(unit(vectors[q["question"]]), spec), spec)
             ranked = [c.content_key for c in found.relevance]

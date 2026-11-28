@@ -33,6 +33,23 @@ def plain(raw, spec):
     )
 
 
+def recorder(calls: list):
+    """부른 횟수를 남기고 정상 계약 응답을 돌려주는 가짜 검색. "검색을 부르지 않았다"를 확인할 때 쓴다."""
+
+    def search(vector, spec):
+        calls.append(spec)
+        return make_result(spec, relevance=2, famous=0, preference=0.0)
+
+    return search
+
+
+def test_recorder_is_called_for_a_valid_question():
+    """대조군: 정상 문항에서는 가짜 검색이 실제로 불리고 채점된다(안 불린 것이 가짜의 결함이 아님을 보인다)."""
+    calls = []
+    rows, _ = search_eval.evaluate([question("q1", {}, ["movie:1"])], {"q1": [1.0]}, {}, {}, set(), recorder(calls), 20)
+    assert len(calls) == 1 and rows[0]["status"] == "OK"
+
+
 def question(qid: str, hard: dict, gold: list[str], text: str = "") -> dict:
     return {
         "qid": qid,
@@ -117,16 +134,88 @@ def test_tv_kind_without_tv_media_is_reported_as_lost(media):
     assert "tv_type_any" in lost and filters.get("media") in (None, "movie")
 
 
-@pytest.mark.parametrize("value", [120.9, True, "120.9", "두 시간", "-5", [120], {"max": 120}, 120.0])
-def test_integer_conditions_reject_values_that_are_not_integers(value):
-    with pytest.raises(ValueError, match="runtime_max"):
-        search_eval.convert({"runtime_max": value}, {})
+# 아는 키마다 올 수 있는 값의 종류를 놓고 처리 결과를 고정한다. "없음"으로 읽는 값은 키 종류마다 다르다.
+INT_KEYS = list(search_eval.INT_KEYS)
+LIST_KEYS = ["tv_type_any", "genres_any", "genres_all", "genres_none", "cast_names_any", "origin_country_any"]
+TEXT_KEYS = ["media_type", "content_group"]
+FLAG_KEYS = list(search_eval.OTT_CODES)
+NOT_INT = [True, False, 120.9, 120.0, "120.9", "두 시간", "-5", " 12", [120], {"max": 120}]
+NOT_LIST = [True, False, 0, 1, "드라마", "", {"a": 1}, ["드라마", 1], ["드라마", ""], [None], [True]]
+NOT_TEXT = [True, False, 0, 1, ["movie"], [], {"a": 1}]
+NOT_FLAG = [0, 1, "true", "", [], [True], {"a": 1}]
+
+
+def test_value_tables_cover_every_known_key():
+    """표에서 빠진 키가 없다. 새 키를 KNOWN_KEYS에 더하면 여기서 실패해 표에도 넣게 된다."""
+    covered = {*INT_KEYS, *LIST_KEYS, *TEXT_KEYS, *FLAG_KEYS, "original_language", "certification_any"}
+    assert covered == set(search_eval.KNOWN_KEYS)
+
+
+@pytest.mark.parametrize(
+    ("keys", "values"),
+    [
+        (INT_KEYS, NOT_INT),
+        (LIST_KEYS, NOT_LIST),
+        (TEXT_KEYS, NOT_TEXT),
+        (FLAG_KEYS, NOT_FLAG),
+        (["original_language"], [True, False, 0, {"a": 1}, ["ko", 1], ["ko", ""], [None]]),
+        (["certification_any"], [True, False, 0, "12", "", {"a": 1}, ["12", True], ["12", None], ["12", 1.5]]),
+    ],
+)
+def test_wrong_value_type_is_an_error_not_a_missing_condition(keys, values):
+    """자료형이 다른 값은 "조건 없음"으로 읽지 않는다. 변환은 오류이고, 평가는 검색을 부르지 않고 문항 오류로 남긴다."""
+    for key in keys:
+        for value in values:
+            with pytest.raises(ValueError, match=key):
+                search_eval.convert({key: value}, PROVIDERS)
+            calls = []
+            rows, raw = search_eval.evaluate(
+                [question("q1", {key: value}, ["movie:1"])], {"q1": [1.0]}, {}, PROVIDERS, set(), recorder(calls), 20
+            )
+            assert calls == [], (key, value)
+            assert rows[0]["status"] == "error", (key, value)
+            assert rows[0]["오류"] == f"ValueError: 조건 값의 자료형이 다르다: {key}"  # 값은 오류 문구에 싣지 않는다
+            assert rows[0]["Hit@10"] == 0.0 and raw[0]["filters"] == {}
+
+
+@pytest.mark.parametrize(
+    ("keys", "values"),
+    [
+        (INT_KEYS, [None, ""]),
+        (LIST_KEYS, [None, []]),
+        (TEXT_KEYS, [None, ""]),
+        (FLAG_KEYS, [None, False]),
+        (["original_language"], [None, "", []]),
+        (["certification_any"], [None, []]),
+    ],
+)
+def test_only_the_listed_values_mean_no_condition(keys, values):
+    for key in keys:
+        for value in values:
+            assert search_eval.convert({key: value}, PROVIDERS) == ({}, [], []), (key, value)
 
 
 def test_integer_conditions_keep_zero_and_digit_strings():
     hard = {"runtime_min": 0, "release_year_min": "2010", "episodes_max": 10, "seasons_min": None, "runtime_max": ""}
     assert search_eval.convert(hard, {}) == ({"runtime_min": 0, "release_year_min": 2010, "episodes_max": 10}, [], [])
     assert search_eval.convert({"some_new_key": 0}, {})[2] == ["unknown:some_new_key"]  # 0은 값이다
+
+
+def test_language_accepts_one_string_or_a_list_and_ratings_accept_numbers():
+    assert search_eval.convert({"original_language": "ko"}, {})[0] == {"languages": ["ko"]}
+    assert search_eval.convert({"original_language": ["ko", "ja"]}, {})[0] == {"languages": ["ko", "ja"]}
+    assert search_eval.convert({"certification_any": ["ALL", 12]}, {}) == ({"rating_max": "12"}, [], [])
+
+
+@pytest.mark.parametrize(
+    "query", ["[]", "null", '"문자열"', "{}", '{"hard_filters": null}', '{"hard_filters": []}', '{"hard_filters": "x"}']
+)
+def test_structured_query_of_the_wrong_shape_is_a_question_error(query):
+    calls = []
+    item = {**question("q1", {}, ["movie:1"]), "structured_query": query}
+    rows, _ = search_eval.evaluate([item], {"q1": [1.0]}, {}, {}, set(), recorder(calls), 20)
+    assert calls == [] and rows[0]["status"] == "error"
+    assert search_eval.summarize(rows)["문항"] == 1  # 평균에서 빠지지 않는다
 
 
 def test_exact_rating_lists_are_not_marked_as_approximation():
