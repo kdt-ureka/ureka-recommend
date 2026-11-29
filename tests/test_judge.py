@@ -2,6 +2,7 @@
 
 import csv
 import importlib
+import io
 import json
 import shutil
 from pathlib import Path
@@ -971,3 +972,69 @@ def test_two_data_folders_linking_the_same_record_share_one_lock(data, tmp_path)
     judge.os.close(guard)
     assert judge.main(command(wide, "--dry-run"), database=FakeDatabase()) == 0
     assert not (wide / "judgments.csv.lock").exists() and (data / "judgments.csv.lock").exists()
+
+
+def swap_after_read(monkeypatch, target: Path, later: bytes):
+    """`target`을 처음 읽은 직후 내용을 `later`로 바꾼다(읽는 사이에 파일이 바뀐 상황)."""
+    real, done = Path.read_bytes, []
+
+    def read(self):
+        raw = real(self)
+        if self == target and not done:
+            done.append(1)
+            self.write_bytes(later)
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+
+
+def test_questions_changed_between_parse_and_hash_are_refused(data, monkeypatch):
+    """판정에 쓴 문항과 검색 요약에 맞춰 본 문항이 같은 내용이어야 한다(F-J006).
+
+    문항을 영화 조건으로 읽은 직후 파일이 검색 때의 TV 조건으로 되돌아오는 상황이다. 예전에는 되돌아온 파일의 해시가
+    검색 요약과 맞아 통과했고, TV 작품에 영화 조건의 0점이 저장됐다.
+    """
+    path = data / "questions.csv"
+    searched = path.read_bytes()  # 검색 요약이 가리키는 문항(TV 조건)
+    rows = [question("q1", gold="tv:1", hard={"media_type": "movie"}), question("q2", gold="tv:1", semantic=())]
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    before = (data / "judgments.csv").read_bytes()
+    swap_after_read(monkeypatch, path.resolve(), searched)
+    with pytest.raises(SystemExit, match="문항 파일이 지금과 다르다"):
+        arguments = command(data, "--approve", "calls5")
+        judge.main(arguments, database=FakeDatabase(), transport=httpx.MockTransport(never))
+    monkeypatch.undo()
+    assert path.read_bytes() == searched and (data / "judgments.csv").read_bytes() == before
+
+
+def test_summary_hashes_are_of_the_bytes_actually_used(data, monkeypatch):
+    """요약의 입력 해시는 읽어서 쓴 내용의 해시다. 읽은 뒤 파일이 바뀌어도 바뀐 내용의 해시를 적지 않는다."""
+    pairs = data / "out" / "search-1" / "results.jsonl"
+    used = judge.digest(pairs)
+    swap_after_read(monkeypatch, pairs.resolve(), pairs.read_bytes() + b'{"qid": "q9", "relevance": []}\n')
+    assert judge.main(command(data, "--dry-run"), database=FakeDatabase()) == 0
+    monkeypatch.undo()
+    hashes = summary_of(data)["inputs"]
+    assert hashes["pairs"] == used != judge.digest(pairs)
+    assert hashes["questions"] == judge.digest(data / "questions.csv")
+    assert set(hashes) == {"questions", "rubric", "pairs", "searchSummary"}
+
+
+def test_questions_are_parsed_from_the_bytes_that_were_hashed(data, monkeypatch):
+    """반대 방향: 해시를 잰 직후 문항 파일이 영화 조건으로 바뀌어도, 판정에는 해시를 잰 내용(TV 조건)을 쓴다."""
+    path = data / "questions.csv"
+    rows = [question("q1", gold="tv:1", hard={"media_type": "movie"}), question("q2", gold="tv:1", semantic=())]
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=list(rows[0]))
+    writer.writeheader()
+    writer.writerows(rows)
+    swap_after_read(monkeypatch, path.resolve(), buffer.getvalue().encode("utf-8"))
+    transport = httpx.MockTransport(answer_all)
+    assert judge.main(command(data, "--approve", "calls1"), database=FakeDatabase(), transport=transport) == 0
+    monkeypatch.undo()
+    added = (data / "judgments.csv").read_text(encoding="utf-8").splitlines()[2:]
+    # 영화 조건으로 읽었다면 q1의 TV 작품이 코드 0점이 된다
+    assert added == ["q2,tv:5,3,code", "q2,tv:6,3,code", "q1,tv:3,3,llm", "q1,tv:4,3,llm"]

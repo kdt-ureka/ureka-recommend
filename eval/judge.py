@@ -47,6 +47,7 @@ from eval.search_eval import (
     load_judgments,
     load_questions,
     read_rows,
+    snapshot,
     strict_json,
     text,
     texts,
@@ -175,10 +176,10 @@ def load_rubric(path: Path) -> tuple[dict, str]:
     return rubric, hashlib.sha256(raw).hexdigest()
 
 
-def load_pairs(path: Path) -> list[Pair]:
+def load_pairs(path: Path, raw: bytes | None = None) -> list[Pair]:
     """판정할 쌍 목록(qid, content_key). 같은 쌍이 두 번 있으면 받지 않는다."""
     name, pairs = path.name, []
-    for line, row in read_rows(path, name, ("qid", "content_key")):
+    for line, row in read_rows(path, name, ("qid", "content_key"), raw):
         if not row["qid"].strip() or not CONTENT_KEY.fullmatch(row["content_key"]):
             raise invalid(name, line, "문항 번호가 비었거나 작품 키 형식이 아니다")
         pairs.append((row["qid"], row["content_key"]))
@@ -187,10 +188,14 @@ def load_pairs(path: Path) -> list[Pair]:
     return pairs
 
 
-def search_rows(path: Path) -> list[tuple[str, list[str]]]:
+def search_rows(path: Path, raw: bytes | None = None) -> list[tuple[str, list[str]]]:
     """검색 실행(search_eval)의 results.jsonl을 (문항, 순위 목록)으로 읽는다. 같은 문항이 두 번 있으면 받지 않는다."""
     name, rows = path.name, []
-    for line, written in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    try:
+        lines = (path.read_bytes() if raw is None else raw).decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        raise invalid(name, None, "UTF-8이 아니다") from None
+    for line, written in enumerate(lines, start=1):
         try:
             row = strict_json(written)
             qid, ranked = row["qid"], row["relevance"]
@@ -212,7 +217,7 @@ def search_pairs(rows: list[tuple[str, list[str]]], top: int = TOP) -> list[Pair
     return [(qid, key) for qid, ranked in rows for key in ranked[:top]]
 
 
-def finished(path: Path, rows: list[tuple[str, list[str]]], questions_sha: str) -> None:
+def finished(path: Path, rows: list[tuple[str, list[str]]], questions_sha: str, raw: bytes | None = None) -> None:
     """검색 실행의 summary.json을 보고, 오류 없이 끝났고 결과 파일·지금의 문항 파일과 맞는 실행만 입력으로 받는다.
 
     검색 도구는 오류 문항과 결과가 없는 문항을 둘 다 빈 목록으로 남기고 요약에서 구분한다. 결과가 없는 문항은 정상이다.
@@ -220,7 +225,7 @@ def finished(path: Path, rows: list[tuple[str, list[str]]], questions_sha: str) 
     문항 파일이 그때와 다르면 같은 문항 번호가 다른 질문을 가리킬 수 있다. 부분 실행(--only)은 그대로 받는다.
     """
     try:
-        summary = strict_json(path.read_text(encoding="utf-8"))
+        summary = strict_json((path.read_bytes() if raw is None else raw).decode("utf-8"))
         errors, empty = summary["errors"], summary["empty"]
         count, used = summary["전체"]["문항"], summary["inputs"]["questions"]
     except (ValueError, KeyError, TypeError):
@@ -606,8 +611,10 @@ def writable(path: Path) -> None:
 def append(path: Path, rows: list[tuple[str, str, int, str]]) -> None:
     """판정 기록 끝에 한 번에 더한다. 있는 줄은 건드리지 않는다. 파일이 없으면 열 이름부터 쓴다.
 
-    묶음 전체를 한 번의 쓰기로 넣는다. 다 쓰지 못했거나 쓰는 중에 멈추면(강제 중단 포함) 쓰기 전 상태로 되돌린다:
-    있던 파일은 쓰기 전 길이로, 이번에 만든 파일은 지운다. 반쯤 쓰인 줄이나 빈 파일을 남기지 않는다.
+    묶음 전체를 한 번의 쓰기로 넣는다. 다 쓰지 못했거나 쓰는 중에 오류·Ctrl+C로 멈추면 쓰기 전 상태로 되돌린다:
+    있던 파일은 쓰기 전 길이로, 이번에 만든 파일은 지운다. 되돌릴 수 있는 것은 파이썬 예외로 돌아오는 중단까지다.
+    프로세스가 강제로 종료되면(SIGTERM·SIGKILL, 전원) 끊긴 줄이 남을 수 있고, 그때는 다음 실행이 시작 전
+    검사에서 멈춘다.
     """
     if not rows:
         return
@@ -768,18 +775,27 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
 
 
 def run(a, data: Path, out: Path, judgments: Path, meta: Path, inputs: dict, cap: int, database, transport) -> int:
-    questions = {q["qid"]: q for q in load_questions(inputs["questions"])}
-    rubric, rubric_sha = load_rubric(inputs["rubric"])
+    # 입력 파일은 한 번씩만 읽는다. 검사한 내용, 판정에 쓰는 내용, 요약에 남기는 해시가 같은 바이트에서 나온다
+    hashes: dict[str, str] = {}
+    raw, hashes["questions"] = snapshot(inputs["questions"])
+    questions = {q["qid"]: q for q in load_questions(inputs["questions"], raw)}
+    rubric, hashes["rubric"] = load_rubric(inputs["rubric"])
+    rubric_sha = hashes["rubric"]
+    raw, hashes["pairs"] = snapshot(inputs["pairs"])
     if a.search_run:
-        rows = search_rows(inputs["pairs"])
-        finished(inputs["searchSummary"], rows, digest(inputs["questions"]))
+        rows = search_rows(inputs["pairs"], raw)
+        raw, hashes["searchSummary"] = snapshot(inputs["searchSummary"])
+        finished(inputs["searchSummary"], rows, hashes["questions"], raw)
         pairs = search_pairs(rows)
     else:
-        pairs = load_pairs(inputs["pairs"])
+        pairs = load_pairs(inputs["pairs"], raw)
     writable(judgments)
     now = standard(a.model, a.thinking, rubric_sha)
     new_meta = check_standard(meta, judgments, now)
-    judged = load_judgments(judgments) if judgments.is_file() else {}
+    judged, before = {}, None
+    if judgments.is_file():
+        raw, before = snapshot(judgments)
+        judged = load_judgments(judgments, raw)
     todo = remaining(pairs, questions, judged)
 
     catalog = Catalog(database or Database(a.docker, a.database, a.vector_schema))
@@ -809,8 +825,8 @@ def run(a, data: Path, out: Path, judgments: Path, meta: Path, inputs: dict, cap
         "dryRun": a.dry_run,
         "standard": now,
         "cap": cap,
-        "inputs": {name: digest(path) for name, path in inputs.items()} | {"rubric": rubric_sha},
-        "judgmentsBefore": digest(judgments) if judgments.is_file() else None,
+        "inputs": hashes,
+        "judgmentsBefore": before,
         "script": digest(Path(__file__)),
         "counts": counts,
         "skipped": [{"qid": qid, "content_key": key, "reason": reason} for qid, key, reason in plan["skipped"]],

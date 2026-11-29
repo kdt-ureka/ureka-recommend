@@ -784,3 +784,39 @@ def test_main_writes_files_and_prints_no_scores(tmp_path, monkeypatch, capsys):
         assert hidden not in printed  # 수치·조건 원문·작품 키는 화면에 찍지 않는다
     with pytest.raises(SystemExit, match="이미 있는"):
         search_eval.main(["--data", str(tmp_path), "--run", "r1"])
+
+
+def test_summary_hash_is_of_the_question_file_bytes_that_were_read(tmp_path, monkeypatch):
+    """요약의 문항 파일 해시는 읽어서 쓴 내용의 해시다. 읽은 직후 파일이 바뀌어도 바뀐 내용을 가리키지 않는다.
+
+    판정 도구는 이 해시로 "검색 때의 문항이 지금과 같은가"를 본다. 파일을 두 번 읽으면 해시가 실제로 쓴 문항과
+    달라질 수 있다.
+    """
+    write_inputs(tmp_path)
+    monkeypatch.setattr(search_eval, "Database", FakeDatabase)
+    path = (tmp_path / "questions.csv").resolve()
+    used = search_eval.digest(path)
+    real, done = Path.read_bytes, []
+
+    def read(self):
+        raw = real(self)
+        if self == path and not done:
+            done.append(1)
+            self.write_bytes(b"qid\nbroken\n")  # 읽은 직후 다른 내용으로 바뀐 상황. 다시 읽으면 실행이 멈춘다
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+    assert search_eval.main(["--data", str(tmp_path), "--run", "r1"]) == 0
+    monkeypatch.undo()
+    summary = json.loads((tmp_path / "out" / "r1" / "summary.json").read_text(encoding="utf-8"))
+    assert done and summary["inputs"]["questions"] == used != search_eval.digest(path)
+    assert summary["inputs"]["vectors"] == search_eval.digest(tmp_path / "query_vectors.json")
+
+
+def test_input_files_that_are_not_utf8_are_refused(tmp_path, monkeypatch):
+    write_inputs(tmp_path)
+    monkeypatch.setattr(search_eval, "Database", FakeDatabase)
+    (tmp_path / "questions.csv").write_bytes(b"qid,question\n\xff\xfe,x\n")
+    with pytest.raises(SystemExit, match="UTF-8이 아니다"):
+        search_eval.main(["--data", str(tmp_path), "--run", "r1"])
+    assert not (tmp_path / "out").exists()
