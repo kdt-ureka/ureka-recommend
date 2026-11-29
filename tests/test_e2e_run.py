@@ -301,9 +301,24 @@ def test_run_one_runs_the_real_pipeline_to_three_recommendations(monkeypatch):
 
 
 def test_run_one_records_service_errors_as_results(monkeypatch):
-    row, _, guard = one(monkeypatch, [httpx.Response(400)])
-    assert (row["outcome"], row["status"], row["code"]) == ("service_error", 502, "AI_UPSTREAM_ERROR")
-    assert row["response"] is None and guard.sent == {"generate": 1, "embed": 0}
+    row, _, guard = one(monkeypatch, [httpx.Response(503)] * 3)  # 일시 오류가 이어지면 서비스가 오류로 끝낸다
+    assert (row["outcome"], row["status"]) == ("service_error", 503) and row["code"]
+    assert row["response"] is None and guard.sent == {"generate": 3, "embed": 0}
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_guard_stops_when_the_model_refuses_the_request(status):
+    """키가 틀리거나 모델 이름이 틀리면 모든 요청이 같은 응답이다. 서비스의 재시도·오류 처리에 잡히지 않고 올라온다."""
+    guard = guarded(5, lambda request: httpx.Response(status))
+    with pytest.raises(e2e.Refused) as stopped:
+        send(guard)
+    assert stopped.value.args == (status,) and guard.total() == 1 and not issubclass(e2e.Refused, Exception)
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_guard_passes_retryable_failures_back_to_the_service(status):
+    guard = guarded(5, lambda request: httpx.Response(status))
+    assert send(guard).status_code == status
 
 
 def test_run_one_records_non_search_answers(monkeypatch):
@@ -642,19 +657,102 @@ def test_key_shaped_text_in_a_model_answer_is_masked_before_it_is_written(data, 
     assert KEY not in text and "[MASKED]" in text
 
 
-def test_unexpected_search_exception_is_a_database_failure_too(data, monkeypatch):
-    """검색 호출에서 난 그 밖의 예외(드라이버 오류 등)도 평가 환경의 문제로 센다."""
+@pytest.mark.parametrize("error", [OSError("연결이 끊겼다"), e2e.psycopg.OperationalError("접속 실패")])
+def test_driver_and_connection_errors_in_search_are_database_failures(data, monkeypatch, error):
+    """검색 호출에서 난 DB 드라이버·연결 오류는 평가 환경의 문제로 센다."""
     world = World(monkeypatch, [model_output(), picks(), model_output(), OUT_OF_SCOPE])
     real = world.search
 
     async def broken(settings, vector, spec, deadline):
         if len(world.searches) == 1 and spec["relevance_limit"] != 1:
             world.searches.append(spec)
-            raise OSError("드라이버 오류")
+            raise error
         return await real(settings, vector, spec, deadline)
 
     monkeypatch.setattr("app.search_v2.search_v2", broken)
     assert start(data, world, "--approve", "calls20") == 1
     rows, summary = rows_of(data), summary_of(data)
-    assert (rows[1]["status"], rows[1]["error"], rows[1]["dbFailure"]) == (500, "OSError", True)
+    assert (rows[1]["status"], rows[1]["error"], rows[1]["dbFailure"]) == (500, type(error).__name__, True)
     assert summary["finished"] is False and summary["outcomes"]["dbFailure"] == 1
+
+
+def test_a_bug_in_search_code_is_a_service_500_not_a_database_failure(data, monkeypatch):
+    """검색 코드의 버그는 다른 서비스 코드의 버그와 똑같이 평가에 쓰는 500이다. 실행을 무효로 만들지 않는다(F-R006)."""
+    world = World(monkeypatch, [model_output(), picks(), model_output(), OUT_OF_SCOPE])
+    real = world.search
+
+    async def buggy(settings, vector, spec, deadline):
+        if len(world.searches) == 1 and spec["relevance_limit"] != 1:
+            world.searches.append(spec)
+            raise RuntimeError("후보 검색 코드의 버그")
+        return await real(settings, vector, spec, deadline)
+
+    monkeypatch.setattr("app.search_v2.search_v2", buggy)
+    assert start(data, world, "--approve", "calls20") == 0
+    rows, summary = rows_of(data), summary_of(data)
+    assert (rows[1]["outcome"], rows[1]["status"], rows[1]["dbFailure"]) == ("service_error", 500, False)
+    assert summary["finished"] is True and summary["outcomes"] == {
+        "OK": 2,
+        "service_error": 1,
+        "tool_error": 0,
+        "internalError": 1,
+        "dbFailure": 0,
+    }
+
+
+HEAD_Q = "qid,question,question_type,structured_query,relevant_content_keys\n"
+HEAD_O = "qid,question,intent_label,expected_answer\n"
+
+
+@pytest.mark.parametrize("empty", [("questions.csv", HEAD_Q), ("other_questions.csv", HEAD_O)])
+@pytest.mark.parametrize("mode", [("--dry-run",), ("--approve", "calls20")])
+def test_question_file_with_only_a_header_is_refused(data, monkeypatch, empty, mode):
+    """문항이 0개인 파일로 "전체 완료"가 남지 않게 한다(F-R007)."""
+    (data / empty[0]).write_text(empty[1], encoding="utf-8")
+    world = World(monkeypatch, [])
+    world.transport = httpx.MockTransport(never)
+    database = FakeDatabase()
+    with pytest.raises(SystemExit, match="문항이 없다"):
+        start(data, world, *mode, database=database)
+    assert database.statements == [] and world.probes == [] and not (data / "out" / "e2e-1").exists()
+
+
+def test_database_address_never_reaches_the_screen_when_it_is_wrong(data, monkeypatch, capsys):
+    """DB 주소가 틀려 드라이버가 오류를 내도 접속 정보는 화면에 찍히지 않는다(F-R009)."""
+    monkeypatch.setenv(e2e.DSN_ENV, "postgresql://eval-user:SECRET-PASSWORD@db.invalid:not-a-port/content_db")
+    world = World(monkeypatch, [])
+    world.transport = httpx.MockTransport(never)
+    with pytest.raises(SystemExit) as stopped:
+        e2e.main(command(data, "--approve", "calls20"), transport=world.transport)  # 실제 Reader를 쓴다
+    printed = str(stopped.value) + "".join(capsys.readouterr())
+    assert "DB 조회에 실패" in printed and "OTT" in printed
+    for hidden in ("SECRET-PASSWORD", "eval-user", "db.invalid", "not-a-port"):
+        assert hidden not in printed
+    assert stopped.value.__cause__ is None and stopped.value.__suppress_context__ is True
+    assert not (data / "out" / "e2e-1").exists()
+
+
+@pytest.mark.parametrize("failing", ["ott_providers", "preference_options", "is_searchable"])
+def test_every_startup_read_reports_stage_and_kind_only(data, monkeypatch, failing):
+    class Broken(FakeDatabase):
+        def rows(self, statement):
+            if failing in statement:
+                raise RuntimeError("postgresql://user:SECRET-PASSWORD@host/db 에 접속하지 못했다")
+            return super().rows(statement)
+
+    world = World(monkeypatch, [])
+    world.transport = httpx.MockTransport(never)
+    with pytest.raises(SystemExit, match="RuntimeError") as stopped:
+        start(data, world, "--approve", "calls20", database=Broken())
+    assert "SECRET-PASSWORD" not in str(stopped.value) and stopped.value.__suppress_context__ is True
+    assert not (data / "out" / "e2e-1").exists()
+
+
+def test_refused_key_stops_the_run_at_the_first_request_and_it_is_not_finished(data, monkeypatch):
+    """키가 틀리면 첫 요청에서 멈춘다. 모든 문항이 502인 실행이 완료로 남거나 문항 수만큼 요청을 쓰지 않는다."""
+    world = World(monkeypatch, [httpx.Response(400)] * 10)
+    assert start(data, world, "--approve", "calls20") == 1
+    summary = summary_of(data)
+    assert len(world.generate) == 1 and summary["sent"] == {"generate": 1, "embed": 0}
+    assert summary["finished"] is False and summary["done"] == 0 and "거절" in summary["stopped"]
+    assert (data / "out" / "e2e-1" / "results.jsonl").read_text(encoding="utf-8") == ""

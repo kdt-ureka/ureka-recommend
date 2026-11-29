@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
+import psycopg
 from fastapi import FastAPI
 from pydantic import ValidationError
 
@@ -57,6 +58,7 @@ OTHER_FILE = "other_questions.csv"
 SERVER_SECONDS = 15  # 서버가 요청 하나에 쓰는 상한(app/main.py)
 PROBE_SECONDS = 10  # 시작 전 검색 함수 확인의 시간 상한
 STAGES = 4  # 요청 하나가 Gemini를 부를 수 있는 단계 수: 해석, 임베딩, 생성, 보충
+RETRYABLE = frozenset({429, 500, 502, 503, 504})  # 서비스가 다시 보내는 응답. 이 밖의 실패 응답은 거절로 본다
 APPROVAL = re.compile(r"calls([1-9][0-9]{0,4})")
 SECRET = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -91,6 +93,14 @@ class Blocked(BaseException):
     """Gemini의 해석·생성·임베딩이 아닌 곳으로 보내려 했다. 보내지 않았다."""
 
 
+class Refused(BaseException):
+    """Gemini가 요청 자체를 거절했다(다시 보내도 같은 응답). 키·모델 이름·요청 형식의 문제일 가능성이 높다.
+
+    서비스는 이것을 502로 답하고 다음 요청으로 넘어간다. 평가에서 그대로 두면 모든 문항이 502인 실행이 "완료"로 남고,
+    유료 요청을 문항 수만큼 쓴다. 그래서 처음 거절된 곳에서 실행을 멈춘다.
+    """
+
+
 # ---------------------------------------------------------------- 전송 감시
 
 
@@ -121,6 +131,8 @@ class Guard(httpx.AsyncBaseTransport):
         try:
             response = await inner.handle_async_request(request)
             await response.aread()  # 전송기를 닫기 전에 본문을 다 읽어 둔다
+            if response.status_code != 200 and response.status_code not in RETRYABLE:
+                raise Refused(response.status_code)
             return response
         finally:
             await inner.aclose()
@@ -244,17 +256,17 @@ class Reader:
         self.dsn = dsn
 
     def rows(self, statement: str) -> list[list[str]]:
-        import psycopg
-
         with psycopg.connect(self.dsn, connect_timeout=PROBE_SECONDS) as conn:
             return [[str(value) for value in row] for row in conn.execute(statement).fetchall()]
 
 
 class SearchWatch:
-    """서비스 코드의 검색 함수 호출을 감싸 DB 쪽 실패를 센다.
+    """서비스 코드의 검색 함수 호출을 감싸 검색 DB 쪽 실패를 센다.
 
     DB에 접속하지 못하거나 권한·설정이 틀려 난 실패는 평가 환경의 문제다. 서비스는 이것도 503으로 답하므로 응답만
-    봐서는 서비스 품질과 구분되지 않는다. 시간 초과(504)는 서비스가 정한 마감 안의 실제 동작이라 세지 않는다.
+    봐서는 서비스 품질과 구분되지 않는다. 세는 것은 근거가 있는 환경 실패뿐이다: 서비스의 DB 호출부가 503으로 바꿔 올린
+    것, DB 드라이버의 오류, 연결(운영체제) 오류. 시간 초과(504)는 서비스가 정한 마감 안의 실제 동작이라 세지 않는다.
+    그 밖의 예외(검색 코드의 버그)도 세지 않는다. 다른 서비스 코드의 예외와 똑같이 500으로 기록돼 평가에 쓰인다.
     """
 
     def __init__(self):
@@ -268,7 +280,7 @@ class SearchWatch:
             if exc.status == 503:
                 self.failures += 1
             raise
-        except Exception:
+        except (psycopg.Error, OSError):
             self.failures += 1
             raise
 
@@ -278,6 +290,14 @@ class SearchWatch:
 
     def __exit__(self, *exc) -> None:
         search_module.search_v2 = self.original
+
+
+def reading(stage: str, read: Callable[[], object]) -> object:
+    """DB를 읽다가 난 오류는 단계와 종류만 알리고 멈춘다. 오류 원문에는 접속 주소와 비밀번호가 실릴 수 있다."""
+    try:
+        return read()
+    except Exception as exc:
+        raise SystemExit(f"DB 조회에 실패해 시작하지 않는다({stage}): {type(exc).__name__}") from None
 
 
 async def probe(settings: Settings, rules: dict) -> None:
@@ -425,7 +445,7 @@ async def run_all(
 ) -> str:
     """문항을 차례로 돌리고 하나 끝날 때마다 저장한다. 멈춘 이유를 돌려준다(끝까지 갔으면 빈 문자열).
 
-    전송 감시가 멈춘 문항은 결과에 쓰지 않는다(반쯤 돈 결과를 남기지 않는다).
+    전송 감시가 멈춘 문항(상한, 허용하지 않은 주소, 모델의 거절)은 결과에 쓰지 않는다(반쯤 돈 결과를 남기지 않는다).
     추천된 작품의 작품 키를 찾지 못하면 그 문항은 도구 오류다(응답은 남긴다). 정상적으로 0편인 것과 다르다.
     """
     for item in items:
@@ -437,6 +457,8 @@ async def run_all(
             return "승인한 전송 횟수에 닿았다"
         except Blocked:
             return "허용하지 않은 주소로 보내려 했다"
+        except Refused as exc:
+            return f"모델이 요청을 거절했다(HTTP {exc.args[0]}). 키·모델 이름·요청 형식을 확인한다"
         ids = picked(row["response"])
         try:
             found = lookup(ids)
@@ -507,6 +529,8 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
         raise SystemExit(f"문항 파일이 없다: {OTHER_FILE}")
     raw, hashes["other"] = snapshot(path)
     other = load_other(path, raw)
+    if not questions or not other:  # 열 이름만 있는 파일로 "전체 실행"이 끝나지 않게 한다
+        raise SystemExit("문항 파일에 문항이 없다(추천 문항과 그 밖 문항이 모두 하나 이상 있어야 한다)")
     if {q["qid"] for q in questions} & {q["qid"] for q in other}:
         raise SystemExit("두 문항 파일에 같은 문항 번호가 있다")
     known = [q["qid"] for q in questions] + [q["qid"] for q in other]
@@ -524,11 +548,15 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
         db = Database(a.docker, a.database, "catalog")
     else:
         db = Reader(os.environ[DSN_ENV])
-    providers = dict(db.rows("select code, ott_provider_id::text from catalog.ott_providers where is_active"))
-    labels = labels_from(db)
+    statement = "select code, ott_provider_id::text from catalog.ott_providers where is_active"
+    providers = dict(reading("OTT", lambda: db.rows(statement)))
+    labels = reading("화면 선택지", lambda: labels_from(db))
     settings = fixed_settings(os.environ.get(KEY_ENV, "") if not a.dry_run else "", os.environ.get(DSN_ENV, ""))
     guard = Guard(cap) if transport is None else Guard(cap, lambda: transport)
-    app = prepare(settings, labels, guard)  # 매핑 파일이 맞지 않으면 여기서 멈춘다
+    try:
+        app = prepare(settings, labels, guard)
+    except SearchError:
+        raise SystemExit("매핑 파일이 맞지 않아 시작하지 않는다") from None
     items, broken = plan(a.run, questions, other, providers, set(app.state.mapping_rules["activeOttProviderIds"]))
     if broken and not a.dry_run:  # 돌릴 수 없는 문항이 있으면 이 실행은 비교에 쓸 수 없다. 보내기 전에 멈춘다
         listed = "; ".join(f"{item['qid']}: {item['reason']}" for item in broken)
@@ -554,6 +582,9 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
         except Exception as exc:
             raise SystemExit(f"검색 DB 확인에 실패해 시작하지 않는다: {type(exc).__name__}") from None
 
+    statement = "select count(*) from catalog.contents where is_searchable"
+    searchable = int(reading("작품 수", lambda: db.rows(statement))[0][0])
+
     out.mkdir(parents=True)
     inside(data, out)
     summary = {
@@ -569,7 +600,7 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
         "counts": counts,
         "broken": broken,
         "fixed": describe(settings, app.state.mapping_rules),
-        "searchableContents": int(db.rows("select count(*) from catalog.contents where is_searchable")[0][0]),
+        "searchableContents": searchable,
     }
     stopped = ""
     if not a.dry_run:
