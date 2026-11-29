@@ -8,8 +8,6 @@ from pathlib import Path
 import httpx
 import pytest
 
-from tests.test_search_v2 import make_result
-
 if not (Path(__file__).resolve().parents[1] / "eval" / "judge.py").is_file():
     # Docker 이미지의 테스트 단계는 app과 tests만 복사한다. eval은 이미지에 넣지 않으므로 거기서는 건너뛴다.
     pytest.skip("eval 폴더가 없는 환경", allow_module_level=True)
@@ -38,7 +36,9 @@ RAW = {
     "genre_ids": [10765, 18],
     "major_cast_names": "배우",
     "major_cast_original_names": "",
-    "origin_country": "KR",
+    "is_adult": False,
+    "people": ["배우", "Actor Name", "감독"],
+    "countries": ["KR"],
     "original_language": "ko",
     "release_date": "2020-01-01",
     "runtime": None,
@@ -89,6 +89,14 @@ def asked(request: httpx.Request) -> list[str]:
 
 def packets(keys):
     return {key: judge.packet(key, RAW) for key in keys}
+
+
+def work(**changes):
+    """조건 확인에 쓰는 작품 속성. 기본은 2020년 한국 TV 드라마(8부작, 15세, 넷플릭스)."""
+    return RAW | changes
+
+
+MOVIE = {"media_type": "movie", "tv_type": "", "genre_ids": [28], "runtime": 110, "seasons": None, "episodes": None}
 
 
 # ---------------------------------------------------------------- 입력
@@ -154,41 +162,127 @@ def test_load_rubric_accepts_complete_file(tmp_path):
     assert judge.load_rubric(path)["types"] == RUBRIC["types"]
 
 
+# ---------------------------------------------------------------- 조건 확인
+
+
+@pytest.mark.parametrize(
+    ("hard", "changes", "expected"),
+    [
+        ({}, {}, "pass"),
+        ({}, {"is_adult": True}, "fail"),
+        ({"media_type": "tv"}, {}, "pass"),
+        ({"media_type": "movie"}, {}, "fail"),
+        ({"media_type": "movie"}, MOVIE, "pass"),
+        ({"media_type": "tv", "tv_type_any": ["Scripted"]}, {}, "pass"),
+        ({"media_type": "tv", "tv_type_any": ["Reality"]}, {}, "fail"),
+        ({"media_type": "tv", "tv_type_any": ["Reality"]}, {"tv_type": "Reality"}, "pass"),
+        ({"media_type": "tv", "tv_type_any": ["Reality"]}, {"genre_ids": [10764]}, "pass"),  # 장르로도 예능이다
+        ({"media_type": "tv", "tv_type_any": ["Scripted"]}, {"genre_ids": [10767]}, "fail"),  # 예능은 시리즈가 아니다
+        ({"media_type": "tv", "tv_type_any": ["Documentary"]}, {"tv_type": "News"}, "pass"),  # v4: 그 밖은 TV 전체
+        ({"media_type": "기타"}, {}, "unknown"),
+        ({"genres_any": ["드라마", "코미디"]}, {}, "pass"),
+        ({"genres_any": ["코미디"]}, {}, "fail"),
+        ({"genres_any": ["스포츠", "드라마"]}, {}, "pass"),  # 모르는 이름이 섞여도 아는 이름으로 통과가 확인된다
+        ({"genres_any": ["스포츠", "코미디"]}, {}, "unknown"),  # 모르는 이름 쪽으로 통과했을 수 있다
+        ({"genres_any": ["Fantasy"]}, {}, "pass"),  # 영어로 적힌 장르
+        ({"genres_all": ["SF", "드라마"]}, {}, "pass"),
+        ({"genres_all": ["SF", "코미디"]}, {}, "fail"),
+        ({"genres_all": ["SF", "스포츠"]}, {}, "unknown"),
+        ({"genres_all": ["코미디", "스포츠"]}, {}, "fail"),  # 아는 이름에서 이미 위반이다
+        ({"genres_none": ["코미디"]}, {}, "pass"),
+        ({"genres_none": ["드라마"]}, {}, "fail"),
+        ({"content_group": "documentary"}, {}, "fail"),
+        ({"content_group": "documentary"}, {"genre_ids": [99]}, "pass"),
+        ({"content_group": "documentary", "genres_any": ["드라마"]}, {}, "pass"),  # v4: 다큐멘터리를 any에 더한다
+        ({"content_group": "anime"}, {}, "unknown"),
+        ({"runtime_max": 120}, MOVIE, "pass"),
+        ({"runtime_max": 100}, MOVIE, "fail"),
+        ({"runtime_min": 120}, MOVIE, "fail"),
+        ({"runtime_max": 120}, MOVIE | {"runtime": None}, "unknown"),
+        ({"runtime_max": 120}, MOVIE | {"runtime": 0}, "unknown"),
+        ({"runtime_max": 120, "media_type": "tv", "tv_type_any": ["Scripted"]}, {}, "pass"),  # 규칙 13
+        ({"runtime_max": 120, "media_type": "tv"}, {}, "unknown"),  # TV 전체에는 조건이 남고 값이 없다
+        ({"seasons_max": 1, "episodes_max": 10}, {}, "pass"),
+        ({"episodes_max": 7}, {}, "fail"),
+        ({"seasons_min": 2}, {}, "fail"),
+        ({"episodes_max": 10}, {"episodes": None}, "unknown"),
+        ({"release_year_min": 2020, "release_year_max": 2020}, {}, "pass"),
+        ({"release_year_max": 2019}, {}, "fail"),
+        ({"release_year_min": 2021}, {}, "fail"),
+        ({"release_year_min": 2020, "release_year_max": 2029}, {}, "pass"),  # 2026보다 큰 상한은 상한 없음
+        ({"release_year_min": 2010, "release_year_max": 2029}, {"release_date": "2030-01-01"}, "pass"),
+        ({"release_year_min": 2020}, {"release_date": ""}, "unknown"),
+        ({"certification_any": ["15세"]}, {}, "pass"),
+        ({"certification_any": ["전체관람가", 12]}, {}, "fail"),
+        ({"certification_any": ["전체관람가", "19"]}, {}, "pass"),  # 가장 높은 등급 이하
+        ({"certification_any": ["15"]}, {"certification": ""}, "unknown"),
+        ({"certification_any": ["R"]}, {}, "unknown"),
+        ({"origin_country_any": ["kr", "JP"]}, {}, "pass"),
+        ({"origin_country_any": ["US"]}, {}, "fail"),
+        ({"origin_country_any": ["US"]}, {"countries": []}, "unknown"),
+        ({"original_language": "ko"}, {}, "pass"),
+        ({"original_language": ["ja", "KO"]}, {}, "pass"),
+        ({"original_language": "ja"}, {}, "fail"),
+        ({"original_language": "ja"}, {"original_language": ""}, "unknown"),
+        ({"cast_names_any": ["actor name"]}, {}, "pass"),  # 공백·대소문자를 빼고 원어 이름도 본다
+        ({"cast_names_any": ["감 독"]}, {}, "pass"),
+        ({"cast_names_any": ["다른 사람"]}, {}, "unknown"),  # TV 제작자는 DB에 없다
+        ({"cast_names_any": ["다른 사람"]}, MOVIE, "fail"),
+        ({"on_netflix": True}, {}, "pass"),
+        ({"on_watcha": True}, {}, "fail"),
+        ({"on_watcha": True, "on_netflix": True}, {}, "pass"),  # v4: 하나라도 있으면 통과
+        ({"on_watcha": False, "media_type": None, "genres_any": []}, {}, "pass"),  # 값 없음은 조건이 아니다
+        ({"new_condition": "x"}, {}, "unknown"),
+        ({"new_condition": None}, {}, "pass"),
+        ({"runtime_max": True}, MOVIE, "unknown"),
+        ({"genres_any": "드라마"}, {}, "unknown"),
+        ({"on_netflix": "true"}, {}, "unknown"),
+        ({"media_type": "movie", "new_condition": "x"}, {}, "fail"),  # 위반이 확인되면 모르는 조건이 있어도 0점
+        ({"media_type": "movie", "episodes_max": 10}, {"episodes": None}, "fail"),
+    ],
+)
+def test_check_follows_v4_rules(hard, changes, expected):
+    assert judge.check(hard, work(**changes))[0] == expected
+
+
+def test_check_reason_names_conditions_not_values():
+    verdict, reason = judge.check({"media_type": "movie", "cast_names_any": ["비밀 이름"]}, work())
+    assert verdict == "fail" and reason == "media_type" and "비밀" not in reason
+
+
 # ---------------------------------------------------------------- 나누기
 
 
 def test_split_follows_v4_order():
-    """조건 위반 → 코드 0점, 의미 요소 없음 → 코드 3점, 나머지 → LLM, DB에 없음 → 판정 불가."""
-    questions = {"q1": question("q1"), "q2": question("q2", semantic=())}
-    verdict = {"movie:1": True, "movie:2": False, "movie:3": None}
-    todo = [("q1", "movie:1"), ("q1", "movie:2"), ("q1", "movie:3"), ("q2", "movie:1"), ("q2", "movie:2")]
-    plan = judge.split(todo, questions, lambda hard, key: verdict[key])
-    assert plan["code"] == [("q1", "movie:2", 0), ("q2", "movie:1", 3), ("q2", "movie:2", 0)]
-    assert plan["groups"] == [("q1", ["movie:1"])]
-    assert [(qid, key) for qid, key, _ in plan["skipped"]] == [("q1", "movie:3")]
+    """조건 위반 → 코드 0점, 의미 요소 없음 → 코드 3점, 나머지 → LLM, 확인 불가·DB에 없음 → 판정 불가."""
+    hard = {"media_type": "tv", "episodes_max": 10}
+    questions = {"q1": question("q1", hard=hard), "q2": question("q2", semantic=(), hard=hard)}
+    works = {"tv:1": work(), "movie:2": work(**MOVIE), "tv:3": work(episodes=None)}
+    todo = [("q1", "tv:1"), ("q1", "movie:2"), ("q1", "tv:3"), ("q1", "tv:4")]
+    todo += [("q2", "tv:1"), ("q2", "movie:2"), ("q2", "tv:3")]
+    plan = judge.split(todo, questions, works)
+    assert plan["code"] == [("q1", "movie:2", 0), ("q2", "tv:1", 3), ("q2", "movie:2", 0)]
+    assert plan["groups"] == [("q1", ["tv:1"])]
+    assert [(qid, key) for qid, key, _ in plan["skipped"]] == [("q1", "tv:3"), ("q1", "tv:4"), ("q2", "tv:3")]
 
 
 def test_split_groups_fifteen_per_call():
-    keys = [f"movie:{n}" for n in range(1, 33)]
-    plan = judge.split([("q1", key) for key in keys], {"q1": question()}, lambda hard, key: True)
+    keys = [f"tv:{n}" for n in range(1, 33)]
+    plan = judge.split([("q1", key) for key in keys], {"q1": question()}, {key: work() for key in keys})
     assert [len(group) for _, group in plan["groups"]] == [15, 15, 2]
 
 
 def test_split_does_not_send_unreadable_question_to_llm():
     bad = question() | {"structured_query": '{"hard_filters": []}'}
-    calls = []
-    plan = judge.split([("q1", "movie:1")], {"q1": bad}, lambda hard, key: calls.append(key) or True)
-    assert plan["groups"] == [] and plan["code"] == [] and len(plan["skipped"]) == 1 and calls == []
+    plan = judge.split([("q1", "tv:1")], {"q1": bad}, {"tv:1": work()})
+    assert plan["groups"] == [] and plan["code"] == [] and len(plan["skipped"]) == 1
 
 
-def test_split_keeps_going_when_one_check_fails():
-    def passes(hard, key):
-        if key == "movie:1":
-            raise RuntimeError("DB 오류")
-        return True
-
-    plan = judge.split([("q1", "movie:1"), ("q1", "movie:2")], {"q1": question()}, passes)
-    assert plan["groups"] == [("q1", ["movie:2"])] and plan["skipped"][0][:2] == ("q1", "movie:1")
+def test_split_never_gives_three_points_when_a_condition_is_unknown():
+    """못 옮기는 조건이 있는 문항에서 의미 요소가 없다고 3점을 주지 않는다(F-J002)."""
+    questions = {"q1": question(semantic=(), hard={"genres_all": ["스포츠"]})}
+    plan = judge.split([("q1", "tv:1")], questions, {"tv:1": work()})
+    assert plan["code"] == [] and plan["groups"] == [] and "genres_all" in plan["skipped"][0][2]
 
 
 # ---------------------------------------------------------------- 작품 정보와 프롬프트
@@ -201,6 +295,7 @@ def test_packet_matches_v4_fields_and_limits():
     assert made["genres"] == "SF, 드라마, 판타지"  # TV 공유 번호 10765는 이름이 둘이다
     assert made["runtime"] == "" and made["seasons"] == 1
     assert made["on_netflix"] is True and made["on_watcha"] is False
+    assert made["origin_country"] == "KR" and not {"people", "is_adult", "countries", "genre_ids", "otts"} & set(made)
 
 
 def test_build_prompt_fills_every_slot_and_hides_retrieval_query():
@@ -248,6 +343,12 @@ def test_scores_drops_out_of_range_unasked_and_malformed(bad):
 def test_scores_drops_work_answered_twice():
     answer = {"judgments": [item("a:1", 3), item("a:1", 0), item("a:2", 1)]}
     assert judge.scores(answer, ["a:1", "a:2"]) == {"a:2": 1}
+
+
+@pytest.mark.parametrize("second", [item("a:1", 9), item("a:1", 2, passed="x"), {"content_key": "a:1"}])
+def test_scores_drops_work_answered_twice_even_if_one_is_malformed(second):
+    for answer in ([item("a:1", 3), second], [second, item("a:1", 3)]):
+        assert judge.scores({"judgments": answer}, ["a:1"]) == {}
 
 
 @pytest.mark.parametrize("answer", [None, [], {"judgments": "x"}, {}])
@@ -371,7 +472,8 @@ def test_run_groups_stops_at_cap_and_keeps_what_was_saved():
         sent.append(1)
         return reply([item(asked(request)[0])])
 
-    saved, _, left, stopped = run(groups, handler, cap=1)
+    saved, logged, left, stopped = run(groups, handler, cap=1)
+    assert logged[-1] == {"group": 1, "qid": "q2", "round": 1, "asked": ["tv:2"], "stopped": stopped}
     assert len(sent) == 1 and saved == [("q1", "tv:1", 2, "llm")]
     assert left == [("q2", "tv:2"), ("q3", "tv:3")] and "승인한 전송 횟수" in stopped
 
@@ -383,8 +485,9 @@ def test_run_groups_stops_everything_when_refused():
         sent.append(1)
         return httpx.Response(400)
 
-    _, _, left, stopped = run([("q1", ["tv:1"]), ("q2", ["tv:2"])], handler)
+    _, logged, left, stopped = run([("q1", ["tv:1"]), ("q2", ["tv:2"])], handler)
     assert len(sent) == 1 and len(left) == 2 and "400" in stopped
+    assert [row.get("stopped") for row in logged] == [stopped]  # 거절된 요청도 기록에 남는다
 
 
 def test_run_groups_log_has_no_scores_or_key():
@@ -395,10 +498,12 @@ def test_run_groups_log_has_no_scores_or_key():
 
 # ---------------------------------------------------------------- 판정 기록에 더하기
 
+HEADER = "qid,content_key,score,source\n"
+
 
 def test_append_keeps_existing_lines(tmp_path):
     path = tmp_path / "judgments.csv"
-    path.write_text("qid,content_key,score,source\nq1,movie:1,3,llm\n", encoding="utf-8")
+    path.write_text(HEADER + "q1,movie:1,3,llm\n", encoding="utf-8")
     before = path.read_bytes()
     judge.append(path, [("q1", "movie:2", 0, "code")])
     assert path.read_bytes() == before + b"q1,movie:2,0,code\n"
@@ -407,7 +512,7 @@ def test_append_keeps_existing_lines(tmp_path):
 def test_append_creates_file_with_header(tmp_path):
     path = tmp_path / "judgments.csv"
     judge.append(path, [("q1", "movie:2", 0, "code")])
-    assert path.read_text(encoding="utf-8") == "qid,content_key,score,source\nq1,movie:2,0,code\n"
+    assert path.read_text(encoding="utf-8") == HEADER + "q1,movie:2,0,code\n"
 
 
 def test_append_nothing_does_not_create_file(tmp_path):
@@ -415,78 +520,144 @@ def test_append_nothing_does_not_create_file(tmp_path):
     assert not (tmp_path / "judgments.csv").exists()
 
 
-@pytest.mark.parametrize(
-    "text", ["qid,content_key,score\nq1,movie:1,3\n", "qid,content_key,score,source\nq1,movie:1,3,llm"]
-)
-def test_append_refuses_other_columns_or_missing_newline(tmp_path, text):
+@pytest.mark.parametrize("text", ["qid,content_key,score\nq1,movie:1,3\n", HEADER + "q1,movie:1,3,llm"])
+def test_writable_refuses_other_columns_or_missing_newline(tmp_path, text):
     path = tmp_path / "judgments.csv"
     path.write_text(text, encoding="utf-8")
-    with pytest.raises(SystemExit, match="더하지 않는다"):
-        judge.append(path, [("q1", "movie:2", 0, "code")])
+    for action in (lambda: judge.writable(path), lambda: judge.append(path, [("q1", "movie:2", 0, "code")])):
+        with pytest.raises(SystemExit, match="더할 수 없다"):
+            action()
     assert path.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_append_leaves_no_half_written_line(tmp_path, monkeypatch, partial):
+    """쓰는 중에 실패하면 쓰기 전 상태로 되돌린다(F-J003)."""
+    path = tmp_path / "judgments.csv"
+    path.write_text(HEADER + "q1,movie:1,3,llm\n", encoding="utf-8")
+    before = path.read_bytes()
+    real = judge.os.write
+
+    def broken(descriptor, payload):
+        real(descriptor, payload[:7])
+        if partial:
+            return 7
+        raise OSError("디스크 오류")
+
+    monkeypatch.setattr(judge.os, "write", broken)
+    with pytest.raises(OSError):
+        judge.append(path, [("q1", "movie:2", 0, "code"), ("q1", "movie:3", 1, "llm")])
+    assert path.read_bytes() == before
+
+
+def test_lock_refuses_second_writer(tmp_path):
+    first = judge.lock(tmp_path / "judgments.csv.lock")
+    with pytest.raises(SystemExit, match="쓰는 중"):
+        judge.lock(tmp_path / "judgments.csv.lock")
+    judge.os.close(first)
+    judge.os.close(judge.lock(tmp_path / "judgments.csv.lock"))
+
+
+# ---------------------------------------------------------------- 판정 기준과 입력 실행
+
+
+def test_check_standard_cases(tmp_path):
+    meta, judgments = tmp_path / "judgments.meta.json", tmp_path / "judgments.csv"
+    now = {"model": "m", "thinking": "budget0", "rubric": "abc"}
+    assert judge.check_standard(meta, judgments, now) is True  # 둘 다 없으면 새로 쓴다
+    judgments.write_text(HEADER, encoding="utf-8")
+    with pytest.raises(SystemExit, match="어떤 기준의 기록인지"):
+        judge.check_standard(meta, judgments, now)
+    meta.write_text(json.dumps(now | {"note": "v4에서 이어 씀"}), encoding="utf-8")
+    assert judge.check_standard(meta, judgments, now) is False  # 그 밖의 키는 보지 않는다
+    for key, value in (("model", "other"), ("thinking", "minimal"), ("rubric", "def")):
+        with pytest.raises(SystemExit, match=key):
+            judge.check_standard(meta, judgments, now | {key: value})
+    meta.write_text("[]", encoding="utf-8")
+    with pytest.raises(SystemExit, match="섞지 않는다"):
+        judge.check_standard(meta, judgments, now)
+
+
+@pytest.mark.parametrize("text", ['{"errors": ["q1"]}', '{"errors": "q1"}', "{}", "not json", "[]"])
+def test_finished_refuses_runs_with_errors_or_unreadable_summary(tmp_path, text):
+    path = tmp_path / "summary.json"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(SystemExit):
+        judge.finished(path)
+
+
+def test_finished_accepts_runs_with_empty_results(tmp_path):
+    path = tmp_path / "summary.json"
+    path.write_text('{"errors": [], "empty": ["q3"]}', encoding="utf-8")
+    judge.finished(path)
 
 
 # ---------------------------------------------------------------- 명령 전체
 
 
 class FakeDatabase:
-    """조건 통과 확인과 작품 정보 조회를 흉내 낸다. `fails`의 작품은 조건에서 걸린 것으로 답한다."""
+    """작품 속성 조회를 흉내 낸다. 작품은 모두 TV이고, `movies`의 작품만 영화다(TV 조건 문항에서 위반이 된다)."""
 
-    def __init__(self, fails=()):
-        self.fails, self.statements = set(fails), []
+    def __init__(self, movies=(), missing=(), twice=()):
+        self.movies, self.missing, self.twice, self.statements = set(movies), set(missing), set(twice), []
 
     def rows(self, statement):
         self.statements.append(statement)
-        if "ott_providers where is_active" in statement:
-            return [["netflix", "00000000-0000-7000-8000-000000000011"]]
-        if "search_contents_v2" in statement:
-            key = statement.split("external_id = '", 1)[1].split("'", 1)[0]
-            body = json.loads(statement.split("$spec$")[1])
-            found = make_result(body, relevance=0 if key in self.fails else 1, famous=0, preference=0.0)
-            for row in found["relevance"]:
-                row["content_key"], row["media_type"] = key, key.split(":")[0]
-            return [[json.dumps(found)]]
         keys = [part.strip().strip("'") for part in statement.rsplit("in (", 1)[1].split(")")[0].split(",")]
-        return [[key, json.dumps(RAW)] for key in keys]
+        rows = [
+            [key, json.dumps(work(**(MOVIE if key in self.movies else {})))] for key in keys if key not in self.missing
+        ]
+        return rows + [row for row in rows if row[0] in self.twice]
+
+
+TV_ONLY = {"media_type": "tv"}
 
 
 @pytest.fixture
 def data(tmp_path, monkeypatch):
-    """저장소 밖 데이터 폴더. 문항 둘, 검색 실행 하나, 판정 기록 한 줄."""
+    """저장소 밖 데이터 폴더. 문항 둘(TV 조건), 검색 실행 하나, 판정 기록 한 줄과 그 기준 파일."""
     monkeypatch.setenv(judge.KEY_ENV, KEY)
     folder = tmp_path / "data"
     (folder / "out" / "search-1").mkdir(parents=True)
-    rows = [question("q1", gold="movie:1"), question("q2", gold="movie:1", semantic=())]
+    rows = [question("q1", gold="tv:1", hard=TV_ONLY), question("q2", gold="tv:1", semantic=(), hard=TV_ONLY)]
     with open(folder / "questions.csv", "w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
     (folder / "judge_rubric.json").write_text(json.dumps(RUBRIC, ensure_ascii=False), encoding="utf-8")
-    (folder / "judgments.csv").write_text("qid,content_key,score,source\nq1,movie:2,1,llm\n", encoding="utf-8")
-    lines = [
-        {"qid": "q1", "relevance": ["movie:1", "movie:2", "movie:3", "movie:4"]},
-        {"qid": "q2", "relevance": ["movie:5", "movie:6"]},
-    ]
+    (folder / "judgments.csv").write_text(HEADER + "q1,tv:2,1,llm\n", encoding="utf-8")
+    standard = judge.standard("m", "budget0", folder / "judge_rubric.json")
+    (folder / "judgments.meta.json").write_text(json.dumps(standard), encoding="utf-8")
+    lines = [{"qid": "q1", "relevance": ["tv:1", "tv:2", "tv:3", "tv:4"]}, {"qid": "q2", "relevance": ["tv:5", "tv:6"]}]
     text = "".join(json.dumps(line) + "\n" for line in lines)
     (folder / "out" / "search-1" / "results.jsonl").write_text(text, encoding="utf-8")
+    (folder / "out" / "search-1" / "summary.json").write_text('{"errors": []}', encoding="utf-8")
     return folder
 
 
 def command(data, *extra):
-    return ["--data", str(data), "--run", "judge-1", "--search-run", "search-1", *extra]
+    return ["--data", str(data), "--run", "judge-1", "--search-run", "search-1", "--model", "m", *extra]
+
+
+def never(request):
+    raise AssertionError("보내지 않는다")
+
+
+def summary_of(data):
+    return json.loads((data / "out" / "judge-1" / "summary.json").read_text(encoding="utf-8"))
+
+
+def answer_all(request):
+    return reply([item(key, 3) for key in asked(request)])
 
 
 def test_dry_run_sends_nothing_and_leaves_judgments(data, capsys, monkeypatch):
     monkeypatch.delenv(judge.KEY_ENV)
     before = (data / "judgments.csv").read_bytes()
-
-    def handler(request):
-        raise AssertionError("모의 실행은 보내지 않는다")
-
-    code = judge.main(command(data, "--dry-run"), database=FakeDatabase(), transport=httpx.MockTransport(handler))
-    summary = json.loads((data / "out" / "judge-1" / "summary.json").read_text(encoding="utf-8"))
-    assert code == 0 and (data / "judgments.csv").read_bytes() == before
+    code = judge.main(command(data, "--dry-run"), database=FakeDatabase(), transport=httpx.MockTransport(never))
+    summary = summary_of(data)
     chars = summary["counts"].pop("프롬프트 글자 수(최초 시도)")
+    assert code == 0 and (data / "judgments.csv").read_bytes() == before
     assert summary["counts"] == {
         "받은 쌍": 6,
         "판정할 쌍": 4,
@@ -495,29 +666,29 @@ def test_dry_run_sends_nothing_and_leaves_judgments(data, capsys, monkeypatch):
         "LLM 호출(최초 시도)": 1,
         "판정 불가": 0,
     }
-    assert chars > 0 and "movie:" not in capsys.readouterr().out
+    assert chars > 0 and "left" not in summary and "tv:" not in capsys.readouterr().out
 
 
 def test_real_run_appends_code_and_llm_rows(data, capsys):
-    def handler(request):
-        return reply([item(key, 3) for key in asked(request)])
-
-    database = FakeDatabase(fails={"movie:6"})
-    code = judge.main(command(data, "--approve", "calls1"), database=database, transport=httpx.MockTransport(handler))
+    database = FakeDatabase(movies={"tv:6"})
+    code = judge.main(
+        command(data, "--approve", "calls1"), database=database, transport=httpx.MockTransport(answer_all)
+    )
     rows = (data / "judgments.csv").read_text(encoding="utf-8").splitlines()
-    summary = json.loads((data / "out" / "judge-1" / "summary.json").read_text(encoding="utf-8"))
+    summary = summary_of(data)
     assert code == 0
     assert rows == [
         "qid,content_key,score,source",
-        "q1,movie:2,1,llm",
-        "q2,movie:5,3,code",
-        "q2,movie:6,0,code",
-        "q1,movie:3,3,llm",
-        "q1,movie:4,3,llm",
+        "q1,tv:2,1,llm",
+        "q2,tv:5,3,code",
+        "q2,tv:6,0,code",
+        "q1,tv:3,3,llm",
+        "q1,tv:4,3,llm",
     ]
     assert summary["sent"] == 1 and summary["left"] == [] and summary["judgmentsBefore"] != summary["judgmentsAfter"]
+    assert summary["standard"]["model"] == "m"
     out = capsys.readouterr().out
-    assert KEY not in out and KEY not in json.dumps(summary) and "movie:" not in out
+    assert KEY not in out and KEY not in json.dumps(summary) and "tv:" not in out
 
 
 def test_real_run_requires_approval_and_key(data, monkeypatch):
@@ -532,22 +703,19 @@ def test_real_run_requires_approval_and_key(data, monkeypatch):
 
 
 def test_real_run_refuses_cap_below_first_attempts(data):
-    pairs = "qid,content_key\n" + "".join(f"q1,movie:{n}\n" for n in range(10, 26))  # 16쌍 = 두 묶음
+    pairs = "qid,content_key\n" + "".join(f"q1,tv:{n}\n" for n in range(10, 26))  # 16쌍 = 두 묶음
     (data / "pairs.csv").write_text(pairs, encoding="utf-8")
     before = (data / "judgments.csv").read_bytes()
-    arguments = ["--data", str(data), "--run", "judge-1", "--pairs", "pairs.csv", "--approve", "calls1"]
+    arguments = ["--data", str(data), "--run", "judge-1", "--pairs", "pairs.csv", "--model", "m", "--approve", "calls1"]
     with pytest.raises(SystemExit, match="보다 적다"):
-        judge.main(arguments, database=FakeDatabase())
+        judge.main(arguments, database=FakeDatabase(), transport=httpx.MockTransport(never))
     assert (data / "judgments.csv").read_bytes() == before and not (data / "out" / "judge-1").exists()
 
 
 def test_real_run_exits_nonzero_when_pairs_are_left(data):
-    code = judge.main(
-        command(data, "--approve", "calls5"),
-        database=FakeDatabase(),
-        transport=httpx.MockTransport(lambda request: reply([])),
-    )
-    summary = json.loads((data / "out" / "judge-1" / "summary.json").read_text(encoding="utf-8"))
+    transport = httpx.MockTransport(lambda request: reply([]))
+    code = judge.main(command(data, "--approve", "calls5"), database=FakeDatabase(), transport=transport)
+    summary = summary_of(data)
     assert code == 1 and summary["sent"] == 2 and len(summary["left"]) == 2
 
 
@@ -560,27 +728,101 @@ def test_run_name_and_existing_run_are_refused(data):
 
 
 def test_dry_run_fails_when_pairs_cannot_be_checked(data):
-    class Broken(FakeDatabase):
-        def rows(self, statement):
-            if "search_contents_v2" in statement:
-                raise RuntimeError("DB 오류")
-            return super().rows(statement)
-
-    code = judge.main(command(data, "--dry-run"), database=Broken())
-    summary = json.loads((data / "out" / "judge-1" / "summary.json").read_text(encoding="utf-8"))
-    assert code == 1 and summary["counts"]["판정 불가"] == 4 and summary["counts"]["LLM 호출(최초 시도)"] == 0
+    code = judge.main(command(data, "--dry-run"), database=FakeDatabase(missing={"tv:3", "tv:5"}))
+    summary = summary_of(data)
+    assert code == 1 and summary["counts"]["판정 불가"] == 2 and summary["counts"]["LLM 판정 쌍"] == 1
+    assert {row["reason"] for row in summary["skipped"]} == {"DB에 없는 작품"}
 
 
 def test_unknown_question_type_stops_before_sending(data):
     rubric = RUBRIC | {"types": {"다른 유형": "기준"}}
     (data / "judge_rubric.json").write_text(json.dumps(rubric, ensure_ascii=False), encoding="utf-8")
+    standard = judge.standard("m", "budget0", data / "judge_rubric.json")
+    (data / "judgments.meta.json").write_text(json.dumps(standard), encoding="utf-8")
     before = (data / "judgments.csv").read_bytes()
-
-    def handler(request):
-        raise AssertionError("보내지 않는다")
-
     with pytest.raises(SystemExit, match="프롬프트를 만들 수 없어"):
-        judge.main(
-            command(data, "--approve", "calls5"), database=FakeDatabase(), transport=httpx.MockTransport(handler)
-        )
+        judge.main(command(data, "--approve", "calls5"), database=FakeDatabase(), transport=httpx.MockTransport(never))
     assert (data / "judgments.csv").read_bytes() == before and not (data / "out" / "judge-1").exists()
+
+
+# 아래는 Codex 1차 리뷰(F-J003~F-J008)의 경로다. 모두 모델 요청을 한 번도 보내기 전에 멈춰야 한다
+
+
+@pytest.mark.parametrize("mode", [("--dry-run",), ("--approve", "calls5")])
+@pytest.mark.parametrize(
+    "break_it",
+    [
+        lambda data: (data / "judgments.csv").write_text("qid,content_key,score\nq1,tv:2,1\n", encoding="utf-8"),
+        lambda data: (data / "judgments.csv").write_text(HEADER + "q1,tv:2,1,llm", encoding="utf-8"),
+        lambda data: (data / "judgments.meta.json").unlink(),
+        lambda data: (data / "judge_rubric.json").write_text(
+            json.dumps(RUBRIC | {"common": "바뀐 기준"}, ensure_ascii=False), encoding="utf-8"
+        ),
+        lambda data: (data / "out" / "search-1" / "summary.json").write_text('{"errors": ["q2"]}', encoding="utf-8"),
+        lambda data: (data / "out" / "search-1" / "summary.json").unlink(),
+    ],
+)
+def test_prechecks_stop_both_modes_before_any_request(data, mode, break_it):
+    break_it(data)
+    before = (data / "judgments.csv").read_bytes()
+    with pytest.raises(SystemExit):
+        judge.main(command(data, *mode), database=FakeDatabase(), transport=httpx.MockTransport(never))
+    assert (data / "judgments.csv").read_bytes() == before and not (data / "out" / "judge-1").exists()
+
+
+@pytest.mark.parametrize("option", [("--model", "other"), ("--thinking", "minimal")])
+def test_other_model_or_thinking_is_not_mixed_into_same_record(data, option):
+    with pytest.raises(SystemExit, match="섞지 않는다"):
+        arguments = command(data, "--approve", "calls5", *option)
+        judge.main(arguments, database=FakeDatabase(), transport=httpx.MockTransport(never))
+
+
+def test_second_run_is_refused_while_first_holds_the_record(data):
+    guard = judge.lock(data / "judgments.csv.lock")
+    with pytest.raises(SystemExit, match="쓰는 중"):
+        judge.main(command(data, "--dry-run"), database=FakeDatabase())
+    judge.os.close(guard)
+    assert judge.main(command(data, "--dry-run"), database=FakeDatabase()) == 0
+
+
+def test_same_pairs_are_not_judged_twice_by_a_later_run(data):
+    transport = httpx.MockTransport(answer_all)
+    assert judge.main(command(data, "--approve", "calls1"), database=FakeDatabase(), transport=transport) == 0
+    after = (data / "judgments.csv").read_bytes()
+    again = [*command(data, "--approve", "calls1")]
+    again[again.index("judge-1")] = "judge-2"
+    assert judge.main(again, database=FakeDatabase(), transport=httpx.MockTransport(never)) == 0
+    assert (data / "judgments.csv").read_bytes() == after
+
+
+def test_first_run_without_record_creates_record_and_standard(data):
+    (data / "judgments.csv").unlink()
+    (data / "judgments.meta.json").unlink()
+    transport = httpx.MockTransport(answer_all)
+    assert judge.main(command(data, "--approve", "calls1"), database=FakeDatabase(), transport=transport) == 0
+    saved = json.loads((data / "judgments.meta.json").read_text(encoding="utf-8"))
+    assert saved == judge.standard("m", "budget0", data / "judge_rubric.json")
+    assert (data / "judgments.csv").read_text(encoding="utf-8").startswith(HEADER)
+
+
+def test_dry_run_without_record_writes_neither_record_nor_standard(data):
+    (data / "judgments.csv").unlink()
+    (data / "judgments.meta.json").unlink()
+    assert judge.main(command(data, "--dry-run"), database=FakeDatabase()) == 0
+    assert not (data / "judgments.csv").exists() and not (data / "judgments.meta.json").exists()
+
+
+def test_nothing_to_judge_without_record_finishes_normally(data):
+    """판정할 쌍이 없고 판정 기록 파일도 없을 때 정상으로 끝난다(F-J008)."""
+    (data / "judgments.csv").unlink()
+    (data / "judgments.meta.json").unlink()
+    (data / "out" / "search-1" / "results.jsonl").write_text('{"qid": "q1", "relevance": ["tv:1"]}\n', encoding="utf-8")
+    transport = httpx.MockTransport(never)
+    assert judge.main(command(data, "--approve", "calls1"), database=FakeDatabase(), transport=transport) == 0
+    assert summary_of(data)["judgmentsAfter"] is None and not (data / "judgments.csv").exists()
+
+
+def test_work_with_two_rows_stops_before_sending(data):
+    with pytest.raises(SystemExit, match="두 줄 이상"):
+        arguments = command(data, "--approve", "calls5")
+        judge.main(arguments, database=FakeDatabase(twice={"tv:3"}), transport=httpx.MockTransport(never))
