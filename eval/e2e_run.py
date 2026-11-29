@@ -58,7 +58,9 @@ OTHER_FILE = "other_questions.csv"
 SERVER_SECONDS = 15  # 서버가 요청 하나에 쓰는 상한(app/main.py)
 PROBE_SECONDS = 10  # 시작 전 검색 함수 확인의 시간 상한
 STAGES = 4  # 요청 하나가 Gemini를 부를 수 있는 단계 수: 해석, 임베딩, 생성, 보충
-RETRYABLE = frozenset({429, 500, 502, 503, 504})  # 서비스가 다시 보내는 응답. 이 밖의 실패 응답은 거절로 본다
+RETRYABLE = frozenset({429, 500, 502, 503, 504})  # 서비스가 다시 보내는 응답
+RUN_WIDE = frozenset({401, 403, 404})  # 키·권한·모델 이름의 문제. 어느 요청을 보내도 같은 응답이다
+HEAD_STREAK = 3  # 처음 이만큼의 문항이 연달아 해석에서 거절되면 실행 전체의 문제로 보고 멈춘다
 APPROVAL = re.compile(r"calls([1-9][0-9]{0,4})")
 SECRET = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -94,7 +96,7 @@ class Blocked(BaseException):
 
 
 class Refused(BaseException):
-    """Gemini가 요청 자체를 거절했다(다시 보내도 같은 응답). 키·모델 이름·요청 형식의 문제일 가능성이 높다.
+    """Gemini가 키나 모델 설정 때문에 요청을 거절했다. 모든 요청이 같은 응답을 받는다.
 
     서비스는 이것을 502로 답하고 다음 요청으로 넘어간다. 평가에서 그대로 두면 모든 문항이 502인 실행이 "완료"로 남고,
     유료 요청을 문항 수만큼 쓴다. 그래서 처음 거절된 곳에서 실행을 멈춘다.
@@ -113,6 +115,7 @@ class Guard(httpx.AsyncBaseTransport):
     def __init__(self, cap: int, make: Callable[[], httpx.AsyncBaseTransport] = httpx.AsyncHTTPTransport):
         self.cap, self.make = cap, make
         self.sent = {"generate": 0, "embed": 0}
+        self.rejected = 0  # 거절됐지만 그 요청만의 문제일 수 있어 서비스에 넘긴 응답의 수
 
     def total(self) -> int:
         return sum(self.sent.values())
@@ -131,11 +134,33 @@ class Guard(httpx.AsyncBaseTransport):
         try:
             response = await inner.handle_async_request(request)
             await response.aread()  # 전송기를 닫기 전에 본문을 다 읽어 둔다
-            if response.status_code != 200 and response.status_code not in RETRYABLE:
-                raise Refused(response.status_code)
+            status = response.status_code
+            if status in RUN_WIDE or (status == 400 and about_key(response)):
+                raise Refused(status)
+            if status != 200 and status not in RETRYABLE:
+                # 그 요청만의 문제일 수 있다(요청 내용 등). 서비스가 정한 결과(오류나 대체 추천)를 그대로 기록한다
+                self.rejected += 1
             return response
         finally:
             await inner.aclose()
+
+
+def about_key(response: httpx.Response) -> bool:
+    """400 응답이 키가 유효하지 않다는 내용인지. Gemini는 틀린 키에 401이 아니라 400을 주기도 한다.
+
+    본문의 모양이 달라 알아보지 못해도, 처음 문항들이 연달아 거절되면 실행이 멈춘다(HEAD_STREAK).
+    """
+    try:
+        error = response.json()["error"]
+        reasons = [detail.get("reason") for detail in error.get("details") or [] if isinstance(detail, dict)]
+        text = str(error.get("message") or "").lower()
+        return (
+            "API_KEY_INVALID" in reasons
+            or error.get("status") in ("UNAUTHENTICATED", "PERMISSION_DENIED")
+            or "api key" in text
+        )
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 # ---------------------------------------------------------------- 입력
@@ -448,8 +473,9 @@ async def run_all(
     전송 감시가 멈춘 문항(상한, 허용하지 않은 주소, 모델의 거절)은 결과에 쓰지 않는다(반쯤 돈 결과를 남기지 않는다).
     추천된 작품의 작품 키를 찾지 못하면 그 문항은 도구 오류다(응답은 남긴다). 정상적으로 0편인 것과 다르다.
     """
-    for item in items:
-        before, failures = dict(guard.sent), watch.failures
+    streak = 0  # 처음부터 연달아 해석 단계에서 거절된 문항 수
+    for index, item in enumerate(items):
+        before, failures, rejected = dict(guard.sent), watch.failures, guard.rejected
         body = build_request(run, item["qid"], item["question"], item["otts"], datetime.now(UTC))
         try:
             row = await run_one(app, settings, body)
@@ -458,7 +484,7 @@ async def run_all(
         except Blocked:
             return "허용하지 않은 주소로 보내려 했다"
         except Refused as exc:
-            return f"모델이 요청을 거절했다(HTTP {exc.args[0]}). 키·모델 이름·요청 형식을 확인한다"
+            return f"모델이 키나 모델 설정 때문에 요청을 거절했다(HTTP {exc.args[0]})"
         ids = picked(row["response"])
         try:
             found = lookup(ids)
@@ -483,6 +509,13 @@ async def run_all(
                 }
             )
         )
+        # 이 문항이 보낸 요청이 해석 하나뿐이고 그것이 거절됐으면 "해석에서 거절"이다. 키나 모델 설정이 틀리면 모든
+        # 문항이 이렇게 끝난다. 본문으로 알아보지 못한 경우에도 요청을 계속 쓰지 않도록 처음 몇 문항에서 멈춘다
+        refused_at_interpret = guard.rejected > rejected and guard.total() - sum(before.values()) == 1
+        if streak == index and refused_at_interpret:
+            streak += 1
+            if streak >= min(HEAD_STREAK, len(items)):
+                return f"처음 {streak}문항이 연달아 해석 단계에서 거절됐다. 키·모델 이름·요청 형식을 확인한다"
     return ""
 
 

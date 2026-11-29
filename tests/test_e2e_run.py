@@ -306,13 +306,55 @@ def test_run_one_records_service_errors_as_results(monkeypatch):
     assert row["response"] is None and guard.sent == {"generate": 3, "embed": 0}
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404])
-def test_guard_stops_when_the_model_refuses_the_request(status):
-    """키가 틀리거나 모델 이름이 틀리면 모든 요청이 같은 응답이다. 서비스의 재시도·오류 처리에 잡히지 않고 올라온다."""
-    guard = guarded(5, lambda request: httpx.Response(status))
+KEY_INVALID = {
+    "error": {
+        "code": 400,
+        "message": "API key not valid. Please pass a valid API key.",
+        "status": "INVALID_ARGUMENT",
+        "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "API_KEY_INVALID"}],
+    }
+}
+BAD_REQUEST = {"error": {"code": 400, "message": "Request contains an invalid argument.", "status": "INVALID_ARGUMENT"}}
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(401),
+        httpx.Response(403, json={"error": {"status": "PERMISSION_DENIED"}}),
+        httpx.Response(404, json={"error": {"message": "models/m is not found"}}),
+        httpx.Response(400, json=KEY_INVALID),
+        httpx.Response(400, json={"error": {"details": [{"reason": "API_KEY_INVALID"}]}}),
+        httpx.Response(400, json={"error": {"message": "API Key not found. Please pass a valid API key."}}),
+        httpx.Response(400, json={"error": {"status": "UNAUTHENTICATED"}}),
+    ],
+)
+def test_guard_stops_when_the_key_or_model_is_refused(response):
+    """키·권한·모델 이름이 틀리면 모든 요청이 같은 응답이다. 서비스의 오류 처리에 잡히지 않고 올라온다."""
+    guard = guarded(5, lambda request: response)
     with pytest.raises(e2e.Refused) as stopped:
         send(guard)
-    assert stopped.value.args == (status,) and guard.total() == 1 and not issubclass(e2e.Refused, Exception)
+    assert stopped.value.args == (response.status_code,) and guard.total() == 1 and guard.rejected == 0
+    assert not issubclass(e2e.Refused, Exception)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(400, json=BAD_REQUEST),
+        httpx.Response(400),
+        httpx.Response(400, text="not json"),
+        httpx.Response(400, json=[]),
+        httpx.Response(400, json={"error": "문자열"}),
+        httpx.Response(400, json={"error": {"details": ["x", None], "message": None}}),
+        httpx.Response(413),
+        httpx.Response(422, json=BAD_REQUEST),
+    ],
+)
+def test_guard_hands_a_request_specific_rejection_back_to_the_service(response):
+    """그 요청만의 문제일 수 있는 거절은 서비스가 정한 결과(오류나 대체 추천)가 평가에 남아야 한다(F-R010)."""
+    guard = guarded(5, lambda request: response)
+    assert send(guard).status_code == response.status_code and guard.rejected == 1 and guard.total() == 1
 
 
 @pytest.mark.parametrize("status", [429, 500, 503])
@@ -750,9 +792,68 @@ def test_every_startup_read_reports_stage_and_kind_only(data, monkeypatch, faili
 
 def test_refused_key_stops_the_run_at_the_first_request_and_it_is_not_finished(data, monkeypatch):
     """키가 틀리면 첫 요청에서 멈춘다. 모든 문항이 502인 실행이 완료로 남거나 문항 수만큼 요청을 쓰지 않는다."""
-    world = World(monkeypatch, [httpx.Response(400)] * 10)
+    world = World(monkeypatch, [httpx.Response(400, json=KEY_INVALID)] * 10)
     assert start(data, world, "--approve", "calls20") == 1
     summary = summary_of(data)
     assert len(world.generate) == 1 and summary["sent"] == {"generate": 1, "embed": 0}
-    assert summary["finished"] is False and summary["done"] == 0 and "거절" in summary["stopped"]
+    assert summary["finished"] is False and summary["done"] == 0 and "HTTP 400" in summary["stopped"]
     assert (data / "out" / "e2e-1" / "results.jsonl").read_text(encoding="utf-8") == ""
+
+
+def test_generation_rejected_for_one_question_is_recorded_as_the_service_fallback(data, monkeypatch):
+    """추천 이유 생성만 400이면 서비스는 검색 순위대로 고른 대체 추천을 준다. 그 결과를 기록하고 계속한다(F-R010)."""
+    replies = [model_output(), httpx.Response(400, json=BAD_REQUEST), model_output(), picks(), OUT_OF_SCOPE]
+    world = World(monkeypatch, replies)
+    assert start(data, world, "--approve", "calls20") == 0
+    rows, summary = rows_of(data), summary_of(data)
+    assert rows[0]["outcome"] == "OK" and rows[0]["response"]["aiGenerated"] is False and len(rows[0]["picks"]) == 3
+    assert rows[1]["response"]["aiGenerated"] is True and [row["qid"] for row in rows] == ["q1", "q2", "q9"]
+    assert summary["finished"] is True and summary["stopped"] == "" and summary["sent"] == {"generate": 5, "embed": 2}
+
+
+def test_interpretation_rejected_for_one_question_is_a_service_error_and_the_run_goes_on(data, monkeypatch):
+    replies = [httpx.Response(400, json=BAD_REQUEST), model_output(), picks(), OUT_OF_SCOPE]
+    world = World(monkeypatch, replies)
+    assert start(data, world, "--approve", "calls20") == 0
+    rows, summary = rows_of(data), summary_of(data)
+    assert (rows[0]["outcome"], rows[0]["status"], rows[0]["code"]) == ("service_error", 502, "AI_UPSTREAM_ERROR")
+    assert rows[1]["outcome"] == "OK" and summary["finished"] is True and summary["done"] == 3
+
+
+def test_first_questions_all_rejected_at_interpretation_stop_the_run(data, monkeypatch):
+    """본문으로 키 문제를 알아보지 못해도, 처음 문항들이 연달아 해석에서 거절되면 요청을 더 쓰지 않는다."""
+    rows = [question(f"q{n}") for n in range(1, 6)]
+    write_questions(data, rows)
+    world = World(monkeypatch, [httpx.Response(400, text="알 수 없는 모양의 거절")] * 10)
+    assert start(data, world, "--approve", "calls30") == 1
+    summary = summary_of(data)
+    assert len(world.generate) == 3 and summary["done"] == 3 and summary["finished"] is False
+    assert "처음 3문항" in summary["stopped"] and [row["status"] for row in rows_of(data)] == [502, 502, 502]
+
+
+def test_rejections_that_are_not_a_streak_from_the_start_do_not_stop_the_run(data, monkeypatch):
+    write_questions(data, [question(f"q{n}") for n in range(1, 6)])
+    bad = httpx.Response(400, json=BAD_REQUEST)
+    replies = [bad, bad, model_output(), picks(), bad, bad, OUT_OF_SCOPE]  # q1·q2 거절, q3 성공, q4·q5 거절, q9
+    world = World(monkeypatch, replies)
+    assert start(data, world, "--approve", "calls30") == 0
+    summary = summary_of(data)
+    assert summary["done"] == 6 and summary["finished"] is True and summary["outcomes"]["service_error"] == 4
+
+
+def test_a_short_run_stops_when_every_question_is_rejected_at_interpretation(data, monkeypatch):
+    world = World(monkeypatch, [httpx.Response(400, json=BAD_REQUEST)] * 3)
+    assert start(data, world, "--approve", "calls5", "--only", "q1") == 1
+    summary = summary_of(data)
+    assert summary["done"] == 1 and summary["finished"] is False and "처음 1문항" in summary["stopped"]
+
+
+def test_generation_rejected_for_the_first_questions_is_not_the_stop_streak(data, monkeypatch):
+    """해석은 되고 생성만 거절되는 것은 키 문제가 아니다. 처음 문항들이 모두 그래도 대체 추천을 기록하며 끝까지 간다."""
+    write_questions(data, [question(f"q{n}") for n in range(1, 5)])
+    bad = httpx.Response(400, json=BAD_REQUEST)
+    world = World(monkeypatch, [model_output(), bad] * 4 + [OUT_OF_SCOPE])
+    assert start(data, world, "--approve", "calls30") == 0
+    rows, summary = rows_of(data), summary_of(data)
+    assert [row["response"]["aiGenerated"] for row in rows[:4]] == [False] * 4 and summary["done"] == 5
+    assert summary["finished"] is True and summary["stopped"] == ""
