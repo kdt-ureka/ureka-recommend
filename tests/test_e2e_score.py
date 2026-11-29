@@ -98,6 +98,9 @@ def row(qid, kind, response, picks):
     }
 
 
+CLARIFY_WITH_WORKS = rec("q1", ("movie:1",))
+CLARIFY_WITH_WORKS["response"] = CLARIFY_WITH_WORKS["response"] | {"responseType": "CLARIFY"}
+
 FULL = [
     rec("q1"),
     rec("q2"),
@@ -150,8 +153,11 @@ def per_question(data, name="s1"):
         return {item["qid"]: item for item in csv.DictReader(handle)}
 
 
-def judgments(data, rows):
+def judgments(data, rows, questions_sha=None):
+    """판정 기록과 그 기준 파일. 기준 파일에는 판정 때의 문항 파일 해시가 있다."""
     write_csv(data / "judgments.csv", [{"qid": q, "content_key": k, "score": s, "source": "llm"} for q, k, s in rows])
+    made_with = {"model": "m", "questions": questions_sha or sha(data / "questions.csv")}
+    (data / "judgments.meta.json").write_text(json.dumps(made_with), encoding="utf-8")
 
 
 # ---------------------------------------------------------------- 추천 문항
@@ -191,6 +197,7 @@ def test_service_error_scores_zero_and_is_counted_apart_from_blocked(data):
     start(data)
     done = result(data)["summary"]
     assert done["P@3"] == 0.0 and done["오류 비율"] == 0.5 and done["추천을 막은 비율"] == 0.5
+    assert done["추천을 받지 못한 비율"] == 1.0
     assert done["응답 분포(추천 문항)"] == {"CLARIFY": 1, "오류 503 COMMON_SERVICE_UNAVAILABLE": 1}
     assert done["대체 추천 비율"] is None and done["말투"] is None  # 추천이 하나도 없으면 값이 없다
 
@@ -336,24 +343,55 @@ def test_sign_test_matches_the_recorded_values(wins, losses, p, fine):
     base = {f"w{n}": 0.0 for n in range(wins)} | {f"l{n}": 1.0 for n in range(losses)} | {"t": 0.5}
     done = score.sign_test(new, base)
     assert (done["새 실행 우세"], done["기준 실행 우세"], done["같음"], done["p"]) == (wins, losses, 1, p)
-    assert done["나빠지지 않음"] is fine and done["문항"] == wins + losses + 1
+    assert done["기준 실행이 유의하게 우세"] is (not fine) and done["문항"] == wins + losses + 1
 
 
-def test_compare_writes_wins_and_losses_per_question(data):
+def test_compare_counts_wins_and_losses_but_holds_the_verdict_while_pairs_are_unjudged(data):
+    """한쪽이라도 미판정이 있으면 판단하지 않는다. 기준 실행의 미판정 쌍도 판정할 목록에 들어간다(F-S001)."""
     write_run(data, name="base", rows=[rec("q1", ("movie:1", "movie:8", "movie:9")), rec("q2"), *FULL[2:]])
     write_run(data, name="new", rows=[rec("q1"), rec("q2", ("movie:1", "movie:2")), *FULL[2:]])
     assert start(data, "--against", "base", run="new") == 0
     done = result(data, file="compare.json")
     assert (done["new"], done["base"]) == ("new", "base") and done["unjudgedPairs"] == {"new": 0, "base": 2}
-    assert done["P@3"] | {"p": 1.0} == {
+    assert done["P@3"] == {
         "문항": 2,
         "새 실행 우세": 1,
         "기준 실행 우세": 1,
         "같음": 0,
         "p": 1.0,
-        "나빠지지 않음": True,
+        "기준 실행이 유의하게 우세": False,
     }
+    assert done["verdict"] == {"판정": "판단 보류", "사유": ["기준 실행에 미판정 쌍이 2개 있다"]}
     assert done["baseSummary"]["P@3"] == round((1 / 3 + 1) / 2, 3)
+    listed = judge.load_pairs(data / "out" / "s1" / "unjudged_pairs.csv")
+    assert listed == [("q1", "movie:8"), ("q1", "movie:9")]
+    assert result(data)["usableAsBaseline"] is True  # 새 실행만 보면 쓸 수 있다. 비교의 판정은 따로다
+
+
+def test_compare_gives_a_verdict_only_for_two_full_runs_without_unjudged_pairs(data):
+    write_run(data, name="base", rows=[rec("q1", ("movie:1", "movie:8", "movie:9")), rec("q2"), *FULL[2:]])
+    write_run(data, name="new")
+    judgments(data, [("q1", "movie:8", 0), ("q1", "movie:9", 3)])
+    start(data, "--against", "base", run="new")
+    done = result(data, file="compare.json")
+    assert done["verdict"] == {"판정": "나빠지지 않음", "사유": []} and done["P@3"]["새 실행 우세"] == 1
+    assert done["scope"] == {"new": "full", "base": "full"}
+
+
+def test_compare_of_two_partial_runs_holds_the_verdict(data):
+    write_run(data, name="base", rows=FULL[:1], scope="partial")
+    write_run(data, name="new", rows=FULL[:1], scope="partial")
+    start(data, "--against", "base", run="new")
+    done = result(data, file="compare.json")["verdict"]
+    assert done["판정"] == "판단 보류" and len(done["사유"]) == 2 and "일부 문항만" in done["사유"][0]
+
+
+@pytest.mark.parametrize(("worse", "expected"), [(True, "나빠짐"), (False, "나빠지지 않음")])
+def test_verdict_follows_the_sign_test_when_both_runs_are_complete(worse, expected):
+    whole = {"scope": "full", "unjudged": 0}
+    assert score.verdict({"기준 실행이 유의하게 우세": worse}, whole, whole) == {"판정": expected, "사유": []}
+    held = score.verdict({"기준 실행이 유의하게 우세": worse}, whole | {"unjudged": 1}, whole | {"scope": "partial"})
+    assert held["판정"] == "판단 보류" and len(held["사유"]) == 2
 
 
 def test_compare_refuses_runs_over_different_questions(data):
@@ -392,6 +430,12 @@ def test_run_made_with_other_question_files_is_refused(data):
         [rec("q1") | {"outcome": "tool_error"}, *FULL[1:]],
         [rec("q1") | {"picks": ["movie:1", None, "movie:3"]}, *FULL[1:]],
         [rec("q1") | {"picks": ["movie:1", "movie:1"]}, *FULL[1:]],
+        [rec("q1") | {"dbFailure": True}, *FULL[1:]],  # 검색 DB 쪽 실패(F-S002)
+        [error("q1") | {"picks": ["movie:1", "movie:2", "movie:3"]}, *FULL[1:]],  # 오류로 끝난 줄에 작품이 남았다
+        [rec("q1", ()) | {"outcome": "service_error", "status": 500}, *FULL[1:]],  # 오류인데 응답이 남았다
+        [CLARIFY_WITH_WORKS, *FULL[1:]],  # 추천이 아닌 응답에 작품이 실렸다
+        [rec("q1") | {"picks": ["movie:1", "movie:2"]}, *FULL[1:]],  # 응답의 추천 수와 작품 수가 다르다
+        [*FULL[:2], other("o1", "other") | {"picks": ["movie:1"]}, *FULL[3:]],  # 안내로 끝난 줄에 작품이 있다
     ],
 )
 def test_results_that_do_not_fit_the_questions_are_refused(data, rows):
@@ -437,3 +481,74 @@ def test_screen_shows_counts_only_and_records_input_hashes(data, capsys):
     assert done["inputs"]["judgments"] == sha(data / "judgments.csv")
     assert done["inputs"]["run"]["results"] == sha(data / "out" / "e2e-1" / "results.jsonl")
     assert done["fixed"] == {"model": "m"}
+
+
+def test_summary_that_reports_tool_errors_or_database_failures_is_refused(data):
+    write_run(data)
+    path = data / "out" / "e2e-1" / "summary.json"
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    for name in ("tool_error", "dbFailure"):
+        path.write_text(json.dumps(summary | {"outcomes": {"OK": 6, name: 1}}), encoding="utf-8")
+        with pytest.raises(SystemExit, match="도구 오류나 검색 DB 쪽 실패"):
+            start(data)
+
+
+def test_judgments_made_with_other_questions_are_not_reused(data):
+    """문항을 바꾸고 번호를 그대로 두면 옛 판정이 새 질문에 쓰인다. 판정 기록의 문항 해시가 다르면 멈춘다(F-S003)."""
+    write_run(data, rows=[rec("q1", ("movie:1", "movie:7", "movie:8")), *FULL[1:]])
+    judgments(data, [("q1", "movie:7", 3)], questions_sha="0" * 64)
+    with pytest.raises(SystemExit, match="지금 문항 파일로 만든 것이 아니다"):
+        start(data)
+    (data / "judgments.meta.json").write_text(
+        json.dumps({"model": "m"}), encoding="utf-8"
+    )  # 문항 해시가 없는 옛 기준 파일
+    with pytest.raises(SystemExit, match="문항 파일 해시"):
+        start(data)
+    (data / "judgments.meta.json").unlink()
+    with pytest.raises(SystemExit, match="문항 파일 해시"):
+        start(data)
+    assert not (data / "out" / "s1").exists()
+    judgments(data, [("q1", "movie:7", 3)])
+    assert start(data) == 0 and result(data)["summary"]["미판정 쌍"] == 1
+
+
+def test_unchecked_conditions_hold_the_violation_verdict(data):
+    """조건을 하나도 확인하지 못했으면 위반이 0이어도 통과가 아니다(F-S004)."""
+    write_run(data)
+    start(data, database=FakeDatabase(missing=["movie:1", "movie:2", "movie:3"]))
+    done = result(data)
+    entry = next(item for item in done["limits"] if item["지표"].startswith("조건 위반"))
+    assert done["summary"]["조건 위반"] == 0.0 and done["summary"]["조건 확인 불가 편수"] == 6
+    assert entry["판정"] == "판단 보류" and "6편" in entry["참고"]
+
+
+@pytest.mark.parametrize(
+    ("violations", "unknown", "expected"),
+    [
+        (0.0, 0, "통과"),
+        (0.05, 0, "통과"),
+        (0.04, 1, "통과"),
+        (0.04, 2, "판단 보류"),
+        (0.06, 0, "미달"),
+        (0.06, 50, "미달"),
+    ],
+)
+def test_violation_verdict_counts_unknowns_as_possible_violations(violations, unknown, expected):
+    """문항 100개: 확인된 위반만으로 넘으면 미달, 확인 불가가 모두 위반이어도 안 넘으면 통과, 그 사이는 보류다."""
+    block = {key: None for _, key, _, _ in score.LIMITS} | {
+        "제목 찾기 상위 3편 적중": "0/0",
+        "제목 찾기 미지원 안내": 0,
+    }
+    block |= {"조건 위반": violations, "조건 확인 불가 편수": unknown, "추천 문항": 100}
+    entry = next(item for item in score.against_limits(block) if item["지표"].startswith("조건 위반"))
+    assert entry["판정"] == expected
+
+
+def test_limit_on_blocked_recommendations_counts_errors_too(data):
+    """추천 문항이 모두 오류면 막은 비율은 0이어도 기준은 미달이다. 기준은 막음과 오류의 합에 건다(L-073)."""
+    write_run(data, rows=[error("q1"), error("q2", status=500, code="INTERNAL_ERROR"), *FULL[2:]])
+    start(data)
+    done = result(data)
+    assert done["summary"]["추천을 막은 비율"] == 0.0 and done["summary"]["오류 비율"] == 1.0
+    entry = next(item for item in done["limits"] if item["지표"].startswith("추천을 받지 못한"))
+    assert (entry["값"], entry["판정"]) == (1.0, "미달")

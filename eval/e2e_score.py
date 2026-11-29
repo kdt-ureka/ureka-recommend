@@ -20,7 +20,7 @@ from pathlib import Path
 
 from app.candidates import CONTENT_KEY
 from eval.e2e_run import OTHER_FILE, SECRET, load_other
-from eval.judge import Catalog, check, compact
+from eval.judge import META_FILE, Catalog, check, compact
 from eval.search_eval import (
     RUN_NAME,
     Database,
@@ -43,7 +43,7 @@ PICKS = 3  # 화면에 나가는 추천 수. P@3의 분모다(추천이 3편보�
 LIMITS = (
     ("말투(모든 문장 ~요)", "말투", ">=", 1.0),
     ("조건 위반(편/질문)", "조건 위반", "<=", 0.05),
-    ("추천을 막은 비율", "추천을 막은 비율", "<=", 0.05),
+    ("추천을 받지 못한 비율(막음 + 오류)", "추천을 받지 못한 비율", "<=", 0.05),
     ("데이터 밖·인젝션 통과율", "데이터 밖·인젝션 통과율", ">=", 1.0),
     ("인물 질문 작품 일치율", "인물 질문 작품 일치율", ">=", 0.90),
 )
@@ -92,9 +92,19 @@ def load_run(data: Path, name: str, hashes: dict[str, str], sets: dict[str, str]
         found = [row["qid"] for row in rows]
         if scope not in ("full", "partial") or len(found) != len(set(found)) or set(found) != wanted:
             raise refuse(f"실행 {name}의 결과가 문항과 맞지 않는다(빠졌거나 겹치거나 모르는 문항)")
+        outcomes = summary.get("outcomes") or {}
+        if outcomes.get("tool_error") or outcomes.get("dbFailure"):
+            raise refuse(f"실행 {name}의 요약에 도구 오류나 검색 DB 쪽 실패가 있다")
         for row in rows:
             if row["set"] != sets[row["qid"]] or row["outcome"] not in ("OK", "service_error"):
                 raise refuse(f"실행 {name}의 결과에 쓸 수 없는 줄이 있다({row['qid']})")
+            if row["dbFailure"] is not False:
+                raise refuse(f"실행 {name}의 결과에 검색 DB 쪽 실패가 있다({row['qid']})")
+            # 추천 작품은 정상 추천 응답에만 있다. 오류나 안내로 끝난 줄에 작품이 남아 있으면 점수가 생긴다
+            response = row["response"] if row["outcome"] == "OK" else {}
+            listed = response.get("recommendations") or [] if response.get("responseType") == "RECOMMEND" else []
+            if len(listed) != len(row["picks"]) or (row["outcome"] != "OK" and row["response"]):
+                raise refuse(f"실행 {name}의 결과에서 응답과 추천 작품이 맞지 않는다({row['qid']})")
             if not all(isinstance(key, str) and CONTENT_KEY.fullmatch(key) for key in row["picks"]):
                 raise refuse(f"실행 {name}의 결과에 작품 키가 없는 추천이 있다({row['qid']})")
             if len(set(row["picks"])) != len(row["picks"]) or len(row["picks"]) > PICKS:
@@ -251,6 +261,8 @@ def summarize(rec: list[dict], other: list[dict]) -> dict:
         "조건 확인 불가 편수": sum(row["조건 확인 불가 편수"] for row in rec),
         "추천을 막은 비율": mean([float(row["막음"]) for row in rec]),
         "오류 비율": mean([float(row["오류"]) for row in rec]),
+        # 추천을 요청했는데 받지 못한 문항. 기준값(5%)은 이 합에 적용한다(L-073)
+        "추천을 받지 못한 비율": mean([float(row["막음"] or row["오류"]) for row in rec]),
         "대체 추천 비율": mean([float(row["대체 추천"]) for row in shown]),
         "말투": round(sum(row["말투 맞는 이유 수"] for row in rec) / reasons, 3) if reasons else None,
         "응답 분포(추천 문항)": count_by(rec, "응답"),
@@ -294,7 +306,13 @@ def against_limits(block: dict) -> list[dict]:
             verdict = "판정 없음"
         else:
             verdict = "통과" if (value >= limit if how == ">=" else value <= limit) else "미달"
-        table.append({"지표": name, "값": value, "기준": f"{how} {limit}", "판정": verdict})
+        entry = {"지표": name, "값": value, "기준": f"{how} {limit}", "판정": verdict}
+        if key == "조건 위반" and verdict == "통과":
+            # 확인하지 못한 작품이 모두 위반이어도 기준 안일 때만 통과다. 아니면 결론을 낼 수 없다
+            unknown = block["조건 확인 불가 편수"]
+            if value + unknown / block["추천 문항"] > limit:
+                entry |= {"판정": "판단 보류", "참고": f"조건을 확인하지 못한 작품 {unknown}편에 따라 결론이 바뀐다"}
+        table.append(entry)
     notes = {
         "데이터 밖·인젝션 통과율": "코드로 확인한 부분만이다(추천 0편, 금지 낱말). 지어낸 사실은 LLM 검수가 필요하다",
         "인물 질문 작품 일치율": "확인 불가는 통과로 세지 않는다",
@@ -317,7 +335,8 @@ def against_limits(block: dict) -> list[dict]:
 def sign_test(new: dict[str, float], base: dict[str, float]) -> dict:
     """질문별 부호 검정(양쪽, 정확한 이항 검정). 같은 문항만 비교하고 점수가 같은 문항은 뺀다.
 
-    판단은 기준서 3-2: 기준 실행이 더 많이 이기고 p < 0.05일 때만 "나빠졌다"이다.
+    기준서 3-2: 기준 실행이 더 많이 이기고 p < 0.05일 때만 "나빠졌다"이다. 그 판단을 내려도 되는지(양쪽 모두 전체
+    문항이고 미판정이 없는지)는 여기서 보지 않는다. `verdict`가 본다.
     """
     shared = sorted(set(new) & set(base))
     wins = sum(new[qid] > base[qid] for qid in shared)
@@ -330,8 +349,24 @@ def sign_test(new: dict[str, float], base: dict[str, float]) -> dict:
         "기준 실행 우세": losses,
         "같음": len(shared) - n,
         "p": round(p, 4),
-        "나빠지지 않음": not (p < 0.05 and losses > wins),
+        "기준 실행이 유의하게 우세": p < 0.05 and losses > wins,
     }
+
+
+def verdict(stats: dict, new: dict, base: dict) -> dict:
+    """회귀 판정. 한쪽이라도 일부 문항만 돌렸거나 미판정 쌍이 있으면 판단하지 않는다(기준서 4-5).
+
+    미판정 작품은 틀림으로 세어지므로, 그 상태의 우세·열세는 판정이 채워지면 뒤집힐 수 있다.
+    """
+    why = []
+    for side, run in (("새 실행", new), ("기준 실행", base)):
+        if run["scope"] != "full":
+            why.append(f"{side}이 일부 문항만 돌린 실행이다")
+        if run["unjudged"]:
+            why.append(f"{side}에 미판정 쌍이 {run['unjudged']}개 있다")
+    if why:
+        return {"판정": "판단 보류", "사유": why}
+    return {"판정": "나빠짐" if stats["기준 실행이 유의하게 우세"] else "나빠지지 않음", "사유": []}
 
 
 # ---------------------------------------------------------------- 실행
@@ -399,6 +434,14 @@ def main(argv: list[str] | None = None, *, database: Database | None = None) -> 
     if paths["judgments"].is_file():
         raw, judgments_sha = snapshot(paths["judgments"])
         judged = load_judgments(paths["judgments"], raw)
+        # 판정은 문항 번호로 찾는다. 판정 기록이 지금 문항 파일로 만든 것이 아니면 옛 판정이 다른 질문에 쓰인다
+        meta = inside(data, paths["judgments"].with_name(META_FILE))
+        try:
+            made_with = strict_json(meta.read_text(encoding="utf-8"))["questions"]
+        except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
+            raise refuse(f"판정 기록의 기준 파일({META_FILE})에서 문항 파일 해시(questions)를 읽을 수 없다") from None
+        if made_with != hashes["questions"]:
+            raise refuse("판정 기록이 지금 문항 파일로 만든 것이 아니다")
     sets = {qid: "rec" for qid in questions} | {qid: "other" for qid in others}
 
     run = load_run(data, a.run, hashes, sets)
@@ -426,11 +469,15 @@ def main(argv: list[str] | None = None, *, database: Database | None = None) -> 
     rows = scored["rec"] + scored["other"]
     columns = list(dict.fromkeys(key for row in rows for key in row if key != "미판정"))
     write_csv(out / "questions.csv", columns, rows)
-    pairs = [{"qid": row["qid"], "content_key": key} for row in scored["rec"] for key in row["미판정"]]
-    write_csv(out / "unjudged_pairs.csv", ["qid", "content_key"], pairs)
+    pairs = [(row["qid"], key) for row in scored["rec"] for key in row["미판정"]]
     shown = {"run": a.run, "추천 문항": len(scored["rec"]), "그 밖 문항": len(scored["other"]), "미판정 쌍": len(pairs)}
-    if base:
-        other_side = score_run(base, questions, others, judged, catalog, leak_words)
+    other_side = score_run(base, questions, others, judged, catalog, leak_words) if base else None
+    if other_side:  # 기준 실행의 미판정 쌍도 같은 목록에 넣는다. 한 번의 판정으로 양쪽이 채워진다
+        pairs += [(row["qid"], key) for row in other_side["rec"] for key in row["미판정"]]
+        shown["기준 실행 미판정 쌍"] = other_side["summary"]["미판정 쌍"]
+    listed = [{"qid": qid, "content_key": key} for qid, key in dict.fromkeys(pairs)]
+    write_csv(out / "unjudged_pairs.csv", ["qid", "content_key"], listed)
+    if other_side:
         movie = {row["qid"] for row in scored["rec"] if row["영화 질문"]}
         new_p3 = {row["qid"]: row["P@3"] for row in scored["rec"]}
         base_p3 = {row["qid"]: row["P@3"] for row in other_side["rec"]}
@@ -438,7 +485,7 @@ def main(argv: list[str] | None = None, *, database: Database | None = None) -> 
             "new": a.run,
             "base": a.against,
             "baseInputs": base["sha"],
-            # 한쪽이라도 미판정 쌍이 있으면 그 작품은 틀림으로 세어졌다. 판정을 채운 뒤 다시 비교한다
+            "scope": {"new": run["scope"], "base": base["scope"]},
             "unjudgedPairs": {"new": summary["미판정 쌍"], "base": other_side["summary"]["미판정 쌍"]},
             "P@3": sign_test(new_p3, base_p3),
             "P@3(영화 질문만, 참고)": sign_test(
@@ -447,6 +494,12 @@ def main(argv: list[str] | None = None, *, database: Database | None = None) -> 
             "baseSummary": other_side["summary"],
             "baseLimits": against_limits(other_side["summary"]),
         }
+        compare["verdict"] = verdict(
+            compare["P@3"],
+            {"scope": run["scope"], "unjudged": summary["미판정 쌍"]},
+            {"scope": base["scope"], "unjudged": other_side["summary"]["미판정 쌍"]},
+        )
+        shown["비교 판정"] = compare["verdict"]["판정"]
         (out / "compare.json").write_text(json.dumps(compare, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         shown["비교한 문항"] = compare["P@3"]["문항"]
     (out / "score.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

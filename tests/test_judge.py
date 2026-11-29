@@ -743,7 +743,8 @@ def data(tmp_path, monkeypatch):
 
 
 def write_standard(folder):
-    standard = judge.standard("m", "budget0", judge.digest(folder / "judge_rubric.json"))
+    hashes = [judge.digest(folder / name) for name in ("judge_rubric.json", "questions.csv")]
+    standard = judge.standard("m", "budget0", *hashes)
     (folder / "judgments.meta.json").write_text(json.dumps(standard), encoding="utf-8")
 
 
@@ -929,7 +930,8 @@ def test_first_run_without_record_creates_record_and_standard(data):
     transport = httpx.MockTransport(answer_all)
     assert judge.main(command(data, "--approve", "calls1"), database=FakeDatabase(), transport=transport) == 0
     saved = json.loads((data / "judgments.meta.json").read_text(encoding="utf-8"))
-    assert saved == judge.standard("m", "budget0", judge.digest(data / "judge_rubric.json"))
+    hashes = [judge.digest(data / name) for name in ("judge_rubric.json", "questions.csv")]
+    assert saved == judge.standard("m", "budget0", *hashes)
     assert (data / "judgments.csv").read_text(encoding="utf-8").startswith(HEADER)
 
 
@@ -1038,3 +1040,20 @@ def test_questions_are_parsed_from_the_bytes_that_were_hashed(data, monkeypatch)
     added = (data / "judgments.csv").read_text(encoding="utf-8").splitlines()[2:]
     # 영화 조건으로 읽었다면 q1의 TV 작품이 코드 0점이 된다
     assert added == ["q2,tv:5,3,code", "q2,tv:6,3,code", "q1,tv:3,3,llm", "q1,tv:4,3,llm"]
+
+
+def test_record_made_with_other_questions_is_not_extended(data):
+    """판정은 문항 번호로 찾는다. 문항 파일이 판정 기록을 만들 때와 다르면 이어 쓰지 않는다(#65 채점 F-S003)."""
+    (data / "pairs.csv").write_text("qid,content_key\nq1,tv:9\n", encoding="utf-8")
+    argv = ["--data", str(data), "--run", "judge-2", "--pairs", "pairs.csv", "--model", "m", "--dry-run"]
+    assert judge.main(argv, database=FakeDatabase()) == 0
+    with open(data / "questions.csv", "a", encoding="utf-8") as handle:
+        handle.write("\n")  # 내용이 한 글자라도 달라지면 다른 문항 파일이다
+    argv[3] = "judge-3"
+    with pytest.raises(SystemExit, match="기준이 이번 실행과 달라 섞지 않는다.*questions"):
+        judge.main(argv, database=FakeDatabase())
+    saved = json.loads((data / "judgments.meta.json").read_text(encoding="utf-8"))
+    del saved["questions"]  # 문항 해시가 없는 옛 기준 파일도 그대로는 이어 쓰지 않는다
+    (data / "judgments.meta.json").write_text(json.dumps(saved), encoding="utf-8")
+    with pytest.raises(SystemExit, match="questions"):
+        judge.main(argv, database=FakeDatabase())

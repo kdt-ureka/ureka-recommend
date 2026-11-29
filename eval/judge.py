@@ -654,8 +654,10 @@ def lock(path: Path) -> int:
     return descriptor
 
 
-def standard(model: str, thinking: str, rubric_sha: str) -> dict:
-    return {"model": model, "thinking": thinking, "rubric": rubric_sha}
+def standard(model: str, thinking: str, rubric_sha: str, questions_sha: str) -> dict:
+    """판정 기록 하나가 지켜야 하는 기준. 문항 파일도 기준이다: 판정은 문항 번호로 찾으므로, 문항 파일이 바뀌면
+    같은 번호의 옛 판정이 다른 질문에 쓰일 수 있다."""
+    return {"model": model, "thinking": thinking, "rubric": rubric_sha, "questions": questions_sha}
 
 
 def check_standard(meta: Path, judgments: Path, now: dict) -> bool:
@@ -790,7 +792,7 @@ def run(a, data: Path, out: Path, judgments: Path, meta: Path, inputs: dict, cap
     else:
         pairs = load_pairs(inputs["pairs"], raw)
     writable(judgments)
-    now = standard(a.model, a.thinking, rubric_sha)
+    now = standard(a.model, a.thinking, rubric_sha, hashes["questions"])
     new_meta = check_standard(meta, judgments, now)
     judged, before = {}, None
     if judgments.is_file():
