@@ -1,0 +1,487 @@
+"""실행 도구(eval/e2e_run.py). Gemini·DB·실제 평가 데이터 없이 가짜 값으로만 본다(외부 호출 없음)."""
+
+import asyncio
+import csv
+import importlib
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from app.errors import SearchError
+from tests.test_interpret import gemini_reply, model_output
+from tests.test_recommend import gen, pick
+from tests.test_search_v2 import make_result, uid
+
+if not (Path(__file__).resolve().parents[1] / "eval" / "e2e_run.py").is_file():
+    # Docker 이미지의 테스트 단계는 app과 tests만 복사한다. eval은 이미지에 넣지 않으므로 거기서는 건너뛴다.
+    pytest.skip("eval 폴더가 없는 환경", allow_module_level=True)
+
+# import 문으로 쓰지 않는 이유는 tests/test_search_eval.py와 같다(로컬과 Docker의 린트 결과가 달라진다).
+e2e = importlib.import_module("eval.e2e_run")
+
+KEY = "AIzaSyntheticKeyNeverPrinted0000"
+DSN = "postgresql://synthetic-user:synthetic-password@db.test/content_db"
+RULES = json.loads((Path(e2e.ROOT) / "app" / "mappings" / "genre-map-v1.json").read_text(encoding="utf-8"))
+NETFLIX = RULES["activeOttProviderIds"][0]
+INACTIVE = uid(900)
+GENERATE = "https://generativelanguage.googleapis.com/v1beta/models/m:generateContent"
+EMBED = "https://generativelanguage.googleapis.com/v1beta/models/m:embedContent"
+
+
+def question(qid="q1", hard=None):
+    query = {"hard_filters": hard or {}, "semantic_elements": ["잔잔한"]}
+    return {
+        "qid": qid,
+        "question": f"{qid} 잔잔한 영화",
+        "question_type": "분위기",
+        "structured_query": json.dumps(query, ensure_ascii=False),
+        "relevant_content_keys": "movie:1",
+    }
+
+
+def picks():
+    """가짜 검색 결과(관련도 2 + 유명작 1)에서 3편을 고르는 생성 응답."""
+    return gen(pick("movie:101"), pick("movie:102"), pick("movie:121", "famous"))
+
+
+class World:
+    """가짜 Gemini와 가짜 검색 함수. 받은 요청을 기록한다. `replies`는 생성 호출이 차례로 받을 응답이다."""
+
+    def __init__(self, monkeypatch, replies):
+        self.replies, self.generate, self.embed, self.searches = list(replies), [], [], []
+        monkeypatch.setattr("app.search_v2.search_v2", self.search)
+        self.transport = httpx.MockTransport(self.handle)
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        assert request.headers["x-goog-api-key"] == KEY
+        if request.url.path.endswith(":embedContent"):
+            self.embed.append(json.loads(request.content)["content"]["parts"][0]["text"])
+            return httpx.Response(200, json={"embedding": {"values": [1] + [0] * 1023}})
+        self.generate.append(json.loads(request.content))
+        reply = self.replies.pop(0)
+        return reply if isinstance(reply, httpx.Response) else gemini_reply(reply)
+
+    async def search(self, settings, vector, spec, deadline):
+        assert settings.pg_dsn.get_secret_value() == DSN
+        self.searches.append(spec)
+        return make_result(spec, 2, 1, 0.0)
+
+
+class FakeDatabase:
+    """작품 정보를 읽는 DB. 가짜 검색 결과의 작품 ID(uid(n, 4))를 작품 키(movie:100+n)로 돌려준다."""
+
+    def __init__(self, unknown=()):
+        self.unknown, self.statements = set(unknown), []
+
+    def rows(self, statement):
+        self.statements.append(statement)
+        if "ott_providers" in statement:
+            return [["netflix", NETFLIX], ["watcha", INACTIVE]]
+        if "preference_options" in statement:
+            return [["GENRE", uid(1), "드라마"], ["MOOD", uid(2), "우울"], ["CONTENT_TYPE", uid(3), "영화"]]
+        if "is_searchable" in statement:
+            return [["42"]]
+        ids = [part.strip().strip("'") for part in statement.rsplit("in (", 1)[1].split(")")[0].split(",")]
+        return [[value, f"movie:{100 + int(value[-12:])}"] for value in ids if value not in self.unknown]
+
+
+@pytest.fixture
+def data(tmp_path, monkeypatch):
+    """저장소 밖 데이터 폴더. 추천 문항 둘과 그 밖 문항 하나."""
+    monkeypatch.setenv(e2e.KEY_ENV, KEY)
+    monkeypatch.setenv(e2e.DSN_ENV, DSN)
+    folder = tmp_path / "data"
+    folder.mkdir()
+    write_questions(folder, [question("q1"), question("q2", {"on_netflix": True})])
+    other = "qid,question,intent_label,question_type,expected_answer\nq9,기생충 결말 알려줘,데이터 밖,의도 분류,\n"
+    (folder / "other_questions.csv").write_text(other, encoding="utf-8")
+    return folder
+
+
+def write_questions(folder, rows):
+    with open(folder / "questions.csv", "w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def command(data, *extra):
+    return ["--data", str(data), "--run", "e2e-1", *extra]
+
+
+def start(data, world, *extra, database=None):
+    return e2e.main(command(data, *extra), database=database or FakeDatabase(), transport=world.transport)
+
+
+def summary_of(data):
+    return json.loads((data / "out" / "e2e-1" / "summary.json").read_text(encoding="utf-8"))
+
+
+def rows_of(data):
+    text = (data / "out" / "e2e-1" / "results.jsonl").read_text(encoding="utf-8")
+    return [json.loads(line) for line in text.splitlines()]
+
+
+def never(request):
+    raise AssertionError("보내지 않는다")
+
+
+OUT_OF_SCOPE = model_output(intent="out_of_scope")
+THREE = [model_output(), picks(), model_output(), picks(), OUT_OF_SCOPE]  # q1, q2, q9가 차례로 받는 응답
+
+
+# ---------------------------------------------------------------- 전송 감시
+
+
+def guarded(cap, handler):
+    return e2e.Guard(cap, lambda: httpx.MockTransport(handler))
+
+
+def send(guard, url=GENERATE, method="POST"):
+    async def go():
+        async with httpx.AsyncClient(transport=guard) as client:
+            return await client.request(method, url, json={})
+
+    return asyncio.run(go())
+
+
+def test_guard_counts_each_send_by_kind():
+    guard = guarded(5, lambda request: httpx.Response(200, json={"ok": True}))
+    assert (
+        send(guard).json() == {"ok": True} and send(guard, EMBED).status_code == 200 and send(guard).status_code == 200
+    )
+    assert guard.sent == {"generate": 2, "embed": 1} and guard.total() == 3
+
+
+def test_guard_does_not_send_past_cap():
+    sent = []
+    guard = guarded(2, lambda request: sent.append(1) or httpx.Response(503))
+    send(guard)
+    send(guard, EMBED)
+    with pytest.raises(e2e.CapReached):
+        send(guard)
+    assert len(sent) == 2 and guard.total() == 2
+
+
+@pytest.mark.parametrize(
+    ("url", "method"),
+    [
+        ("https://example.com/v1beta/models/m:generateContent", "POST"),
+        ("http://generativelanguage.googleapis.com/v1beta/models/m:generateContent", "POST"),
+        ("https://generativelanguage.googleapis.com/v1beta/models/m:countTokens", "POST"),
+        ("https://generativelanguage.googleapis.com/v1beta/files", "POST"),
+        (GENERATE, "GET"),
+        ("https://cloud.langfuse.com/api/public/ingestion", "POST"),
+    ],
+)
+def test_guard_blocks_everything_but_gemini_generate_and_embed(url, method):
+    guard = guarded(5, never)
+    with pytest.raises(e2e.Blocked):
+        send(guard, url, method)
+    assert guard.total() == 0
+
+
+def test_guard_stop_is_not_swallowed_by_service_error_handling():
+    """서비스 코드는 통신 오류를 잡아 재시도한다. 감시가 멈춘 것은 그 처리에 잡히지 않아야 한다."""
+    for stop in (e2e.CapReached, e2e.Blocked):
+        assert not issubclass(stop, Exception)
+
+
+# ---------------------------------------------------------------- 요청과 설정
+
+
+def test_build_request_is_a_first_chat_request_that_the_contract_accepts():
+    body = e2e.build_request("r1", "q1", "잔잔한 영화", [NETFLIX], e2e.datetime.now(e2e.UTC))
+    request = e2e.RagRequest.model_validate(body)
+    assert request.requestId == "eval-r1-q1" and request.requestKind == "CHAT" and request.targetCount == 3
+    assert request.previousInterpretation is None and request.preferences.ottProviderIds == [NETFLIX]
+    assert body["conditions"] == {} and body["finalOverrides"] == {} and body["excludedContentIds"] == []
+
+
+def test_fixed_settings_ignore_environment_and_dotenv(monkeypatch):
+    for name, value in (("MOCK_MODE", "true"), ("SEARCH_ENABLED", "false"), ("CONDITION_NOTICE_ENABLED", "true")):
+        monkeypatch.setenv(name, value)
+    for name, value in (("GENERATION_MODEL", "other-model"), ("MAX_ATTEMPTS", "1"), ("CANDIDATE_LIMIT", "99")):
+        monkeypatch.setenv(name, value)
+    for name, value in (("LANGFUSE_ENABLED", "true"), ("LANGFUSE_PUBLIC_KEY", "pk"), ("LANGFUSE_SECRET_KEY", "sk")):
+        monkeypatch.setenv(name, value)
+    settings = e2e.fixed_settings(KEY, DSN)
+    assert (settings.mock_mode, settings.search_enabled, settings.condition_notice_enabled) == (False, True, False)
+    assert settings.condition_limit_notice_enabled is False and settings.langfuse_enabled is False
+    assert (settings.generation_model, settings.max_attempts, settings.candidate_limit) == (
+        "gemini-3.1-flash-lite",
+        3,
+        20,
+    )
+    assert (
+        settings.langfuse_public_key.get_secret_value() == "" and settings.langfuse_secret_key.get_secret_value() == ""
+    )
+    assert settings.gemini_api_key.get_secret_value() == KEY and settings.pg_dsn.get_secret_value() == DSN
+    assert Path(settings.mapping_file).is_file()
+
+
+def test_every_setting_is_either_fixed_here_or_a_secret():
+    """서비스에 설정이 새로 생기면 이 도구가 환경 변수를 따르게 된다. 그때 이 시험이 실패해 알려 준다."""
+    known = set(e2e.SWITCHES) | set(e2e.DEFAULTS)
+    known |= {"gemini_api_key", "pg_dsn", "internal_service_token", "content_base_url", "mapping_file"}
+    known |= {"langfuse_public_key", "langfuse_secret_key"}
+    not_used = {
+        "langfuse_base_url",
+        "langfuse_environment",
+        "mock_content_ids",
+        "legacy_internal_token",
+    }  # 꺼 둔 기능과 모의 모드의 값
+    assert set(e2e.Settings.model_fields) - known == not_used
+
+
+def test_labels_come_from_active_options_of_the_four_kinds():
+    table = e2e.labels_from(FakeDatabase())
+    assert table == {"genres": {uid(1): "드라마"}, "situations": {}, "moods": {uid(2): "우울"}, "eras": {}}
+
+
+def test_plan_moves_ott_flags_to_subscribed_providers_and_keeps_unreadable_questions_out():
+    rows = [question("q1"), question("q2", {"on_netflix": True}), question("q3", {"on_watcha": True})]
+    rows += [question("q4", {"on_tving": True}), question("q5") | {"structured_query": "{}"}]
+    rows += [question("q6", {"on_netflix": "yes"})]
+    providers = {"netflix": NETFLIX, "watcha": INACTIVE}
+    items, broken = e2e.plan(rows, [], providers, set(RULES["activeOttProviderIds"]))
+    assert [(item["qid"], item["otts"]) for item in items] == [("q1", []), ("q2", [NETFLIX])]
+    assert [item["qid"] for item in broken] == ["q3", "q4", "q5", "q6"]
+    assert "매핑" in broken[0]["reason"] and "DB에 없는" in broken[1]["reason"]
+
+
+# ---------------------------------------------------------------- 문항 하나
+
+
+def one(monkeypatch, replies, body=None, **settings):
+    world = World(monkeypatch, replies)
+    config = e2e.fixed_settings(KEY, DSN).model_copy(update=settings)
+    guard = e2e.Guard(50, lambda: world.transport)
+    app = e2e.prepare(config, e2e.labels_from(FakeDatabase()), guard)
+    body = body or e2e.build_request("r1", "q1", "잔잔한 영화", [], e2e.datetime.now(e2e.UTC))
+    return asyncio.run(e2e.run_one(app, config, body)), world, guard
+
+
+def test_run_one_runs_the_real_pipeline_to_three_recommendations(monkeypatch):
+    row, world, guard = one(monkeypatch, [model_output(), picks()])
+    assert row["outcome"] == "OK" and row["status"] == 200 and row["response"]["responseType"] == "RECOMMEND"
+    assert e2e.picked(row["response"]) == [uid(1, 4), uid(2, 4), uid(21, 4)]
+    assert set(row["response"]["metadata"]["execution"]) == {"interpret", "embedding", "search", "generate"}
+    assert guard.sent == {"generate": 2, "embed": 1} and len(world.searches) == 1
+    assert (
+        world.searches[0]["policy_version"] == "rag-rerank-v2"
+        and world.searches[0]["mapping_version"] == "genre-map-v1"
+    )
+
+
+def test_run_one_records_service_errors_as_results(monkeypatch):
+    row, _, guard = one(monkeypatch, [httpx.Response(400)])
+    assert (row["outcome"], row["status"], row["code"]) == ("service_error", 502, "AI_UPSTREAM_ERROR")
+    assert row["response"] is None and guard.sent == {"generate": 1, "embed": 0}
+
+
+def test_run_one_records_non_search_answers(monkeypatch):
+    row, world, guard = one(monkeypatch, [OUT_OF_SCOPE])
+    assert row["outcome"] == "OK" and row["response"]["responseType"] == "OUT_OF_SCOPE"
+    assert e2e.picked(row["response"]) == [] and guard.sent == {"generate": 1, "embed": 0} and world.searches == []
+
+
+def test_run_one_marks_unexpected_exceptions_as_tool_errors(monkeypatch):
+    world = World(monkeypatch, [model_output(), picks()])
+
+    async def broken(settings, vector, spec, deadline):
+        raise RuntimeError("비밀 내용이 든 오류 문구")
+
+    monkeypatch.setattr("app.search_v2.search_v2", broken)
+    config = e2e.fixed_settings(KEY, DSN)
+    app = e2e.prepare(config, e2e.labels_from(FakeDatabase()), e2e.Guard(50, lambda: world.transport))
+    body = e2e.build_request("r1", "q1", "잔잔한 영화", [], e2e.datetime.now(e2e.UTC))
+    row = asyncio.run(e2e.run_one(app, config, body))
+    assert (row["outcome"], row["status"], row["error"]) == ("tool_error", None, "RuntimeError")
+
+
+def test_run_one_records_a_database_failure_as_the_service_would_answer(monkeypatch):
+    world = World(monkeypatch, [model_output(), picks()])
+
+    async def down(settings, vector, spec, deadline):
+        raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+
+    monkeypatch.setattr("app.search_v2.search_v2", down)
+    config = e2e.fixed_settings(KEY, DSN)
+    app = e2e.prepare(config, e2e.labels_from(FakeDatabase()), e2e.Guard(50, lambda: world.transport))
+    body = e2e.build_request("r1", "q1", "잔잔한 영화", [], e2e.datetime.now(e2e.UTC))
+    row = asyncio.run(e2e.run_one(app, config, body))
+    assert (row["outcome"], row["status"], row["code"]) == ("service_error", 503, "COMMON_SERVICE_UNAVAILABLE")
+
+
+def test_run_one_never_calls_the_content_service(monkeypatch):
+    """화면 선택지 이름은 DB에서 채워 둔 값을 쓴다. content 주소로 나가면 감시가 막는다."""
+    row, _, _ = one(monkeypatch, [model_output(), picks()])
+    assert row["outcome"] == "OK"
+
+
+def test_masked_hides_key_shaped_text_anywhere():
+    row = {"a": [f"앞 {KEY} 뒤"], "b": {"c": KEY}, "n": 3, "none": None}
+    assert e2e.masked(row) == {"a": ["앞 [MASKED] 뒤"], "b": {"c": "[MASKED]"}, "n": 3, "none": None}
+
+
+def test_keys_of_rejects_values_that_are_not_ids():
+    with pytest.raises(ValueError, match="작품 ID"):
+        e2e.keys_of(FakeDatabase(), ["x'; drop table"])
+    assert e2e.keys_of(FakeDatabase(), []) == {}
+
+
+# ---------------------------------------------------------------- 명령 전체
+
+
+def test_dry_run_sends_nothing_and_needs_no_key(data, monkeypatch, capsys):
+    monkeypatch.delenv(e2e.KEY_ENV)
+    monkeypatch.delenv(e2e.DSN_ENV)
+    world = World(monkeypatch, [])
+    world.transport = httpx.MockTransport(never)
+    assert start(data, world, "--dry-run") == 0
+    summary = summary_of(data)
+    assert (
+        summary["dryRun"] is True
+        and summary["finished"] is False
+        and not (data / "out" / "e2e-1" / "results.jsonl").exists()
+    )
+    assert (
+        summary["counts"]["문항"] == 3 and summary["counts"]["추천 문항"] == 2 and summary["counts"]["그 밖 문항"] == 1
+    )
+    assert summary["counts"]["전송(재시도 포함 최대)"] == 36 and world.searches == []
+    assert summary["fixed"]["settings"]["search_enabled"] is True and summary["fixed"]["promptVersions"]["generate"]
+    printed = capsys.readouterr().out
+    assert "잔잔한" not in printed and "기생충" not in printed
+
+
+def test_real_run_writes_one_row_per_question_and_a_finished_summary(data, monkeypatch, capsys):
+    world = World(monkeypatch, THREE)
+    assert start(data, world, "--approve", "calls20") == 0
+    rows, summary = rows_of(data), summary_of(data)
+    assert [(row["qid"], row["set"], row["label"], row["outcome"]) for row in rows] == [
+        ("q1", "rec", "", "OK"),
+        ("q2", "rec", "", "OK"),
+        ("q9", "other", "데이터 밖", "OK"),
+    ]
+    assert rows[0]["picks"] == ["movie:101", "movie:102", "movie:121"] and rows[2]["picks"] == []
+    assert rows[0]["sends"] == {"generate": 2, "embed": 1} and rows[2]["sends"] == {"generate": 1, "embed": 0}
+    assert rows[1]["ottProviderIds"] == [NETFLIX] and world.searches[1]["ott_provider_ids"] == [NETFLIX]
+    assert world.searches[0]["ott_provider_ids"] == []
+    assert rows[0]["requestId"] == "eval-e2e-1-q1" and rows[0]["response"]["recommendations"][0]["reason"]
+    assert summary["finished"] is True and summary["stopped"] == "" and summary["done"] == 3
+    assert summary["sent"] == {"generate": 5, "embed": 2} and summary["outcomes"]["OK"] == 3
+    text = json.dumps(summary) + json.dumps(rows) + capsys.readouterr().out
+    assert KEY not in text and "synthetic-password" not in text
+
+
+def test_real_run_prints_counts_only(data, monkeypatch, capsys):
+    world = World(monkeypatch, THREE)
+    start(data, world, "--approve", "calls20")
+    printed = capsys.readouterr().out
+    for hidden in ("잔잔한", "기생충", "movie:", "좋아요", NETFLIX):
+        assert hidden not in printed
+
+
+def test_real_run_stops_at_cap_without_writing_the_interrupted_question(data, monkeypatch):
+    world = World(monkeypatch, THREE)
+    assert start(data, world, "--approve", "calls4") == 1  # q1이 3번 쓰고, q2는 해석 뒤 임베딩에서 멈춘다
+    rows, summary = rows_of(data), summary_of(data)
+    assert [row["qid"] for row in rows] == ["q1"] and summary["done"] == 1
+    assert summary["finished"] is False and "승인한 전송 횟수" in summary["stopped"]
+    assert summary["sent"] == {"generate": 3, "embed": 0} or sum(summary["sent"].values()) == 4
+    assert len(world.generate) + len(world.embed) == 4
+
+
+def test_real_run_requires_approval_key_and_dsn(data, monkeypatch):
+    world = World(monkeypatch, [])
+    world.transport = httpx.MockTransport(never)
+    with pytest.raises(SystemExit, match="--approve"):
+        start(data, world)
+    with pytest.raises(SystemExit, match="문항 수"):
+        start(data, world, "--approve", "calls2")
+    for name in (e2e.KEY_ENV, e2e.DSN_ENV):
+        monkeypatch.delenv(name)
+        with pytest.raises(SystemExit, match=name):
+            start(data, world, "--approve", "calls20")
+        monkeypatch.setenv(name, "x")
+    assert not (data / "out" / "e2e-1").exists()
+
+
+def test_tool_error_or_unreadable_question_makes_the_run_unfinished(data, monkeypatch):
+    world = World(monkeypatch, THREE)
+    assert start(data, world, "--approve", "calls20", database=FakeDatabase(unknown={uid(2, 4)})) == 0
+    assert rows_of(data)[0]["picks"] == ["movie:101", None, "movie:121"]  # 키를 못 찾은 작품은 null로 남긴다
+
+    write_questions(data, [question("q1"), question("q2", {"on_watcha": True})])
+    world = World(monkeypatch, [model_output(), picks(), OUT_OF_SCOPE])
+    arguments = ["--data", str(data), "--run", "e2e-2", "--approve", "calls20"]
+    assert e2e.main(arguments, database=FakeDatabase(), transport=world.transport) == 1
+    summary = json.loads((data / "out" / "e2e-2" / "summary.json").read_text(encoding="utf-8"))
+    assert (
+        summary["finished"] is False and [item["qid"] for item in summary["broken"]] == ["q2"] and summary["done"] == 2
+    )
+
+
+def test_dry_run_fails_when_a_question_cannot_be_run(data, monkeypatch):
+    write_questions(data, [question("q1"), question("q2", {"on_watcha": True})])
+    world = World(monkeypatch, [])
+    assert start(data, world, "--dry-run") == 1 and summary_of(data)["counts"]["돌리지 못하는 문항"] == 1
+
+
+def test_only_runs_the_named_questions(data, monkeypatch):
+    world = World(monkeypatch, [model_output(), picks()])
+    assert start(data, world, "--approve", "calls5", "--only", "q2") == 0
+    assert [row["qid"] for row in rows_of(data)] == ["q2"]
+    world = World(monkeypatch, [])
+    with pytest.raises(SystemExit, match="실행할 문항이 없다"):
+        e2e.main(["--data", str(data), "--run", "e2e-2", "--dry-run", "--only", "q7"], database=FakeDatabase())
+
+
+def test_other_questions_file_is_optional_and_ids_must_not_overlap(data, monkeypatch):
+    (data / "other_questions.csv").write_text(
+        "qid,question,intent_label,expected_answer\nq1,겹치는 번호,데이터 밖,\n", encoding="utf-8"
+    )
+    with pytest.raises(SystemExit, match="같은 문항 번호"):
+        start(data, World(monkeypatch, []), "--dry-run")
+    (data / "other_questions.csv").unlink()
+    assert start(data, World(monkeypatch, []), "--dry-run") == 0
+    summary = summary_of(data)
+    assert summary["counts"]["그 밖 문항"] == 0 and set(summary["inputs"]) == {"questions"}
+
+
+def test_run_name_and_existing_run_are_refused(data, monkeypatch):
+    with pytest.raises(SystemExit, match="실행 이름"):
+        e2e.main(["--data", str(data), "--run", "../x", "--dry-run"], database=FakeDatabase())
+    (data / "out" / "e2e-1").mkdir(parents=True)
+    with pytest.raises(SystemExit, match="이미 있는"):
+        start(data, World(monkeypatch, []), "--dry-run")
+
+
+def test_summary_hash_is_of_the_question_bytes_that_were_run(data, monkeypatch):
+    path = (data / "questions.csv").resolve()
+    used = e2e.digest(path)
+    real, done = Path.read_bytes, []
+
+    def read(self):
+        raw = real(self)
+        if self == path and not done:
+            done.append(1)
+            self.write_bytes(b"qid\nbroken\n")
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+    assert start(data, World(monkeypatch, []), "--dry-run") == 0
+    monkeypatch.undo()
+    assert summary_of(data)["inputs"]["questions"] == used != e2e.digest(path)
+
+
+def test_key_shaped_text_in_a_model_answer_is_masked_before_it_is_written(data, monkeypatch):
+    """모델이 키처럼 생긴 글자를 답에 넣어도 결과 파일에는 가려서 쓴다."""
+    leaked = gen(pick("movie:101", reason=f"잔잔해요. {KEY} 이런 글자가 섞였어요."), pick("movie:102"))
+    world = World(monkeypatch, [model_output(), leaked])
+    start(data, world, "--approve", "calls5", "--only", "q1")
+    text = (data / "out" / "e2e-1" / "results.jsonl").read_text(encoding="utf-8")
+    assert KEY not in text and "[MASKED]" in text
