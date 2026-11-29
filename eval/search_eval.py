@@ -10,6 +10,7 @@
 import argparse
 import csv
 import hashlib
+import io
 import json
 import math
 import os
@@ -443,8 +444,23 @@ def invalid(name: str, line: int | None, reason: str) -> SystemExit:
     return SystemExit(f"입력 파일이 맞지 않는다: {where}: {reason}")
 
 
-def read_rows(path: Path, name: str, required: tuple[str, ...]) -> list[tuple[int, dict]]:
-    with open(path, encoding="utf-8-sig", newline="") as handle:
+def snapshot(path: Path) -> tuple[bytes, str]:
+    """파일을 한 번 읽어 (내용, SHA-256)을 돌려준다.
+
+    검사·실행에 쓰는 내용과 기록에 남기는 해시를 같은 바이트에서 만들기 위한 것이다. 파일을 따로 두 번 읽으면
+    그 사이에 파일이 바뀌었을 때 기록의 해시가 실제로 쓴 내용을 가리키지 않게 된다.
+    """
+    raw = path.read_bytes()
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def read_rows(path: Path, name: str, required: tuple[str, ...], raw: bytes | None = None) -> list[tuple[int, dict]]:
+    """CSV를 (행 번호, 행)으로 읽는다. `raw`를 주면 파일을 다시 읽지 않고 그 내용을 쓴다."""
+    try:
+        text = (path.read_bytes() if raw is None else raw).decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise invalid(name, None, "UTF-8이 아니다") from None
+    with io.StringIO(text, newline="") as handle:
         reader = csv.DictReader(handle)
         header = reader.fieldnames or []
         # DictReader는 같은 이름의 열이 둘이면 뒤 칸으로 앞 칸을 덮는다. 행을 읽기 전에 열 이름부터 본다
@@ -461,10 +477,10 @@ def read_rows(path: Path, name: str, required: tuple[str, ...]) -> list[tuple[in
     return rows
 
 
-def load_questions(path: Path) -> list[dict]:
+def load_questions(path: Path, raw: bytes | None = None) -> list[dict]:
     """문항 파일. 문항 번호는 비어 있지 않고 겹치지 않아야 하며, 정답 작품은 하나 이상이고 형식이 맞아야 한다."""
     name, seen, questions = path.name, set(), []
-    for line, row in read_rows(path, name, ("qid", "question", "structured_query", "relevant_content_keys")):
+    for line, row in read_rows(path, name, ("qid", "question", "structured_query", "relevant_content_keys"), raw):
         if not row["qid"].strip() or row["qid"] != row["qid"].strip():
             raise invalid(name, line, "문항 번호가 비었거나 앞뒤에 공백이 있다")
         if row["qid"] in seen:
@@ -481,12 +497,12 @@ def load_questions(path: Path) -> list[dict]:
     return questions
 
 
-def load_judgments(path: Path) -> dict[tuple[str, str], int]:
+def load_judgments(path: Path, raw: bytes | None = None) -> dict[tuple[str, str], int]:
     """판정 기록. 점수는 0~3의 정수 한 글자여야 한다.
 
     같은 문항·작품이 두 번 나오면 어느 점수인지 정할 수 없어 받지 않는다."""
     name, judged = path.name, {}
-    for line, row in read_rows(path, name, ("qid", "content_key", "score")):
+    for line, row in read_rows(path, name, ("qid", "content_key", "score"), raw):
         if not re.fullmatch(r"[0-3]", row["score"]):
             raise invalid(name, line, "점수가 0~3의 정수가 아니다")
         if not row["qid"].strip() or not CONTENT_KEY.fullmatch(row["content_key"]):
@@ -498,14 +514,14 @@ def load_judgments(path: Path) -> dict[tuple[str, str], int]:
     return judged
 
 
-def load_vectors(path: Path, questions: list[dict]) -> dict[str, list[float]]:
+def load_vectors(path: Path, questions: list[dict], raw: bytes | None = None) -> dict[str, list[float]]:
     """질문 벡터. 실행할 문항마다 벡터가 있고, 유한한 숫자의 목록이며, 길이가 서비스 임베딩 차원과 같아야 한다.
 
     DB에 접속하기 전에 부른다. 벡터가 없는 문항이 있으면 임베딩하지 않고 여기서 멈춘다.
     """
     name = path.name
     try:
-        vectors = strict_json(path.read_text(encoding="utf-8"))
+        vectors = strict_json((path.read_bytes() if raw is None else raw).decode("utf-8"))
     except ValueError:
         raise invalid(name, None, "JSON이 아니거나 같은 키가 두 번 있거나 NaN·Infinity가 있다") from None
     if not isinstance(vectors, dict):
@@ -551,16 +567,21 @@ def main(argv: list[str] | None = None) -> int:
         name: inside(data, data / file)
         for name, file in (("questions", "questions.csv"), ("vectors", "query_vectors.json"))
     }
-    questions = load_questions(inputs["questions"])
+    # 입력 파일은 한 번씩만 읽는다. 요약에 남기는 해시는 실제로 읽어 쓴 내용의 해시다
+    hashes: dict[str, str] = {}
+    raw, hashes["questions"] = snapshot(inputs["questions"])
+    questions = load_questions(inputs["questions"], raw)
     if a.only:
         questions = [q for q in questions if q["qid"] in a.only.split(",")]
     if not questions:
         raise SystemExit("실행할 문항이 없다")
-    vectors = load_vectors(inputs["vectors"], questions)
+    raw, hashes["vectors"] = snapshot(inputs["vectors"])
+    vectors = load_vectors(inputs["vectors"], questions, raw)
     judged: dict[tuple[str, str], int] = {}
     if (data / "judgments.csv").is_file():  # 없어도 된다. 없으면 정답표 밖 작품은 모두 미판정이다
         inputs["judgments"] = inside(data, data / "judgments.csv")
-        judged = load_judgments(inputs["judgments"])
+        raw, hashes["judgments"] = snapshot(inputs["judgments"])
+        judged = load_judgments(inputs["judgments"], raw)
 
     db = Database(a.docker, a.database, a.vector_schema)
     providers = dict(db.rows("select code, ott_provider_id::text from catalog.ott_providers where is_active"))
@@ -587,7 +608,7 @@ def main(argv: list[str] | None = None) -> int:
         "contract": CONTRACT_VERSION,
         "policy": POLICY_VERSION,
         "mapping": MAPPING_VERSION,
-        "inputs": {name: digest(path) for name, path in inputs.items()},
+        "inputs": hashes,
         "script": digest(Path(__file__)),
         "searchableContents": int(searchable),
         "errors": [row["qid"] for row in rows if row["오류"]],
