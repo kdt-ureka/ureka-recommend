@@ -60,6 +60,9 @@ PROBE_SECONDS = 10  # 시작 전 검색 함수 확인의 시간 상한
 STAGES = 4  # 요청 하나가 Gemini를 부를 수 있는 단계 수: 해석, 임베딩, 생성, 보충
 RETRYABLE = frozenset({429, 500, 502, 503, 504})  # 서비스가 다시 보내는 응답
 RUN_WIDE = frozenset({401, 403, 404})  # 키·권한·모델 이름의 문제. 어느 요청을 보내도 같은 응답이다
+KEY_MESSAGE = re.compile(
+    r"api key (is )?(not valid|invalid|not found|missing|expired)|invalid api key|pass a valid api key", re.IGNORECASE
+)
 HEAD_STREAK = 3  # 처음 이만큼의 문항이 연달아 해석에서 거절되면 실행 전체의 문제로 보고 멈춘다
 APPROVAL = re.compile(r"calls([1-9][0-9]{0,4})")
 SECRET = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
@@ -116,6 +119,8 @@ class Guard(httpx.AsyncBaseTransport):
         self.cap, self.make = cap, make
         self.sent = {"generate": 0, "embed": 0}
         self.rejected = 0  # 거절됐지만 그 요청만의 문제일 수 있어 서비스에 넘긴 응답의 수
+        self.answered = 0  # 모델이 정상(200)으로 답한 수
+        self.last = ""  # 문항 안에서 마지막으로 받은 정상 응답 또는 거절: answered, rejected(문항마다 비운다)
 
     def total(self) -> int:
         return sum(self.sent.values())
@@ -137,9 +142,13 @@ class Guard(httpx.AsyncBaseTransport):
             status = response.status_code
             if status in RUN_WIDE or (status == 400 and about_key(response)):
                 raise Refused(status)
-            if status != 200 and status not in RETRYABLE:
+            if status == 200:
+                self.answered += 1
+                self.last = "answered"
+            elif status not in RETRYABLE:
                 # 그 요청만의 문제일 수 있다(요청 내용 등). 서비스가 정한 결과(오류나 대체 추천)를 그대로 기록한다
                 self.rejected += 1
+                self.last = "rejected"
             return response
         finally:
             await inner.aclose()
@@ -153,11 +162,12 @@ def about_key(response: httpx.Response) -> bool:
     try:
         error = response.json()["error"]
         reasons = [detail.get("reason") for detail in error.get("details") or [] if isinstance(detail, dict)]
-        text = str(error.get("message") or "").lower()
+        # 구조화된 사유와 상태를 먼저 본다. 메시지는 키가 유효하지 않거나 없다고 밝힌 문구일 때만 쓴다
+        # ("api key"라는 글자가 들어 있다는 것만으로는 키 문제가 아니다)
         return (
             "API_KEY_INVALID" in reasons
             or error.get("status") in ("UNAUTHENTICATED", "PERMISSION_DENIED")
-            or "api key" in text
+            or bool(KEY_MESSAGE.search(str(error.get("message") or "")))
         )
     except (ValueError, KeyError, TypeError, AttributeError):
         return False
@@ -475,7 +485,8 @@ async def run_all(
     """
     streak = 0  # 처음부터 연달아 해석 단계에서 거절된 문항 수
     for index, item in enumerate(items):
-        before, failures, rejected = dict(guard.sent), watch.failures, guard.rejected
+        before, failures, answered = dict(guard.sent), watch.failures, guard.answered
+        guard.last = ""
         body = build_request(run, item["qid"], item["question"], item["otts"], datetime.now(UTC))
         try:
             row = await run_one(app, settings, body)
@@ -509,9 +520,10 @@ async def run_all(
                 }
             )
         )
-        # 이 문항이 보낸 요청이 해석 하나뿐이고 그것이 거절됐으면 "해석에서 거절"이다. 키나 모델 설정이 틀리면 모든
-        # 문항이 이렇게 끝난다. 본문으로 알아보지 못한 경우에도 요청을 계속 쓰지 않도록 처음 몇 문항에서 멈춘다
-        refused_at_interpret = guard.rejected > rejected and guard.total() - sum(before.values()) == 1
+        # 이 문항에서 모델이 한 번도 정상으로 답하지 않았고 마지막 응답이 거절이면 "해석에서 거절"이다(해석이 성공해야
+        # 다음 요청이 나가므로, 정상 응답이 없으면 해석에서 끝난 것이다. 재시도가 끼어도 같다). 키나 모델 설정이 틀리면
+        # 모든 문항이 이렇게 끝난다. 본문으로 알아보지 못한 경우에도 요청을 계속 쓰지 않도록 처음 몇 문항에서 멈춘다
+        refused_at_interpret = guard.answered == answered and guard.last == "rejected"
         if streak == index and refused_at_interpret:
             streak += 1
             if streak >= min(HEAD_STREAK, len(items)):
@@ -658,7 +670,11 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
             "outcomes": outcomes,
             "stopped": stopped,
             # 끝까지 갔고, 도구 오류와 검색 DB 쪽 실패가 없을 때만 채점에 쓸 수 있는 실행이다
+            # 모델이 한 번도 정상으로 답하지 않은 실행은 문항이 모두 끝났어도 쓸 수 없다(키·모델 설정 문제의
+            # 마지막 방어)
+            "modelAnswers": guard.answered,
             "finished": not stopped
+            and guard.answered > 0
             and len(rows) == len(items)
             and not outcomes["tool_error"]
             and not outcomes["dbFailure"],

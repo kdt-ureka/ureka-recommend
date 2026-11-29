@@ -326,6 +326,8 @@ BAD_REQUEST = {"error": {"code": 400, "message": "Request contains an invalid ar
         httpx.Response(400, json=KEY_INVALID),
         httpx.Response(400, json={"error": {"details": [{"reason": "API_KEY_INVALID"}]}}),
         httpx.Response(400, json={"error": {"message": "API Key not found. Please pass a valid API key."}}),
+        httpx.Response(400, json={"error": {"message": "API key expired. Please renew the API key."}}),
+        httpx.Response(400, json={"error": {"message": "Invalid API key provided."}}),
         httpx.Response(400, json={"error": {"status": "UNAUTHENTICATED"}}),
     ],
 )
@@ -347,6 +349,11 @@ def test_guard_stops_when_the_key_or_model_is_refused(response):
         httpx.Response(400, json=[]),
         httpx.Response(400, json={"error": "문자열"}),
         httpx.Response(400, json={"error": {"details": ["x", None], "message": None}}),
+        # "api key"라는 글자가 있어도 키가 틀렸다는 말이 아니면 그 요청만의 문제다
+        httpx.Response(400, json={"error": {"message": "Invalid value at contents.parts.text: mentions api key"}}),
+        httpx.Response(
+            400, json={"error": {"message": "Do not include an API key in the prompt.", "status": "INVALID_ARGUMENT"}}
+        ),
         httpx.Response(413),
         httpx.Response(422, json=BAD_REQUEST),
     ],
@@ -857,3 +864,51 @@ def test_generation_rejected_for_the_first_questions_is_not_the_stop_streak(data
     rows, summary = rows_of(data), summary_of(data)
     assert [row["response"]["aiGenerated"] for row in rows[:4]] == [False] * 4 and summary["done"] == 5
     assert summary["finished"] is True and summary["stopped"] == ""
+
+
+def test_stop_streak_counts_a_rejection_that_came_after_a_retry(data, monkeypatch):
+    """첫 문항의 해석이 일시 오류 뒤에 거절돼도(요청이 두 건) 해석에서 거절된 것으로 센다(F-R010 4차)."""
+    write_questions(data, [question(f"q{n}") for n in range(1, 6)])
+    bad = httpx.Response(400, text="알 수 없는 모양의 거절")
+    world = World(monkeypatch, [httpx.Response(503), bad, bad, bad, bad, bad, bad])
+    assert start(data, world, "--approve", "calls30") == 1
+    summary = summary_of(data)
+    assert len(world.generate) == 4 and summary["done"] == 3 and summary["finished"] is False
+    assert "처음 3문항" in summary["stopped"] and summary["modelAnswers"] == 0
+
+
+def test_run_without_a_single_model_answer_is_never_finished(data, monkeypatch):
+    """거절이 연달아 이어지지 않아 끝까지 갔더라도, 모델이 한 번도 정상으로 답하지 않았으면 완료가 아니다."""
+    write_questions(data, [question(f"q{n}") for n in range(1, 4)])
+    bad, busy = httpx.Response(400, json=BAD_REQUEST), httpx.Response(503)
+    # q1 거절, q2는 일시 오류 세 번으로 끝남(거절 연속이 끊긴다), q3·q9 거절
+    world = World(monkeypatch, [bad, busy, busy, busy, bad, bad])
+    assert start(data, world, "--approve", "calls30") == 1
+    summary = summary_of(data)
+    assert summary["done"] == 4 and summary["stopped"] == "" and summary["outcomes"]["service_error"] == 4
+    assert summary["modelAnswers"] == 0 and summary["finished"] is False
+
+
+def test_key_shaped_words_in_a_request_error_do_not_stop_the_run(data, monkeypatch):
+    """키와 무관한 400 메시지에 "api key"라는 글자가 있어도 그 문항의 대체 추천을 남기고 계속한다(F-R010 4차)."""
+    odd = httpx.Response(400, json={"error": {"message": "Invalid value at contents.parts.text: mentions api key"}})
+    world = World(monkeypatch, [model_output(), odd, model_output(), picks(), OUT_OF_SCOPE])
+    assert start(data, world, "--approve", "calls20") == 0
+    rows, summary = rows_of(data), summary_of(data)
+    assert rows[0]["response"]["aiGenerated"] is False and summary["finished"] is True and summary["modelAnswers"] > 0
+
+
+def test_a_question_that_sent_nothing_is_not_counted_as_rejected(monkeypatch):
+    """요청을 만들지 못해 아무것도 보내지 않은 문항이 앞 문항의 거절을 물려받아 연속 거절로 세어지지 않는다."""
+    bad = httpx.Response(400, json=BAD_REQUEST)
+    world = World(monkeypatch, [bad, bad, bad])
+    config = e2e.fixed_settings(KEY, DSN)
+    guard = e2e.Guard(50, lambda: world.transport)
+    app = e2e.prepare(config, e2e.labels_from(FakeDatabase()), guard)
+    items = [{"qid": f"q{n}", "set": "rec", "label": "", "question": "잔잔한 영화", "otts": []} for n in range(1, 5)]
+    items[1]["otts"] = ["not-a-uuid"]  # 이 문항은 요청 조립에서 끝나 아무것도 보내지 않는다
+    rows = []
+    with e2e.SearchWatch() as watch:
+        stopped = asyncio.run(e2e.run_all(items, "r1", app, config, guard, watch, lambda ids: {}, rows.append))
+    assert [row["outcome"] for row in rows] == ["service_error", "tool_error", "service_error", "service_error"]
+    assert stopped == "" and guard.total() == 3
