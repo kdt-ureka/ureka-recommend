@@ -3,6 +3,7 @@
 import csv
 import importlib
 import json
+import shutil
 from pathlib import Path
 
 import httpx
@@ -117,15 +118,25 @@ def test_search_pairs_takes_top_ten(tmp_path):
     keys = [f"movie:{n}" for n in range(1, 21)]
     path = tmp_path / "results.jsonl"
     path.write_text(json.dumps({"qid": "q1", "relevance": keys, "famous": ["tv:1"]}) + "\n", encoding="utf-8")
-    assert judge.search_pairs(path) == [("q1", key) for key in keys[:10]]
+    assert judge.search_pairs(judge.search_rows(path)) == [("q1", key) for key in keys[:10]]
 
 
-@pytest.mark.parametrize("line", ['{"qid": "q1"}', '{"qid": "q1", "relevance": ["bad"]}', "not json", "[]"])
-def test_search_pairs_rejects_other_shapes(tmp_path, line):
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ['{"qid": "q1"}'],
+        ['{"qid": "q1", "relevance": ["bad"]}'],
+        ["not json"],
+        ["[]"],
+        ['{"qid": "q1", "relevance": ["tv:1", "tv:1"]}'],
+        ['{"qid": "q1", "relevance": []}', '{"qid": "q1", "relevance": ["tv:1"]}'],
+    ],
+)
+def test_search_rows_rejects_other_shapes_and_repeats(tmp_path, lines):
     path = tmp_path / "results.jsonl"
-    path.write_text(line + "\n", encoding="utf-8")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     with pytest.raises(SystemExit, match="입력 파일이 맞지 않는다"):
-        judge.search_pairs(path)
+        judge.search_rows(path)
 
 
 def test_load_pairs_rejects_duplicates_and_bad_keys(tmp_path):
@@ -159,7 +170,26 @@ def test_load_rubric_rejects_incomplete_files(tmp_path, change):
 def test_load_rubric_accepts_complete_file(tmp_path):
     path = tmp_path / "judge_rubric.json"
     path.write_text(json.dumps(RUBRIC, ensure_ascii=False), encoding="utf-8")
-    assert judge.load_rubric(path)["types"] == RUBRIC["types"]
+    rubric, sha = judge.load_rubric(path)
+    assert rubric["types"] == RUBRIC["types"] and sha == judge.digest(path)
+
+
+def test_load_rubric_hash_is_of_the_bytes_it_parsed(tmp_path, monkeypatch):
+    """읽은 직후 파일이 바뀌어도 검사한 내용과 해시가 같은 바이트에서 나온다(F-J004)."""
+    path = tmp_path / "judge_rubric.json"
+    path.write_text(json.dumps(RUBRIC | {"common": "바뀐 기준"}, ensure_ascii=False), encoding="utf-8")
+    changed = judge.digest(path)
+    real = Path.read_bytes
+
+    def read_then_restore(self):
+        raw = real(self)
+        self.write_text(json.dumps(RUBRIC, ensure_ascii=False), encoding="utf-8")  # 승인된 내용으로 되돌아온 상황
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", read_then_restore)
+    rubric, sha = judge.load_rubric(path)
+    monkeypatch.undo()
+    assert rubric["common"] == "바뀐 기준" and sha == changed and sha != judge.digest(path)
 
 
 # ---------------------------------------------------------------- 조건 확인
@@ -191,6 +221,19 @@ def test_load_rubric_accepts_complete_file(tmp_path):
         ({"genres_all": ["코미디", "스포츠"]}, {}, "fail"),  # 아는 이름에서 이미 위반이다
         ({"genres_none": ["코미디"]}, {}, "pass"),
         ({"genres_none": ["드라마"]}, {}, "fail"),
+        ({"genres_none": ["스포츠"]}, {}, "unknown"),  # 모르는 이름은 작품에 있는지 알 수 없다
+        ({"genres_none": ["스포츠", "드라마"]}, {}, "fail"),  # 아는 이름에서 이미 위반이다
+        ({"media_type": "tv", "tv_type_any": ["Scripted"]}, {"tv_type": ""}, "unknown"),  # 종류 값이 DB에 없다
+        ({"media_type": "tv", "tv_type_any": ["Reality"]}, {"tv_type": ""}, "unknown"),
+        ({"media_type": "tv", "tv_type_any": ["Reality"]}, {"tv_type": "", "genre_ids": [10764]}, "pass"),
+        ({"media_type": "tv", "tv_type_any": ["Scripted"]}, {"tv_type": "", "genre_ids": [10764]}, "fail"),
+        ({"media_type": "tv", "tv_type_any": ["Scripted"]}, {"tv_type": "News"}, "fail"),
+        ({"media_type": "tv", "tv_type_any": ["Reality"]}, {"tv_type": "News"}, "fail"),
+        ({"media_type": "tv"}, {"tv_type": ""}, "pass"),  # TV 전체에는 종류가 필요 없다
+        ({"media_type": "tv", "tv_type_any": ["Scripted"]}, MOVIE, "fail"),
+        ({"original_language": ""}, {"original_language": ""}, "pass"),  # 빈 문자열은 조건 없음
+        ({"original_language": []}, {"original_language": ""}, "pass"),
+        ({"original_language": 0}, {}, "unknown"),
         ({"content_group": "documentary"}, {}, "fail"),
         ({"content_group": "documentary"}, {"genre_ids": [99]}, "pass"),
         ({"content_group": "documentary", "genres_any": ["드라마"]}, {}, "pass"),  # v4: 다큐멘터리를 any에 더한다
@@ -550,6 +593,45 @@ def test_append_leaves_no_half_written_line(tmp_path, monkeypatch, partial):
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize("error", [OSError("디스크 오류"), KeyboardInterrupt()])
+@pytest.mark.parametrize("existing", [True, False])
+def test_append_restores_state_on_failure_or_interrupt(tmp_path, monkeypatch, error, existing):
+    """쓰는 중 강제 중단돼도 끊긴 줄이 남지 않고, 이번에 만든 파일은 빈 채로 남지 않는다(F-J003)."""
+    path = tmp_path / "judgments.csv"
+    if existing:
+        path.write_text(HEADER + "q1,movie:1,3,llm\n", encoding="utf-8")
+    before = path.read_bytes() if existing else None
+    real = judge.os.write
+
+    def broken(descriptor, payload):
+        real(descriptor, payload[:9])
+        raise error
+
+    monkeypatch.setattr(judge.os, "write", broken)
+    with pytest.raises(type(error)):
+        judge.append(path, [("q1", "movie:2", 0, "code")])
+    monkeypatch.undo()
+    assert (path.read_bytes() == before) if existing else not path.exists()
+    judge.append(path, [("q1", "movie:2", 0, "code")])  # 다음 실행이 그대로 이어 쓸 수 있다
+    assert path.read_text(encoding="utf-8").endswith("q1,movie:2,0,code\n")
+
+
+def test_writable_refuses_read_only_record_and_folder(tmp_path):
+    path = tmp_path / "judgments.csv"
+    path.write_text(HEADER, encoding="utf-8")
+    path.chmod(0o444)
+    with pytest.raises(SystemExit, match="쓸 권한이 없어"):
+        judge.writable(path)
+    path.chmod(0o644)
+    path.unlink()
+    tmp_path.chmod(0o555)
+    try:
+        with pytest.raises(SystemExit, match="만들 수 없는 폴더"):
+            judge.writable(path)
+    finally:
+        tmp_path.chmod(0o755)
+
+
 def test_lock_refuses_second_writer(tmp_path):
     first = judge.lock(tmp_path / "judgments.csv.lock")
     with pytest.raises(SystemExit, match="쓰는 중"):
@@ -578,18 +660,43 @@ def test_check_standard_cases(tmp_path):
         judge.check_standard(meta, judgments, now)
 
 
-@pytest.mark.parametrize("text", ['{"errors": ["q1"]}', '{"errors": "q1"}', "{}", "not json", "[]"])
-def test_finished_refuses_runs_with_errors_or_unreadable_summary(tmp_path, text):
+ROWS = [("q1", ["tv:1"]), ("q2", [])]
+
+
+def search_summary(**changes):
+    summary = {"errors": [], "empty": ["q2"], "전체": {"문항": 2}, "inputs": {"questions": "sha-q"}}
+    return json.dumps(summary | changes, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        search_summary(errors=["q1"]),
+        search_summary(errors="q1"),
+        search_summary(empty=[]),  # 결과 파일에는 빈 문항이 있는데 요약에는 없다
+        search_summary(empty=["q1", "q2"]),
+        search_summary(empty="q2"),
+        search_summary(**{"전체": {"문항": 3}}),  # 결과 파일이 잘렸거나 다른 실행의 것이다
+        search_summary(**{"전체": {"문항": True}}),
+        search_summary(inputs={"questions": "다른 해시"}),
+        search_summary(inputs={}),
+        '{"errors": []}',
+        "{}",
+        "not json",
+        "[]",
+    ],
+)
+def test_finished_refuses_runs_that_do_not_match(tmp_path, text):
     path = tmp_path / "summary.json"
     path.write_text(text, encoding="utf-8")
     with pytest.raises(SystemExit):
-        judge.finished(path)
+        judge.finished(path, ROWS, "sha-q")
 
 
-def test_finished_accepts_runs_with_empty_results(tmp_path):
+def test_finished_accepts_matching_run_with_empty_results(tmp_path):
     path = tmp_path / "summary.json"
-    path.write_text('{"errors": [], "empty": ["q3"]}', encoding="utf-8")
-    judge.finished(path)
+    path.write_text(search_summary(), encoding="utf-8")
+    judge.finished(path, ROWS, "sha-q")
 
 
 # ---------------------------------------------------------------- 명령 전체
@@ -626,13 +733,30 @@ def data(tmp_path, monkeypatch):
         writer.writerows(rows)
     (folder / "judge_rubric.json").write_text(json.dumps(RUBRIC, ensure_ascii=False), encoding="utf-8")
     (folder / "judgments.csv").write_text(HEADER + "q1,tv:2,1,llm\n", encoding="utf-8")
-    standard = judge.standard("m", "budget0", folder / "judge_rubric.json")
-    (folder / "judgments.meta.json").write_text(json.dumps(standard), encoding="utf-8")
+    write_standard(folder)
     lines = [{"qid": "q1", "relevance": ["tv:1", "tv:2", "tv:3", "tv:4"]}, {"qid": "q2", "relevance": ["tv:5", "tv:6"]}]
     text = "".join(json.dumps(line) + "\n" for line in lines)
     (folder / "out" / "search-1" / "results.jsonl").write_text(text, encoding="utf-8")
-    (folder / "out" / "search-1" / "summary.json").write_text('{"errors": []}', encoding="utf-8")
+    write_search_summary(folder)
     return folder
+
+
+def write_standard(folder):
+    standard = judge.standard("m", "budget0", judge.digest(folder / "judge_rubric.json"))
+    (folder / "judgments.meta.json").write_text(json.dumps(standard), encoding="utf-8")
+
+
+def write_search_summary(folder, **changes):
+    """지금의 문항 파일·결과 파일과 맞는 검색 요약."""
+    rows = judge.search_rows(folder / "out" / "search-1" / "results.jsonl")
+    summary = {
+        "errors": [],
+        "empty": [qid for qid, ranked in rows if not ranked],
+        "전체": {"문항": len(rows)},
+        "inputs": {"questions": judge.digest(folder / "questions.csv")},
+    }
+    path = folder / "out" / "search-1" / "summary.json"
+    path.write_text(json.dumps(summary | changes, ensure_ascii=False), encoding="utf-8")
 
 
 def command(data, *extra):
@@ -737,8 +861,7 @@ def test_dry_run_fails_when_pairs_cannot_be_checked(data):
 def test_unknown_question_type_stops_before_sending(data):
     rubric = RUBRIC | {"types": {"다른 유형": "기준"}}
     (data / "judge_rubric.json").write_text(json.dumps(rubric, ensure_ascii=False), encoding="utf-8")
-    standard = judge.standard("m", "budget0", data / "judge_rubric.json")
-    (data / "judgments.meta.json").write_text(json.dumps(standard), encoding="utf-8")
+    write_standard(data)
     before = (data / "judgments.csv").read_bytes()
     with pytest.raises(SystemExit, match="프롬프트를 만들 수 없어"):
         judge.main(command(data, "--approve", "calls5"), database=FakeDatabase(), transport=httpx.MockTransport(never))
@@ -758,7 +881,11 @@ def test_unknown_question_type_stops_before_sending(data):
         lambda data: (data / "judge_rubric.json").write_text(
             json.dumps(RUBRIC | {"common": "바뀐 기준"}, ensure_ascii=False), encoding="utf-8"
         ),
-        lambda data: (data / "out" / "search-1" / "summary.json").write_text('{"errors": ["q2"]}', encoding="utf-8"),
+        lambda data: write_search_summary(data, errors=["q2"]),
+        lambda data: write_search_summary(data, **{"전체": {"문항": 5}}),
+        lambda data: write_search_summary(data, empty=["q2"]),
+        lambda data: write_search_summary(data, inputs={"questions": "예전 문항 파일"}),
+        lambda data: (data / "judgments.csv").chmod(0o444),
         lambda data: (data / "out" / "search-1" / "summary.json").unlink(),
     ],
 )
@@ -801,7 +928,7 @@ def test_first_run_without_record_creates_record_and_standard(data):
     transport = httpx.MockTransport(answer_all)
     assert judge.main(command(data, "--approve", "calls1"), database=FakeDatabase(), transport=transport) == 0
     saved = json.loads((data / "judgments.meta.json").read_text(encoding="utf-8"))
-    assert saved == judge.standard("m", "budget0", data / "judge_rubric.json")
+    assert saved == judge.standard("m", "budget0", judge.digest(data / "judge_rubric.json"))
     assert (data / "judgments.csv").read_text(encoding="utf-8").startswith(HEADER)
 
 
@@ -817,6 +944,7 @@ def test_nothing_to_judge_without_record_finishes_normally(data):
     (data / "judgments.csv").unlink()
     (data / "judgments.meta.json").unlink()
     (data / "out" / "search-1" / "results.jsonl").write_text('{"qid": "q1", "relevance": ["tv:1"]}\n', encoding="utf-8")
+    write_search_summary(data)
     transport = httpx.MockTransport(never)
     assert judge.main(command(data, "--approve", "calls1"), database=FakeDatabase(), transport=transport) == 0
     assert summary_of(data)["judgmentsAfter"] is None and not (data / "judgments.csv").exists()
@@ -826,3 +954,20 @@ def test_work_with_two_rows_stops_before_sending(data):
     with pytest.raises(SystemExit, match="두 줄 이상"):
         arguments = command(data, "--approve", "calls5")
         judge.main(arguments, database=FakeDatabase(twice={"tv:3"}), transport=httpx.MockTransport(never))
+
+
+def test_two_data_folders_linking_the_same_record_share_one_lock(data, tmp_path):
+    """상위 폴더가 링크로 하위 폴더의 판정 기록을 가리켜도 잠금과 기준 파일은 실제 기록 옆의 것이다(F-J003)."""
+    wide = tmp_path  # data의 상위 폴더. 문항·기준·검색 실행은 복사하고 판정 기록만 링크한다
+    for name in ("questions.csv", "judge_rubric.json"):
+        shutil.copy(data / name, wide / name)
+    shutil.copytree(data / "out", wide / "out")
+    (wide / "judgments.csv").symlink_to(data / "judgments.csv")
+    assert not (wide / "judgments.meta.json").exists()  # 기준 파일은 실제 기록 옆의 것을 써야 한다
+    guard = judge.lock(data / "judgments.csv.lock")
+    for folder in (data, wide):
+        with pytest.raises(SystemExit, match="쓰는 중"):
+            judge.main(command(folder, "--dry-run"), database=FakeDatabase())
+    judge.os.close(guard)
+    assert judge.main(command(wide, "--dry-run"), database=FakeDatabase()) == 0
+    assert not (wide / "judgments.csv.lock").exists() and (data / "judgments.csv.lock").exists()

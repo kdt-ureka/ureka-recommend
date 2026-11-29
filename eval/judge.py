@@ -17,6 +17,7 @@ LLM 판정은 유료다. `--approve calls<N>`으로 승인한 전송 횟수를 �
 import argparse
 import csv
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -151,11 +152,15 @@ class Refused(Exception):
 # ---------------------------------------------------------------- 입력
 
 
-def load_rubric(path: Path) -> dict:
-    """판정 기준 파일. 공통 기준·외부 지식 규칙·유형별 기준·프롬프트 틀이 모두 글자여야 한다."""
+def load_rubric(path: Path) -> tuple[dict, str]:
+    """판정 기준 파일과 그 SHA-256. 공통 기준·외부 지식 규칙·유형별 기준·프롬프트 틀이 모두 글자여야 한다.
+
+    파일을 한 번만 읽는다. 검사한 내용, 프롬프트에 쓰는 내용, 기준 파일과 맞춰 보는 해시가 같은 바이트에서 나온다.
+    """
     name = path.name
+    raw = path.read_bytes()
     try:
-        rubric = strict_json(path.read_text(encoding="utf-8"))
+        rubric = strict_json(raw.decode("utf-8"))
     except ValueError:
         raise invalid(name, None, "JSON이 아니거나 같은 키가 두 번 있다") from None
     texts = isinstance(rubric, dict) and all(
@@ -167,7 +172,7 @@ def load_rubric(path: Path) -> dict:
     found = PLACEHOLDER.findall(rubric["template"])
     if set(found) != PLACEHOLDERS or len(found) != len(PLACEHOLDERS):
         raise invalid(name, None, "프롬프트 틀의 자리 표시가 정해진 일곱 개와 다르다")
-    return rubric
+    return rubric, hashlib.sha256(raw).hexdigest()
 
 
 def load_pairs(path: Path) -> list[Pair]:
@@ -182,37 +187,52 @@ def load_pairs(path: Path) -> list[Pair]:
     return pairs
 
 
-def search_pairs(path: Path, top: int = TOP) -> list[Pair]:
-    """검색 실행(search_eval)의 results.jsonl에서 문항별 상위 `top`편을 쌍으로 꺼낸다."""
-    name, pairs = path.name, []
+def search_rows(path: Path) -> list[tuple[str, list[str]]]:
+    """검색 실행(search_eval)의 results.jsonl을 (문항, 순위 목록)으로 읽는다. 같은 문항이 두 번 있으면 받지 않는다."""
+    name, rows = path.name, []
     for line, written in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         try:
             row = strict_json(written)
             qid, ranked = row["qid"], row["relevance"]
             good = isinstance(qid, str) and isinstance(ranked, list)
             good = good and all(isinstance(key, str) and CONTENT_KEY.fullmatch(key) for key in ranked)
+            good = good and len(set(ranked)) == len(ranked)
         except (ValueError, KeyError, TypeError):
             good = False
         if not good:
             raise invalid(name, line, "검색 결과 행의 모양이 다르다")
-        pairs += [(qid, key) for key in ranked[:top]]
-    if len(set(pairs)) != len(pairs):
-        raise invalid(name, None, "같은 문항·작품이 두 번 있다")
-    return pairs
+        rows.append((qid, ranked))
+    if len({qid for qid, _ in rows}) != len(rows):
+        raise invalid(name, None, "같은 문항이 두 번 있다")
+    return rows
 
 
-def finished(path: Path) -> None:
-    """검색 실행의 summary.json을 보고 오류 없이 끝난 실행만 입력으로 받는다.
+def search_pairs(rows: list[tuple[str, list[str]]], top: int = TOP) -> list[Pair]:
+    """문항별 상위 `top`편을 쌍으로 꺼낸다."""
+    return [(qid, key) for qid, ranked in rows for key in ranked[:top]]
+
+
+def finished(path: Path, rows: list[tuple[str, list[str]]], questions_sha: str) -> None:
+    """검색 실행의 summary.json을 보고, 오류 없이 끝났고 결과 파일·지금의 문항 파일과 맞는 실행만 입력으로 받는다.
 
     검색 도구는 오류 문항과 결과가 없는 문항을 둘 다 빈 목록으로 남기고 요약에서 구분한다. 결과가 없는 문항은 정상이다.
+    요약의 문항 수·빈 결과 목록이 결과 파일과 다르면 두 파일이 같은 실행의 것이 아니거나 결과가 잘린 것이다.
+    문항 파일이 그때와 다르면 같은 문항 번호가 다른 질문을 가리킬 수 있다. 부분 실행(--only)은 그대로 받는다.
     """
     try:
         summary = strict_json(path.read_text(encoding="utf-8"))
-        errors = summary["errors"]
+        errors, empty = summary["errors"], summary["empty"]
+        count, used = summary["전체"]["문항"], summary["inputs"]["questions"]
     except (ValueError, KeyError, TypeError):
         raise invalid(path.name, None, "검색 실행의 요약을 읽을 수 없다") from None
     if not isinstance(errors, list) or errors:
         raise SystemExit("오류 문항이 있는 검색 실행은 판정 입력으로 쓰지 않는다(다시 실행한다)")
+    if type(count) is not int or count != len(rows):
+        raise SystemExit("검색 실행의 요약과 결과 파일의 문항 수가 다르다")
+    if not isinstance(empty, list) or sorted(empty) != sorted(qid for qid, ranked in rows if not ranked):
+        raise SystemExit("검색 실행의 요약과 결과 파일의 빈 결과 문항이 다르다")
+    if used != questions_sha:
+        raise SystemExit("검색 실행 때의 문항 파일이 지금과 다르다(검색을 다시 실행한다)")
 
 
 def remaining(pairs: list[Pair], questions: dict[str, dict], judged: dict[Pair, int]) -> list[Pair]:
@@ -289,8 +309,10 @@ def check(hard: dict, work: dict) -> tuple[str, str]:
         genre_keys = {key: [GENRE_ALIAS.get(n, n) for n in texts(hard, key)] for key in ("genres_any", "genres_all")}
         genre_keys["genres_none"] = [GENRE_ALIAS.get(n, n) for n in texts(hard, "genres_none")]
         countries = [code.upper() for code in texts(hard, "origin_country_any")]
-        language = hard.get("original_language")
-        languages = [language] if isinstance(language, str) and language else texts(hard, "original_language")
+        language = hard.get("original_language")  # 문자열 하나 또는 목록. 빈 문자열은 조건 없음이다
+        languages = (
+            [] if language == "" else [language] if isinstance(language, str) else texts(hard, "original_language")
+        )
         ratings = texts(hard, "certification_any", numbers=True)
         people = {compact(name) for name in texts(hard, "cast_names_any")}
         otts = [code for key, code in OTT_CODES.items() if flag(hard, key)]
@@ -300,8 +322,17 @@ def check(hard: dict, work: dict) -> tuple[str, str]:
     names = {name for genre_id in work["genre_ids"] for name in GENRE_NAMES.get(genre_id, ())}
     known = {name for values in GENRE_NAMES.values() for name in values}
     is_tv = work["media_type"] == "tv"
-    variety = is_tv and (work["tv_type"] in ("Reality", "Talk Show") or bool(names & {"리얼리티", "토크쇼"}))
-    series = is_tv and work["tv_type"] in ("Scripted", "Miniseries") and not variety
+    # TV 종류. tv_type이 DB에 없으면 장르로 예능이 확인될 때만 정해지고, 그 밖에는 알 수 없다(None)
+    typed = work["tv_type"]
+    variety: bool | None = False
+    series: bool | None = False
+    if is_tv:
+        if typed in ("Reality", "Talk Show") or names & {"리얼리티", "토크쇼"}:
+            variety = True
+        elif typed:
+            series = typed in ("Scripted", "Miniseries")
+        else:
+            variety = series = None
 
     judge("성인물", not work["is_adult"])
     kind = media
@@ -332,7 +363,8 @@ def check(hard: dict, work: dict) -> tuple[str, str]:
         wanted = set(genre_keys["genres_all"])
         judge("genres_all", False if (wanted & known) - names else None if wanted - known else True)
     if genre_keys["genres_none"]:
-        judge("genres_none", not (names & set(genre_keys["genres_none"])))
+        banned = set(genre_keys["genres_none"])  # 모르는 이름은 작품에 있는지 확인할 수 없다
+        judge("genres_none", False if names & banned else None if banned - known else True)
 
     if kind not in ("series", "variety"):  # 평가 v4 규칙 13: TV 시리즈·예능에는 러닝타임 조건을 걸지 않는다
         runtime = work["runtime"] if work["runtime"] else None  # 0은 값이 없는 것으로 본다
@@ -551,8 +583,13 @@ class Gemini:
 
 
 def writable(path: Path) -> None:
-    """판정 기록에 더할 수 있는 상태인지. 모의 실행과 본 실행 모두 시작 전에 본다(없는 파일은 새로 만들 수 있다)."""
+    """판정 기록에 더할 수 있는 상태인지. 모의 실행과 본 실행 모두 모델에 보내기 전에 본다.
+
+    형식(열 네 개, 마지막 줄바꿈)과 실제 쓰기 권한을 본다. 파일이 없으면 그 폴더에 만들 수 있는지를 본다.
+    """
     if not path.exists():
+        if not os.access(path.parent, os.W_OK | os.X_OK):
+            raise SystemExit(f"판정 기록을 만들 수 없는 폴더라 더할 수 없다: {path.parent.name}")
         return
     with open(path, encoding="utf-8-sig", newline="") as handle:
         header = next(csv.reader(handle), [])
@@ -560,19 +597,25 @@ def writable(path: Path) -> None:
         raise SystemExit(f"판정 기록의 열이 {list(JUDGMENT_COLUMNS)}와 달라 더할 수 없다: {path.name}")
     if path.read_bytes()[-1:] != b"\n":
         raise SystemExit(f"판정 기록이 줄바꿈으로 끝나지 않아 더할 수 없다: {path.name}")
+    try:  # 쓰기로 열어 본다(아무것도 쓰지 않는다)
+        os.close(os.open(path, os.O_WRONLY | os.O_APPEND))
+    except OSError:
+        raise SystemExit(f"판정 기록에 쓸 권한이 없어 더할 수 없다: {path.name}") from None
 
 
 def append(path: Path, rows: list[tuple[str, str, int, str]]) -> None:
     """판정 기록 끝에 한 번에 더한다. 있는 줄은 건드리지 않는다. 파일이 없으면 열 이름부터 쓴다.
 
-    묶음 전체를 한 번의 쓰기로 넣고, 다 쓰지 못했으면 쓰기 전 길이로 되돌린다(반쯤 쓰인 줄을 남기지 않는다).
+    묶음 전체를 한 번의 쓰기로 넣는다. 다 쓰지 못했거나 쓰는 중에 멈추면(강제 중단 포함) 쓰기 전 상태로 되돌린다:
+    있던 파일은 쓰기 전 길이로, 이번에 만든 파일은 지운다. 반쯤 쓰인 줄이나 빈 파일을 남기지 않는다.
     """
     if not rows:
         return
     writable(path)
+    fresh = not path.exists()
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer, lineterminator="\n")
-    if not path.exists():
+    if fresh:
         writer.writerow(JUDGMENT_COLUMNS)
     writer.writerows(rows)
     payload = buffer.getvalue().encode("utf-8")
@@ -584,8 +627,10 @@ def append(path: Path, rows: list[tuple[str, str, int, str]]) -> None:
             if written != len(payload):
                 raise OSError("판정 기록을 끝까지 쓰지 못했다")
             os.fsync(descriptor)
-        except OSError:
+        except BaseException:
             os.ftruncate(descriptor, before)
+            if fresh:
+                os.unlink(path)
             raise
     finally:
         os.close(descriptor)
@@ -602,8 +647,8 @@ def lock(path: Path) -> int:
     return descriptor
 
 
-def standard(model: str, thinking: str, rubric: Path) -> dict:
-    return {"model": model, "thinking": thinking, "rubric": digest(rubric)}
+def standard(model: str, thinking: str, rubric_sha: str) -> dict:
+    return {"model": model, "thinking": thinking, "rubric": rubric_sha}
 
 
 def check_standard(meta: Path, judgments: Path, now: dict) -> bool:
@@ -690,8 +735,10 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
     out = inside(data, data / "out" / a.run)
     if out.exists():
         raise SystemExit(f"이미 있는 실행 이름: {out}")
+    # 잠금 파일과 기준 파일은 판정 기록의 실제 위치(링크를 따라간 곳) 옆에 둔다. 다른 폴더에서 링크로 같은 기록을
+    # 가리켜도 같은 잠금과 같은 기준을 쓰게 된다
     judgments = inside(data, data / "judgments.csv")
-    meta = inside(data, data / META_FILE)
+    meta = inside(data, judgments.with_name(META_FILE))
     inputs = {"questions": inside(data, data / "questions.csv"), "rubric": inside(data, data / RUBRIC_FILE)}
     if a.search_run:
         inputs["pairs"] = inside(data, data / "out" / a.search_run / "results.jsonl")
@@ -713,7 +760,7 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
             raise SystemExit(f"환경 변수 {KEY_ENV}가 없다")
 
     # 여기서부터 끝까지 판정 기록을 혼자 쓴다. 기록을 읽는 것도 잠근 뒤에 한다(두 실행이 같은 쌍을 두 번 판정하지 않게)
-    guard = lock(inside(data, data / LOCK_FILE))
+    guard = lock(inside(data, judgments.with_name(LOCK_FILE)))
     try:
         return run(a, data, out, judgments, meta, inputs, cap, database, transport)
     finally:
@@ -722,12 +769,15 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
 
 def run(a, data: Path, out: Path, judgments: Path, meta: Path, inputs: dict, cap: int, database, transport) -> int:
     questions = {q["qid"]: q for q in load_questions(inputs["questions"])}
-    rubric = load_rubric(inputs["rubric"])
+    rubric, rubric_sha = load_rubric(inputs["rubric"])
     if a.search_run:
-        finished(inputs["searchSummary"])
-    pairs = search_pairs(inputs["pairs"]) if a.search_run else load_pairs(inputs["pairs"])
+        rows = search_rows(inputs["pairs"])
+        finished(inputs["searchSummary"], rows, digest(inputs["questions"]))
+        pairs = search_pairs(rows)
+    else:
+        pairs = load_pairs(inputs["pairs"])
     writable(judgments)
-    now = standard(a.model, a.thinking, inputs["rubric"])
+    now = standard(a.model, a.thinking, rubric_sha)
     new_meta = check_standard(meta, judgments, now)
     judged = load_judgments(judgments) if judgments.is_file() else {}
     todo = remaining(pairs, questions, judged)
@@ -759,7 +809,7 @@ def run(a, data: Path, out: Path, judgments: Path, meta: Path, inputs: dict, cap
         "dryRun": a.dry_run,
         "standard": now,
         "cap": cap,
-        "inputs": {name: digest(path) for name, path in inputs.items()},
+        "inputs": {name: digest(path) for name, path in inputs.items()} | {"rubric": rubric_sha},
         "judgmentsBefore": digest(judgments) if judgments.is_file() else None,
         "script": digest(Path(__file__)),
         "counts": counts,
