@@ -63,7 +63,6 @@ RUN_WIDE = frozenset({401, 403, 404})  # 키·권한·모델 이름의 문제. �
 KEY_MESSAGE = re.compile(
     r"api key (is )?(not valid|invalid|not found|missing|expired)|invalid api key|pass a valid api key", re.IGNORECASE
 )
-HEAD_STREAK = 3  # 처음 이만큼의 문항이 연달아 해석에서 실패하면 실행 전체의 문제로 보고 멈춘다
 APPROVAL = re.compile(r"calls([1-9][0-9]{0,4})")
 SECRET = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -149,7 +148,9 @@ class Guard(httpx.AsyncBaseTransport):
 def about_key(response: httpx.Response) -> bool:
     """400 응답이 키가 유효하지 않다는 내용인지. Gemini는 틀린 키에 401이 아니라 400을 주기도 한다.
 
-    본문의 모양이 달라 알아보지 못해도, 처음 문항들이 연달아 해석에서 실패하면 실행이 멈춘다(HEAD_STREAK).
+    본문의 모양이 달라 알아보지 못하면 실행은 멈추지 않고 문항마다 서비스의 오류로 기록된다. 이 도구는 그 이상을
+    짐작하지 않는다(환경 문제와 서비스 코드의 문제가 같은 모양으로 나타나, 짐작하면 코드의 문제까지 걸러 버린다).
+    그래서 전체 실행 전에 `--only`로 한 문항을 먼저 돌려 정상 응답이 오는지 본다(README).
     """
     try:
         error = response.json()["error"]
@@ -475,8 +476,7 @@ async def run_all(
     전송 감시가 멈춘 문항(상한, 허용하지 않은 주소, 모델의 거절)은 결과에 쓰지 않는다(반쯤 돈 결과를 남기지 않는다).
     추천된 작품의 작품 키를 찾지 못하면 그 문항은 도구 오류다(응답은 남긴다). 정상적으로 0편인 것과 다르다.
     """
-    streak = 0  # 처음부터 연달아 해석 단계에서 실패한 문항 수
-    for index, item in enumerate(items):
+    for item in items:
         before, failures = dict(guard.sent), watch.failures
         body = build_request(run, item["qid"], item["question"], item["otts"], datetime.now(UTC))
         try:
@@ -511,14 +511,6 @@ async def run_all(
                 }
             )
         )
-        # 서비스가 이 문항을 502로 끝냈고 임베딩을 보내지 않았으면 해석에서 실패한 것이다(해석이 성공해야 임베딩이
-        # 나간다). 모델이 요청을 거절했거나 읽을 수 없는 답을 준 경우다. 키나 모델 설정이 틀리면 모든 문항이 이렇게
-        # 끝나므로, 처음 몇 문항이 연달아 그러면 요청을 더 쓰지 않고 멈춘다. 판단은 서비스의 결과만 본다
-        failed_at_interpret = row["status"] == 502 and guard.sent["embed"] == before["embed"]
-        if streak == index and failed_at_interpret:
-            streak += 1
-            if streak >= min(HEAD_STREAK, len(items)):
-                return f"처음 {streak}문항이 연달아 해석 단계에서 실패했다. 키·모델 이름·요청 형식을 확인한다"
     return ""
 
 
@@ -660,11 +652,10 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
             "done": len(rows),
             "outcomes": outcomes,
             "stopped": stopped,
-            # 끝까지 갔고, 도구 오류와 검색 DB 쪽 실패가 없을 때만 채점에 쓸 수 있는 실행이다
-            # 정상 응답으로 끝난 문항이 하나도 없는 실행은 문항이 모두 끝났어도 쓸 수 없다(키·모델 설정 문제의 마지막
-            # 방어). 정상 응답은 서비스가 모델의 답을 읽는 데 성공했다는 뜻이다
+            # 끝까지 갔고, 도구 오류와 검색 DB 쪽 실패가 없을 때만 채점에 쓸 수 있는 실행이다. 문항이 모두 서비스
+            # 오류로 끝났어도 완료다(고친 코드가 전부 실패하는 것도 비교에 필요한 결과다, L-069). 그런 실행은 요약의
+            # 결과 종류별 수에 그대로 드러난다
             "finished": not stopped
-            and outcomes["OK"] > 0
             and len(rows) == len(items)
             and not outcomes["tool_error"]
             and not outcomes["dbFailure"],

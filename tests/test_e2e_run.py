@@ -827,36 +827,55 @@ def test_interpretation_rejected_for_one_question_is_a_service_error_and_the_run
     assert rows[1]["outcome"] == "OK" and summary["finished"] is True and summary["done"] == 3
 
 
-def test_first_questions_all_rejected_at_interpretation_stop_the_run(data, monkeypatch):
-    """본문으로 키 문제를 알아보지 못해도, 처음 문항들이 연달아 해석에서 거절되면 요청을 더 쓰지 않는다."""
-    rows = [question(f"q{n}") for n in range(1, 6)]
-    write_questions(data, rows)
-    world = World(monkeypatch, [httpx.Response(400, text="알 수 없는 모양의 거절")] * 10)
-    assert start(data, world, "--approve", "calls30") == 1
-    summary = summary_of(data)
-    assert len(world.generate) == 3 and summary["done"] == 3 and summary["finished"] is False
-    assert "처음 3문항" in summary["stopped"] and [row["status"] for row in rows_of(data)] == [502, 502, 502]
-
-
-def test_rejections_that_are_not_a_streak_from_the_start_do_not_stop_the_run(data, monkeypatch):
+def test_first_questions_all_rejected_at_interpretation_do_not_stop_the_run(data, monkeypatch):
+    """알아보지 못한 모양의 거절은 문항마다 서비스의 오류로 남는다. 도구가 짐작해서 멈추지 않는다(F-R012)."""
     write_questions(data, [question(f"q{n}") for n in range(1, 6)])
-    bad = httpx.Response(400, json=BAD_REQUEST)
-    replies = [bad, bad, model_output(), picks(), bad, bad, OUT_OF_SCOPE]  # q1·q2 거절, q3 성공, q4·q5 거절, q9
-    world = World(monkeypatch, replies)
+    world = World(monkeypatch, [httpx.Response(400, text="알 수 없는 모양의 거절")] * 10)
     assert start(data, world, "--approve", "calls30") == 0
     summary = summary_of(data)
-    assert summary["done"] == 6 and summary["finished"] is True and summary["outcomes"]["service_error"] == 4
+    assert len(world.generate) == 6 and summary["done"] == 6 and summary["stopped"] == ""
+    assert [row["status"] for row in rows_of(data)] == [502] * 6
+    assert summary["finished"] is True and summary["outcomes"]["OK"] == 0 and summary["outcomes"]["service_error"] == 6
 
 
-def test_a_short_run_stops_when_every_question_is_rejected_at_interpretation(data, monkeypatch):
+def test_interpretation_refused_by_the_service_for_the_first_questions_does_not_stop_the_run(data, monkeypatch):
+    """모델의 답은 정상인데 서비스의 해석 검증이 거절한 502가 처음 세 문항에서 이어져도 뒤 문항을 돌린다(F-R012)."""
+    write_questions(data, [question(f"q{n}") for n in range(1, 5)])
+    long = model_output(semantic_query="가" * 2001)
+    world = World(monkeypatch, [long, long, long, model_output(), picks(), OUT_OF_SCOPE])
+    assert start(data, world, "--approve", "calls30") == 0
+    rows, summary = rows_of(data), summary_of(data)
+    assert [row["status"] for row in rows[:3]] == [502] * 3
+    assert rows[3]["outcome"] == "OK" and len(rows[3]["picks"]) == 3
+    assert summary["done"] == 5 and summary["stopped"] == "" and summary["finished"] is True
+
+
+def test_run_whose_every_question_is_a_service_exception_is_finished(data, monkeypatch):
+    """고친 코드가 모든 문항에서 예외를 내도 완료다. 전부 추천 0편이라는 결과가 비교에 쓰인다(F-R013, L-069)."""
+    world = World(monkeypatch, [])
+
+    async def buggy(app, settings, request, deadline):
+        raise RuntimeError("후보 코드의 버그")
+
+    monkeypatch.setattr(e2e.pipeline, "run", buggy)
+    assert start(data, world, "--approve", "calls20") == 0
+    rows, summary = rows_of(data), summary_of(data)
+    assert [(row["status"], row["code"], row["picks"]) for row in rows] == [(500, "INTERNAL_ERROR", [])] * 3
+    assert summary["finished"] is True and summary["stopped"] == "" and summary["sent"] == {"generate": 0, "embed": 0}
+    assert summary["outcomes"] == {"OK": 0, "service_error": 3, "tool_error": 0, "internalError": 3, "dbFailure": 0}
+
+
+def test_a_one_question_run_that_fails_at_interpretation_is_recorded_and_finished(data, monkeypatch):
+    """전체 실행 전에 한 문항으로 확인할 때, 실패는 멈춤이 아니라 그 문항의 결과 종류로 드러난다."""
     world = World(monkeypatch, [httpx.Response(400, json=BAD_REQUEST)] * 3)
-    assert start(data, world, "--approve", "calls5", "--only", "q1") == 1
-    summary = summary_of(data)
-    assert summary["done"] == 1 and summary["finished"] is False and "처음 1문항" in summary["stopped"]
+    assert start(data, world, "--approve", "calls5", "--only", "q1") == 0
+    rows, summary = rows_of(data), summary_of(data)
+    assert (rows[0]["outcome"], rows[0]["status"]) == ("service_error", 502) and summary["done"] == 1
+    assert summary["stopped"] == "" and summary["finished"] is True and summary["outcomes"]["OK"] == 0
 
 
-def test_generation_rejected_for_the_first_questions_is_not_the_stop_streak(data, monkeypatch):
-    """해석은 되고 생성만 거절되는 것은 키 문제가 아니다. 처음 문항들이 모두 그래도 대체 추천을 기록하며 끝까지 간다."""
+def test_generation_rejected_for_every_question_is_recorded_as_the_service_fallback(data, monkeypatch):
+    """해석은 되고 생성만 거절되면 문항마다 대체 추천을 기록하며 끝까지 간다."""
     write_questions(data, [question(f"q{n}") for n in range(1, 5)])
     bad = httpx.Response(400, json=BAD_REQUEST)
     world = World(monkeypatch, [model_output(), bad] * 4 + [OUT_OF_SCOPE])
@@ -864,29 +883,6 @@ def test_generation_rejected_for_the_first_questions_is_not_the_stop_streak(data
     rows, summary = rows_of(data), summary_of(data)
     assert [row["response"]["aiGenerated"] for row in rows[:4]] == [False] * 4 and summary["done"] == 5
     assert summary["finished"] is True and summary["stopped"] == ""
-
-
-def test_stop_streak_counts_a_rejection_that_came_after_a_retry(data, monkeypatch):
-    """첫 문항의 해석이 일시 오류 뒤에 거절돼도(요청이 두 건) 해석에서 거절된 것으로 센다(F-R010 4차)."""
-    write_questions(data, [question(f"q{n}") for n in range(1, 6)])
-    bad = httpx.Response(400, text="알 수 없는 모양의 거절")
-    world = World(monkeypatch, [httpx.Response(503), bad, bad, bad, bad, bad, bad])
-    assert start(data, world, "--approve", "calls30") == 1
-    summary = summary_of(data)
-    assert len(world.generate) == 4 and summary["done"] == 3 and summary["finished"] is False
-    assert "처음 3문항" in summary["stopped"] and summary["outcomes"]["OK"] == 0
-
-
-def test_run_without_a_single_model_answer_is_never_finished(data, monkeypatch):
-    """거절이 연달아 이어지지 않아 끝까지 갔더라도, 모델이 한 번도 정상으로 답하지 않았으면 완료가 아니다."""
-    write_questions(data, [question(f"q{n}") for n in range(1, 4)])
-    bad, busy = httpx.Response(400, json=BAD_REQUEST), httpx.Response(503)
-    # q1 거절, q2는 일시 오류 세 번으로 끝남(거절 연속이 끊긴다), q3·q9 거절
-    world = World(monkeypatch, [bad, busy, busy, busy, bad, bad])
-    assert start(data, world, "--approve", "calls30") == 1
-    summary = summary_of(data)
-    assert summary["done"] == 4 and summary["stopped"] == "" and summary["outcomes"]["service_error"] == 4
-    assert summary["outcomes"]["OK"] == 0 and summary["finished"] is False
 
 
 def test_key_shaped_words_in_a_request_error_do_not_stop_the_run(data, monkeypatch):
@@ -898,8 +894,8 @@ def test_key_shaped_words_in_a_request_error_do_not_stop_the_run(data, monkeypat
     assert rows[0]["response"]["aiGenerated"] is False and summary["finished"] is True
 
 
-def test_a_question_that_sent_nothing_is_not_counted_as_rejected(monkeypatch):
-    """요청을 만들지 못해 아무것도 보내지 않은 문항이 앞 문항의 거절을 물려받아 연속 거절로 세어지지 않는다."""
+def test_a_question_whose_request_cannot_be_built_is_a_tool_error_and_the_rest_run(monkeypatch):
+    """요청을 만들지 못한 문항은 아무것도 보내지 않고 도구 오류로 남는다. 앞뒤 문항은 그대로 돈다."""
     bad = httpx.Response(400, json=BAD_REQUEST)
     world = World(monkeypatch, [bad, bad, bad])
     config = e2e.fixed_settings(KEY, DSN)
@@ -917,38 +913,19 @@ def test_a_question_that_sent_nothing_is_not_counted_as_rejected(monkeypatch):
 EMPTY_200 = httpx.Response(200, json={"error": {"code": 500, "message": "internal"}})  # 200인데 후보가 없는 본문
 
 
-def test_http_200_with_an_unreadable_body_is_not_a_model_answer(data, monkeypatch):
-    """HTTP 200이어도 서비스가 읽지 못하는 본문이면 해석 실패다. 처음 3문항이 그러면 멈춘다(F-R011)."""
+def test_http_200_with_an_unreadable_body_is_a_service_error_for_each_question(data, monkeypatch):
+    """HTTP 200이어도 서비스가 읽지 못하는 본문이면 그 문항은 서비스의 오류다. 문항마다 기록하고 끝까지 간다."""
     write_questions(data, [question(f"q{n}") for n in range(1, 6)])
     world = World(monkeypatch, [EMPTY_200] * 10)
-    assert start(data, world, "--approve", "calls30") == 1
-    summary = summary_of(data)
-    assert len(world.generate) == 3 and summary["done"] == 3 and summary["finished"] is False
-    assert "처음 3문항" in summary["stopped"] and summary["outcomes"]["OK"] == 0 and "modelAnswers" not in summary
+    assert start(data, world, "--approve", "calls30") == 0
+    rows, summary = rows_of(data), summary_of(data)
+    assert len(world.generate) == 6
+    assert [(row["outcome"], row["status"]) for row in rows] == [("service_error", 502)] * 6
+    assert summary["finished"] is True and summary["outcomes"]["OK"] == 0 and "modelAnswers" not in summary
 
 
-def test_unreadable_200_first_then_rejections_still_stops_at_three(data, monkeypatch):
-    write_questions(data, [question(f"q{n}") for n in range(1, 6)])
-    bad = httpx.Response(400, json=BAD_REQUEST)
-    world = World(monkeypatch, [EMPTY_200, bad, bad, bad, bad, bad])
-    assert start(data, world, "--approve", "calls30") == 1
-    summary = summary_of(data)
-    assert len(world.generate) == 3 and summary["finished"] is False and "처음 3문항" in summary["stopped"]
-
-
-def test_run_whose_questions_all_fail_is_not_finished_even_when_the_streak_is_broken(data, monkeypatch):
-    """처음의 연속이 일시 오류로 끊겨 끝까지 갔더라도, 정상 응답으로 끝난 문항이 없으면 완료가 아니다."""
-    write_questions(data, [question(f"q{n}") for n in range(1, 4)])
-    busy = httpx.Response(503)
-    world = World(monkeypatch, [EMPTY_200, busy, busy, busy, EMPTY_200, EMPTY_200])
-    assert start(data, world, "--approve", "calls30") == 1
-    summary = summary_of(data)
-    assert summary["done"] == 4 and summary["stopped"] == "" and summary["outcomes"]["OK"] == 0
-    assert summary["finished"] is False
-
-
-def test_one_ok_question_is_enough_for_a_finished_run_with_other_failures(data, monkeypatch):
-    """일부 문항이 해석에서 실패해도 그것은 서비스의 결과다. 처음부터 이어진 연속이 아니면 실행은 유효하다."""
+def test_ok_and_failed_questions_are_counted_by_kind_in_a_finished_run(data, monkeypatch):
+    """일부 문항이 해석에서 실패해도 그것은 서비스의 결과다. 요약에 결과 종류별로 세어진다."""
     write_questions(data, [question(f"q{n}") for n in range(1, 4)])
     world = World(monkeypatch, [model_output(), picks(), EMPTY_200, EMPTY_200, EMPTY_200])
     assert start(data, world, "--approve", "calls30") == 0
@@ -962,8 +939,8 @@ def test_one_ok_question_is_enough_for_a_finished_run_with_other_failures(data, 
     }
 
 
-def test_failures_after_interpretation_are_not_the_stop_streak(data, monkeypatch):
-    """해석은 되고 임베딩 응답을 읽지 못해 502로 끝나는 것은 해석 실패가 아니다. 연속이어도 멈추지 않고 기록한다."""
+def test_embedding_answers_the_service_cannot_read_are_recorded_for_each_question(data, monkeypatch):
+    """해석은 되고 임베딩 응답을 읽지 못해 502로 끝나는 문항도 서비스의 결과다. 이어져도 멈추지 않고 기록한다."""
     write_questions(data, [question(f"q{n}") for n in range(1, 5)])
     world = World(monkeypatch, [model_output()] * 4 + [OUT_OF_SCOPE])
     world.embed_reply = {"embedding": {"values": "숫자 목록이 아니다"}}
