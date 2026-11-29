@@ -23,15 +23,18 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI
+from pydantic import ValidationError
 
 from app import pipeline
+from app import search_v2 as search_module
+from app.candidates import SearchSpec
 from app.config import Settings
 from app.errors import SearchError
 from app.generate import BACKFILL_VERSION, GEN_VERSION
 from app.interpret import PROMPT_VERSION
 from app.mapping import load_rules
 from app.schemas import RagRequest
-from app.search_v2 import CONTRACT_VERSION, POLICY_VERSION
+from app.search_v2 import CONTRACT_VERSION, POLICY_VERSION, build_search_spec, parse_result, validate_body
 from eval.search_eval import (
     OTT_CODES,
     RUN_NAME,
@@ -52,6 +55,7 @@ DSN_ENV = "PG_DSN"  # 서비스 코드가 검색 함수를 부를 때 쓰는 주
 GEMINI_HOST = "generativelanguage.googleapis.com"
 OTHER_FILE = "other_questions.csv"
 SERVER_SECONDS = 15  # 서버가 요청 하나에 쓰는 상한(app/main.py)
+PROBE_SECONDS = 10  # 시작 전 검색 함수 확인의 시간 상한
 STAGES = 4  # 요청 하나가 Gemini를 부를 수 있는 단계 수: 해석, 임베딩, 생성, 보충
 APPROVAL = re.compile(r"calls([1-9][0-9]{0,4})")
 SECRET = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
@@ -172,32 +176,52 @@ def build_request(run: str, qid: str, question: str, otts: list[str], now: datet
 
 
 def plan(
-    questions: list[dict], other: list[dict], providers: dict[str, str], active: set[str]
+    run: str, questions: list[dict], other: list[dict], providers: dict[str, str], active: set[str]
 ) -> tuple[list[dict], list[dict]]:
-    """문항을 실행 순서대로 늘어놓는다. 조건을 읽을 수 없는 문항은 돌리지 않고 따로 돌려준다."""
+    """문항을 실행 순서대로 늘어놓는다. 돌릴 수 없는 문항은 따로 돌려준다.
+
+    돌릴 수 없는 경우: 정답 조건을 읽을 수 없음, OTT가 DB나 매핑에 없음, 요청이 계약에 맞지 않음(질문이 너무 긺 등).
+    사유에는 조건 이름·OTT 코드·검증 오류의 종류와 칸 이름만 넣는다. 질문과 입력 값은 넣지 않는다.
+    """
     items, broken = [], []
-    for q in questions:
+    rows = [(q, "rec", "") for q in questions] + [(q, "other", q["intent_label"]) for q in other]
+    for q, kind, label in rows:
+        otts: list[str] = []
         try:
-            otts = providers_of(q, providers, active)
-        except (ValueError, KeyError, TypeError) as exc:
-            broken.append({"qid": q["qid"], "reason": f"{type(exc).__name__}: {str(exc)[:200]}"})
-            continue
-        items.append({"qid": q["qid"], "set": "rec", "label": "", "question": q["question"], "otts": otts})
-    for q in other:
-        items.append(
-            {"qid": q["qid"], "set": "other", "label": q["intent_label"], "question": q["question"], "otts": []}
-        )
+            if kind == "rec":
+                otts = providers_of(q, providers, active)
+            RagRequest.model_validate(build_request(run, q["qid"], q["question"], otts, datetime.now(UTC)))
+        except ValidationError as exc:
+            where = sorted(
+                {f"{'.'.join(str(part) for part in error['loc'])}: {error['type']}" for error in exc.errors()}
+            )
+            broken.append({"qid": q["qid"], "reason": f"요청이 계약에 맞지 않는다: {where}"})
+        except ValueError as exc:  # 이 도구와 조건 판독 함수가 만든 문구다(조건 이름과 OTT 코드만 들어 있다)
+            broken.append({"qid": q["qid"], "reason": str(exc)[:200]})
+        except Exception as exc:  # 조건의 모양이 다르다. 내용이 섞이지 않게 종류만 남긴다
+            broken.append({"qid": q["qid"], "reason": f"정답 조건을 읽을 수 없다: {type(exc).__name__}"})
+        else:
+            items.append({"qid": q["qid"], "set": kind, "label": label, "question": q["question"], "otts": otts})
     return items, broken
 
 
 # ---------------------------------------------------------------- 서비스 준비
 
 
+class FixedSettings(Settings):
+    """환경 변수와 .env를 읽지 않는 서비스 설정. 직접 넣은 값과 코드의 기본값만 쓴다."""
+
+    @classmethod
+    def settings_customise_sources(
+        cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
+    ):
+        return (init_settings,)
+
+
 def fixed_settings(key: str, dsn: str) -> Settings:
     """서비스 설정. 환경 변수와 .env를 따르지 않고 여기 고정한 값만 쓴다."""
     defaults = {name: Settings.model_fields[name].default for name in DEFAULTS}
-    return Settings(
-        _env_file=None,
+    return FixedSettings(
         **SWITCHES,
         **defaults,
         gemini_api_key=key,
@@ -208,6 +232,61 @@ def fixed_settings(key: str, dsn: str) -> Settings:
         langfuse_public_key="",
         langfuse_secret_key="",
     )
+
+
+class Reader:
+    """본 실행에서 화면 선택지 이름·OTT·작품 키를 읽는 접속. 서비스 코드가 검색하는 DB와 같은 주소(PG_DSN)를 쓴다.
+
+    두 접속이 다른 DB를 보면 추천된 작품의 작품 키가 다른 작품을 가리킬 수 있으므로 주소를 하나로 묶는다.
+    """
+
+    def __init__(self, dsn: str):
+        self.dsn = dsn
+
+    def rows(self, statement: str) -> list[list[str]]:
+        import psycopg
+
+        with psycopg.connect(self.dsn, connect_timeout=PROBE_SECONDS) as conn:
+            return [[str(value) for value in row] for row in conn.execute(statement).fetchall()]
+
+
+class SearchWatch:
+    """서비스 코드의 검색 함수 호출을 감싸 DB 쪽 실패를 센다.
+
+    DB에 접속하지 못하거나 권한·설정이 틀려 난 실패는 평가 환경의 문제다. 서비스는 이것도 503으로 답하므로 응답만
+    봐서는 서비스 품질과 구분되지 않는다. 시간 초과(504)는 서비스가 정한 마감 안의 실제 동작이라 세지 않는다.
+    """
+
+    def __init__(self):
+        self.failures = 0
+        self.original = search_module.search_v2
+
+    async def __call__(self, settings, vector, spec, deadline):
+        try:
+            return await self.original(settings, vector, spec, deadline)
+        except SearchError as exc:
+            if exc.status == 503:
+                self.failures += 1
+            raise
+        except Exception:
+            self.failures += 1
+            raise
+
+    def __enter__(self) -> "SearchWatch":
+        search_module.search_v2 = self
+        return self
+
+    def __exit__(self, *exc) -> None:
+        search_module.search_v2 = self.original
+
+
+async def probe(settings: Settings, rules: dict) -> None:
+    """모델에 보내기 전에 서비스와 같은 경로로 검색 함수를 한 번 불러 본다(무료). 실패하면 예외가 난다."""
+    body = build_search_spec(SearchSpec(query="probe", filters={}, conditions={}, excluded_ids=[]), rules)
+    body["relevance_limit"], body["famous_limit"] = 1, 0
+    validate_body(body)
+    deadline = datetime.now(UTC) + timedelta(seconds=PROBE_SECONDS)
+    parse_result(await search_module.search_v2(settings, [1.0] + [0.0] * 1023, body, deadline), body)
 
 
 def labels_from(db: Database) -> dict[str, dict[str, str]]:
@@ -237,22 +316,30 @@ def prepare(settings: Settings, labels: dict, guard: Guard) -> FastAPI:
 async def run_one(app: FastAPI, settings: Settings, body: dict) -> dict:
     """서버의 요청 처리(app/main.py)와 같은 순서로 한 요청을 돌린다. 결과의 종류는 셋이다.
 
-    OK: 계약에 맞는 응답. service_error: 서비스가 오류 응답으로 끝낸 것(시간 초과 포함, 서비스의 실제 결과다).
-    tool_error: 그 밖의 예외(도구나 환경의 문제). 전송 감시가 멈춘 경우는 여기서 잡지 않고 위로 올린다.
+    OK: 계약에 맞는 응답.
+    service_error: 서비스가 오류로 끝낸 것. 시간 초과(504)와 서비스가 정한 오류 코드, 그리고 서비스 코드에서 난 그 밖의
+    예외(서버라면 500 INTERNAL_ERROR로 답한다)가 여기에 든다. 사용자가 받았을 결과이므로 평가에 그대로 쓴다.
+    tool_error: 요청을 만들지 못한 것처럼 서비스 코드에 들어가기 전의 문제.
+    전송 감시가 멈춘 경우는 여기서 잡지 않고 위로 올린다.
     """
     started = time.perf_counter()
     row = {"outcome": "OK", "status": 200, "code": None, "response": None, "error": ""}
     try:
         request = RagRequest.model_validate(body)
         deadline = min(request.deadlineAt, datetime.now(UTC) + timedelta(seconds=SERVER_SECONDS))
+    except Exception as exc:
+        row |= {"outcome": "tool_error", "status": None, "error": f"요청 조립 실패: {type(exc).__name__}"}
+        row["seconds"] = round(time.perf_counter() - started, 2)
+        return row
+    try:
         async with asyncio.timeout(max(0, (deadline - datetime.now(UTC)).total_seconds())):
             row["response"] = await pipeline.run(app, settings, request, deadline)
     except TimeoutError:
         row |= {"outcome": "service_error", "status": 504, "code": "AI_TIMEOUT"}
     except SearchError as exc:
         row |= {"outcome": "service_error", "status": exc.status, "code": exc.code}
-    except Exception as exc:  # 사유의 원문은 남기지 않는다(요청 내용이 섞일 수 있다)
-        row |= {"outcome": "tool_error", "status": None, "error": type(exc).__name__}
+    except Exception as exc:  # 사유의 원문은 남기지 않는다(요청 내용이 섞일 수 있다). 종류 이름만 남긴다
+        row |= {"outcome": "service_error", "status": 500, "code": "INTERNAL_ERROR", "error": type(exc).__name__}
     row["seconds"] = round(time.perf_counter() - started, 2)
     return row
 
@@ -285,7 +372,10 @@ def keys_of(db: Database, ids: list[str]) -> dict[str, str]:
         "select content_id::text, media_type || ':' || external_id from catalog.content_external_ids "
         f"where source = 'tmdb' and content_id in ({listed})"
     )
-    return {row[0]: row[1] for row in db.rows(statement)}
+    rows = db.rows(statement)
+    if len({row[0] for row in rows}) != len(rows):
+        raise ValueError("한 작품 ID에 작품 키가 둘 이상이다")
+    return {row[0]: row[1] for row in rows}
 
 
 # ---------------------------------------------------------------- 실행
@@ -329,15 +419,17 @@ async def run_all(
     app: FastAPI,
     settings: Settings,
     guard: Guard,
+    watch: SearchWatch,
     lookup: Callable[[list[str]], dict[str, str]],
     write: Callable[[dict], None],
 ) -> str:
     """문항을 차례로 돌리고 하나 끝날 때마다 저장한다. 멈춘 이유를 돌려준다(끝까지 갔으면 빈 문자열).
 
     전송 감시가 멈춘 문항은 결과에 쓰지 않는다(반쯤 돈 결과를 남기지 않는다).
+    추천된 작품의 작품 키를 찾지 못하면 그 문항은 도구 오류다(응답은 남긴다). 정상적으로 0편인 것과 다르다.
     """
     for item in items:
-        before = dict(guard.sent)
+        before, failures = dict(guard.sent), watch.failures
         body = build_request(run, item["qid"], item["question"], item["otts"], datetime.now(UTC))
         try:
             row = await run_one(app, settings, body)
@@ -351,6 +443,9 @@ async def run_all(
         except Exception as exc:
             row |= {"outcome": "tool_error", "error": f"작품 키 조회 실패: {type(exc).__name__}"}
             found = {}
+        else:
+            if any(value not in found for value in ids):
+                row |= {"outcome": "tool_error", "error": "추천된 작품의 작품 키가 DB에 없다"}
         write(
             masked(
                 {
@@ -362,6 +457,7 @@ async def run_all(
                     **row,
                     "picks": [found.get(value) for value in ids],
                     "sends": {kind: guard.sent[kind] - before[kind] for kind in guard.sent},
+                    "dbFailure": watch.failures > failures,  # 검색 DB 쪽 실패. 평가 환경의 문제다
                 }
             )
         )
@@ -372,7 +468,7 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
     parser = argparse.ArgumentParser(description="끝까지 연결한 추천 실행(Gemini 호출은 유료, --dry-run은 무료)")
     parser.add_argument("--data", required=True, help="문항이 있는 저장소 밖 폴더")
     parser.add_argument("--run", required=True, help="실행 이름. 결과는 <data>/out/<run>에 남는다")
-    parser.add_argument("--docker", help="작품 정보를 읽을 DB 컨테이너 이름(없으면 환경 변수 EVAL_PG_DSN)")
+    parser.add_argument("--docker", help="모의 실행에서만: DB 컨테이너 이름(없으면 환경 변수 EVAL_PG_DSN)")
     parser.add_argument("--database", default="content_db")
     parser.add_argument("--only", default="", help="쉼표로 구분한 qid만 실행")
     parser.add_argument(
@@ -398,35 +494,45 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
         for name in (KEY_ENV, DSN_ENV):
             if not os.environ.get(name):
                 raise SystemExit(f"환경 변수 {name}가 없다")
+        if a.docker:
+            raise SystemExit(f"본 실행은 DB 접속을 {DSN_ENV} 하나로만 한다(--docker는 모의 실행에서만 쓴다)")
 
     # 입력 파일은 한 번씩만 읽는다. 요약의 해시는 실제로 읽어 쓴 내용의 해시다
     hashes: dict[str, str] = {}
     path = inside(data, data / "questions.csv")
     raw, hashes["questions"] = snapshot(path)
     questions = load_questions(path, raw)
-    other: list[dict] = []
     path = inside(data, data / OTHER_FILE)
-    if path.is_file():  # 없어도 된다. 없으면 추천 문항만 돌린다
-        raw, hashes["other"] = snapshot(path)
-        other = load_other(path, raw)
+    if not path.is_file():  # 추천이 아닌 문항이 빠진 채로 "전체 실행"이 되지 않게 한다
+        raise SystemExit(f"문항 파일이 없다: {OTHER_FILE}")
+    raw, hashes["other"] = snapshot(path)
+    other = load_other(path, raw)
     if {q["qid"] for q in questions} & {q["qid"] for q in other}:
         raise SystemExit("두 문항 파일에 같은 문항 번호가 있다")
+    known = [q["qid"] for q in questions] + [q["qid"] for q in other]
+    wanted = [qid for qid in a.only.split(",") if qid] if a.only else []
+    if a.only and (not wanted or len(set(wanted)) != len(wanted) or set(wanted) - set(known)):
+        raise SystemExit(f"--only에 없는 문항 번호나 겹치는 번호가 있다: {sorted(set(wanted) - set(known))}")
+    if wanted:
+        questions = [q for q in questions if q["qid"] in wanted]
+        other = [q for q in other if q["qid"] in wanted]
 
-    db = database or Database(a.docker, a.database, "catalog")
+    # 본 실행은 서비스 코드가 검색하는 주소 하나로 모든 것을 읽는다. 모의 실행은 키와 주소 없이도 돌 수 있게 따로 받는다
+    if database is not None:
+        db = database
+    elif a.dry_run:
+        db = Database(a.docker, a.database, "catalog")
+    else:
+        db = Reader(os.environ[DSN_ENV])
     providers = dict(db.rows("select code, ott_provider_id::text from catalog.ott_providers where is_active"))
     labels = labels_from(db)
     settings = fixed_settings(os.environ.get(KEY_ENV, "") if not a.dry_run else "", os.environ.get(DSN_ENV, ""))
     guard = Guard(cap) if transport is None else Guard(cap, lambda: transport)
     app = prepare(settings, labels, guard)  # 매핑 파일이 맞지 않으면 여기서 멈춘다
-    items, broken = plan(questions, other, providers, set(app.state.mapping_rules["activeOttProviderIds"]))
-    if a.only:
-        wanted = a.only.split(",")
-        items = [item for item in items if item["qid"] in wanted]
-        broken = [item for item in broken if item["qid"] in wanted]
-    if not items and not broken:
-        raise SystemExit("실행할 문항이 없다")
-    for item in items:  # 요청이 계약에 맞는지 보내기 전에 모두 확인한다
-        RagRequest.model_validate(build_request(a.run, item["qid"], item["question"], item["otts"], datetime.now(UTC)))
+    items, broken = plan(a.run, questions, other, providers, set(app.state.mapping_rules["activeOttProviderIds"]))
+    if broken and not a.dry_run:  # 돌릴 수 없는 문항이 있으면 이 실행은 비교에 쓸 수 없다. 보내기 전에 멈춘다
+        listed = "; ".join(f"{item['qid']}: {item['reason']}" for item in broken)
+        raise SystemExit(f"돌릴 수 없는 문항이 있어 시작하지 않는다(모의 실행으로 확인한다): {listed}")
     counts = {
         "문항": len(items),
         "추천 문항": sum(item["set"] == "rec" for item in items),
@@ -438,6 +544,15 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
     }
     if not a.dry_run and cap < len(items):
         raise SystemExit(f"승인한 전송 횟수({cap})가 문항 수({len(items)})보다 적다")
+    watch = SearchWatch()
+    if not a.dry_run:  # 서비스와 같은 경로로 검색 함수를 불러 본다. 여기서 실패하면 아무것도 보내지 않는다
+        try:
+            with watch:
+                asyncio.run(probe(settings, app.state.mapping_rules))
+        except SearchError as exc:
+            raise SystemExit(f"검색 DB 확인에 실패해 시작하지 않는다: {exc.status} {exc.code}") from None
+        except Exception as exc:
+            raise SystemExit(f"검색 DB 확인에 실패해 시작하지 않는다: {type(exc).__name__}") from None
 
     out.mkdir(parents=True)
     inside(data, out)
@@ -445,6 +560,9 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
         "run": a.run,
         "dryRun": a.dry_run,
         "finished": False,
+        # full: 두 문항 파일의 모든 문항. partial: --only로 고른 문항만(기준선으로 쓰지 않는다)
+        "scope": "partial" if wanted else "full",
+        "only": wanted,
         "startedAt": datetime.now(UTC).isoformat(),
         "cap": cap,
         "inputs": hashes,
@@ -461,23 +579,37 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
                 handle.flush()
 
-            stopped = asyncio.run(run_all(items, a.run, app, settings, guard, lambda ids: keys_of(db, ids), write))
+            with watch:
+                stopped = asyncio.run(
+                    run_all(items, a.run, app, settings, guard, watch, lambda ids: keys_of(db, ids), write)
+                )
         rows = [json.loads(line) for line in (out / "results.jsonl").read_text(encoding="utf-8").splitlines()]
         outcomes = {name: sum(row["outcome"] == name for row in rows) for name in ("OK", "service_error", "tool_error")}
+        # 서비스 코드의 예외(500)와 검색 DB 쪽 실패는 따로 센다. 앞의 것은 평가에 쓰는 결과이고 뒤의 것은 환경 문제다
+        outcomes["internalError"] = sum(row["status"] == 500 for row in rows)
+        outcomes["dbFailure"] = sum(row["dbFailure"] for row in rows)
         summary |= {
             "sent": guard.sent,
             "done": len(rows),
             "outcomes": outcomes,
             "stopped": stopped,
-            # 끝까지 갔고 도구 오류가 없을 때만 채점에 쓸 수 있는 실행이다
-            "finished": not stopped and len(rows) == len(items) and not outcomes["tool_error"] and not broken,
+            # 끝까지 갔고, 도구 오류와 검색 DB 쪽 실패가 없을 때만 채점에 쓸 수 있는 실행이다
+            "finished": not stopped
+            and len(rows) == len(items)
+            and not outcomes["tool_error"]
+            and not outcomes["dbFailure"],
         }
     summary["finishedAt"] = datetime.now(UTC).isoformat()
     (out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     # 질문·응답·작품은 화면에 찍지 않는다. 파일에만 남긴다
     shown = dict(counts)
     if not a.dry_run:
-        shown |= {"끝난 문항": summary["done"], **summary["outcomes"], "전송": guard.total()}
+        shown |= {
+            "끝난 문항": summary["done"],
+            **summary["outcomes"],
+            "전송": guard.total(),
+            "finished": summary["finished"],
+        }
     print(json.dumps({"run": a.run, "dryRun": a.dry_run, **shown}, ensure_ascii=False))
     if stopped:
         print(f"멈춤: {stopped}")

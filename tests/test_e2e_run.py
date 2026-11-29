@@ -50,7 +50,8 @@ class World:
     """가짜 Gemini와 가짜 검색 함수. 받은 요청을 기록한다. `replies`는 생성 호출이 차례로 받을 응답이다."""
 
     def __init__(self, monkeypatch, replies):
-        self.replies, self.generate, self.embed, self.searches = list(replies), [], [], []
+        self.replies, self.generate, self.embed, self.searches, self.probes = list(replies), [], [], [], []
+        self.probe_error = self.search_error = None
         monkeypatch.setattr("app.search_v2.search_v2", self.search)
         self.transport = httpx.MockTransport(self.handle)
 
@@ -65,6 +66,13 @@ class World:
 
     async def search(self, settings, vector, spec, deadline):
         assert settings.pg_dsn.get_secret_value() == DSN
+        if self.search_error:
+            raise self.search_error
+        if (spec["relevance_limit"], spec["famous_limit"]) == (1, 0):  # 시작 전 검색 함수 확인
+            self.probes.append(spec)
+            if self.probe_error:
+                raise self.probe_error
+            return make_result(spec, 1, 0, 0.0)
         self.searches.append(spec)
         return make_result(spec, 2, 1, 0.0)
 
@@ -72,8 +80,8 @@ class World:
 class FakeDatabase:
     """작품 정보를 읽는 DB. 가짜 검색 결과의 작품 ID(uid(n, 4))를 작품 키(movie:100+n)로 돌려준다."""
 
-    def __init__(self, unknown=()):
-        self.unknown, self.statements = set(unknown), []
+    def __init__(self, unknown=(), twice=()):
+        self.unknown, self.twice, self.statements = set(unknown), set(twice), []
 
     def rows(self, statement):
         self.statements.append(statement)
@@ -84,7 +92,8 @@ class FakeDatabase:
         if "is_searchable" in statement:
             return [["42"]]
         ids = [part.strip().strip("'") for part in statement.rsplit("in (", 1)[1].split(")")[0].split(",")]
-        return [[value, f"movie:{100 + int(value[-12:])}"] for value in ids if value not in self.unknown]
+        rows = [[value, f"movie:{100 + int(value[-12:])}"] for value in ids if value not in self.unknown]
+        return rows + [[value, "tv:1"] for value in ids if value in self.twice]
 
 
 @pytest.fixture
@@ -207,7 +216,10 @@ def test_fixed_settings_ignore_environment_and_dotenv(monkeypatch):
         monkeypatch.setenv(name, value)
     for name, value in (("LANGFUSE_ENABLED", "true"), ("LANGFUSE_PUBLIC_KEY", "pk"), ("LANGFUSE_SECRET_KEY", "sk")):
         monkeypatch.setenv(name, value)
+    for name, value in (("LANGFUSE_ENVIRONMENT", "잘못된 값"), ("MOCK_CONTENT_IDS", "not json"), ("PG_DSN", "env-dsn")):
+        monkeypatch.setenv(name, value)  # 쓰지 않는 설정에 틀린 값이 있어도 설정 생성이 달라지지 않는다
     settings = e2e.fixed_settings(KEY, DSN)
+    assert settings.langfuse_environment == "" and len(settings.mock_content_ids) == 3
     assert (settings.mock_mode, settings.search_enabled, settings.condition_notice_enabled) == (False, True, False)
     assert settings.condition_limit_notice_enabled is False and settings.langfuse_enabled is False
     assert (settings.generation_model, settings.max_attempts, settings.candidate_limit) == (
@@ -244,12 +256,24 @@ def test_labels_come_from_active_options_of_the_four_kinds():
 def test_plan_moves_ott_flags_to_subscribed_providers_and_keeps_unreadable_questions_out():
     rows = [question("q1"), question("q2", {"on_netflix": True}), question("q3", {"on_watcha": True})]
     rows += [question("q4", {"on_tving": True}), question("q5") | {"structured_query": "{}"}]
-    rows += [question("q6", {"on_netflix": "yes"})]
+    rows += [question("q6", {"on_netflix": "yes"}), question("q7") | {"structured_query": '{"hard_filters": []}'}]
+    rows += [question("q8") | {"structured_query": "not json"}]
     providers = {"netflix": NETFLIX, "watcha": INACTIVE}
-    items, broken = e2e.plan(rows, [], providers, set(RULES["activeOttProviderIds"]))
+    items, broken = e2e.plan("r1", rows, [], providers, set(RULES["activeOttProviderIds"]))
     assert [(item["qid"], item["otts"]) for item in items] == [("q1", []), ("q2", [NETFLIX])]
-    assert [item["qid"] for item in broken] == ["q3", "q4", "q5", "q6"]
+    assert [item["qid"] for item in broken] == ["q3", "q4", "q5", "q6", "q7", "q8"]
     assert "매핑" in broken[0]["reason"] and "DB에 없는" in broken[1]["reason"]
+
+
+def test_plan_reports_requests_the_contract_rejects_without_echoing_the_question():
+    """질문이 계약의 길이를 넘으면 보내기 전에 걸러내고, 사유에 질문을 싣지 않는다(F-R004)."""
+    secret = "비밀스러운질문" * 300  # 2,000자를 넘는다
+    rows = [question("q1") | {"question": secret}]
+    other = [{"qid": "q9", "question": secret, "intent_label": "데이터 밖", "expected_answer": ""}]
+    items, broken = e2e.plan("r1", rows, other, {}, set())
+    assert items == [] and [item["qid"] for item in broken] == ["q1", "q9"]
+    for item in broken:
+        assert "query" in item["reason"] and "비밀" not in item["reason"] and len(item["reason"]) < 200
 
 
 # ---------------------------------------------------------------- 문항 하나
@@ -288,7 +312,7 @@ def test_run_one_records_non_search_answers(monkeypatch):
     assert e2e.picked(row["response"]) == [] and guard.sent == {"generate": 1, "embed": 0} and world.searches == []
 
 
-def test_run_one_marks_unexpected_exceptions_as_tool_errors(monkeypatch):
+def test_run_one_records_unexpected_service_exceptions_as_500_like_the_server(monkeypatch):
     world = World(monkeypatch, [model_output(), picks()])
 
     async def broken(settings, vector, spec, deadline):
@@ -299,7 +323,16 @@ def test_run_one_marks_unexpected_exceptions_as_tool_errors(monkeypatch):
     app = e2e.prepare(config, e2e.labels_from(FakeDatabase()), e2e.Guard(50, lambda: world.transport))
     body = e2e.build_request("r1", "q1", "잔잔한 영화", [], e2e.datetime.now(e2e.UTC))
     row = asyncio.run(e2e.run_one(app, config, body))
-    assert (row["outcome"], row["status"], row["error"]) == ("tool_error", None, "RuntimeError")
+    # 서버의 미들웨어는 이런 예외에 500 INTERNAL_ERROR로 답한다. 사유는 종류 이름만 남긴다
+    assert (row["outcome"], row["status"], row["code"]) == ("service_error", 500, "INTERNAL_ERROR")
+    assert row["error"] == "RuntimeError" and "비밀" not in json.dumps(row, ensure_ascii=False)
+
+
+def test_run_one_marks_a_request_it_cannot_build_as_a_tool_error(monkeypatch):
+    body = e2e.build_request("r1", "q1", "잔잔한 영화", ["not-a-uuid"], e2e.datetime.now(e2e.UTC))
+    row, world, guard = one(monkeypatch, [], body=body)
+    assert (row["outcome"], row["status"]) == ("tool_error", None) and "ValidationError" in row["error"]
+    assert guard.total() == 0 and world.searches == []
 
 
 def test_run_one_records_a_database_failure_as_the_service_would_answer(monkeypatch):
@@ -331,6 +364,8 @@ def test_keys_of_rejects_values_that_are_not_ids():
     with pytest.raises(ValueError, match="작품 ID"):
         e2e.keys_of(FakeDatabase(), ["x'; drop table"])
     assert e2e.keys_of(FakeDatabase(), []) == {}
+    with pytest.raises(ValueError, match="둘 이상"):
+        e2e.keys_of(FakeDatabase(twice={uid(1, 4)}), [uid(1, 4)])
 
 
 # ---------------------------------------------------------------- 명령 전체
@@ -372,6 +407,9 @@ def test_real_run_writes_one_row_per_question_and_a_finished_summary(data, monke
     assert world.searches[0]["ott_provider_ids"] == []
     assert rows[0]["requestId"] == "eval-e2e-1-q1" and rows[0]["response"]["recommendations"][0]["reason"]
     assert summary["finished"] is True and summary["stopped"] == "" and summary["done"] == 3
+    assert summary["scope"] == "full" and summary["only"] == [] and len(world.probes) == 1
+    assert summary["outcomes"]["internalError"] == 0 and summary["outcomes"]["dbFailure"] == 0
+    assert all(row["dbFailure"] is False for row in rows)
     assert summary["sent"] == {"generate": 5, "embed": 2} and summary["outcomes"]["OK"] == 3
     text = json.dumps(summary) + json.dumps(rows) + capsys.readouterr().out
     assert KEY not in text and "synthetic-password" not in text
@@ -410,46 +448,163 @@ def test_real_run_requires_approval_key_and_dsn(data, monkeypatch):
     assert not (data / "out" / "e2e-1").exists()
 
 
-def test_tool_error_or_unreadable_question_makes_the_run_unfinished(data, monkeypatch):
+@pytest.mark.parametrize("database", [FakeDatabase(unknown={uid(2, 4)}), FakeDatabase(twice={uid(2, 4)})])
+def test_recommended_work_without_one_key_makes_the_run_unfinished(data, monkeypatch, database):
+    """추천된 작품을 평가의 작품 키에 연결하지 못하면 정상 완료로 남기지 않는다(F-R002)."""
     world = World(monkeypatch, THREE)
-    assert start(data, world, "--approve", "calls20", database=FakeDatabase(unknown={uid(2, 4)})) == 0
-    assert rows_of(data)[0]["picks"] == ["movie:101", None, "movie:121"]  # 키를 못 찾은 작품은 null로 남긴다
-
-    write_questions(data, [question("q1"), question("q2", {"on_watcha": True})])
-    world = World(monkeypatch, [model_output(), picks(), OUT_OF_SCOPE])
-    arguments = ["--data", str(data), "--run", "e2e-2", "--approve", "calls20"]
-    assert e2e.main(arguments, database=FakeDatabase(), transport=world.transport) == 1
-    summary = json.loads((data / "out" / "e2e-2" / "summary.json").read_text(encoding="utf-8"))
-    assert (
-        summary["finished"] is False and [item["qid"] for item in summary["broken"]] == ["q2"] and summary["done"] == 2
-    )
+    assert start(data, world, "--approve", "calls20", database=database) == 1
+    rows, summary = rows_of(data), summary_of(data)
+    assert rows[0]["outcome"] == "tool_error" and rows[0]["response"]["recommendations"]
+    assert rows[2]["outcome"] == "OK" and rows[2]["picks"] == []  # 정상적으로 0편인 문항은 그대로다
+    assert summary["finished"] is False and summary["outcomes"]["tool_error"] == 2 and summary["done"] == 3
 
 
-def test_dry_run_fails_when_a_question_cannot_be_run(data, monkeypatch):
+def test_unrunnable_question_stops_the_real_run_before_any_request(data, monkeypatch, capsys):
+    """돌릴 수 없는 문항이 있으면 이미 비교에 쓸 수 없는 실행이다. 나머지를 유료로 돌리지 않는다(F-R003)."""
     write_questions(data, [question("q1"), question("q2", {"on_watcha": True})])
     world = World(monkeypatch, [])
-    assert start(data, world, "--dry-run") == 1 and summary_of(data)["counts"]["돌리지 못하는 문항"] == 1
+    world.transport = httpx.MockTransport(never)
+    with pytest.raises(SystemExit, match="q2") as stopped:
+        start(data, world, "--approve", "calls20")
+    assert "잔잔한" not in str(stopped.value) and world.probes == [] and not (data / "out" / "e2e-1").exists()
 
 
-def test_only_runs_the_named_questions(data, monkeypatch):
+def test_dry_run_reports_unrunnable_questions_and_fails(data, monkeypatch):
+    write_questions(
+        data, [question("q1"), question("q2", {"on_watcha": True}), question("q3") | {"question": "가" * 2001}]
+    )
+    assert start(data, World(monkeypatch, []), "--dry-run") == 1
+    summary = summary_of(data)
+    assert [item["qid"] for item in summary["broken"]] == ["q2", "q3"] and summary["counts"]["돌리지 못하는 문항"] == 2
+    assert "가가가" not in json.dumps(summary, ensure_ascii=False)
+
+
+def test_search_database_is_checked_before_any_model_request(data, monkeypatch):
+    """검색 DB에 닿지 않으면 해석·임베딩을 보내기 전에 멈춘다(F-R001)."""
+    world = World(monkeypatch, [])
+    world.transport = httpx.MockTransport(never)
+    world.probe_error = SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+    with pytest.raises(SystemExit, match="검색 DB 확인에 실패"):
+        start(data, world, "--approve", "calls20")
+    world.probe_error = RuntimeError("접속 정보가 든 오류 문구")
+    with pytest.raises(SystemExit, match="RuntimeError") as stopped:
+        start(data, world, "--approve", "calls20")
+    assert "접속 정보" not in str(stopped.value) and len(world.probes) == 2 and not (data / "out" / "e2e-1").exists()
+
+
+def test_search_database_failure_during_the_run_makes_it_unfinished(data, monkeypatch):
+    """실행 중 검색 DB 쪽 실패는 서비스가 503으로 답하지만 평가 환경의 문제다. 완료로 남기지 않는다(F-R001)."""
+    world = World(monkeypatch, THREE)
+    real = world.search
+
+    async def flaky(settings, vector, spec, deadline):
+        if len(world.searches) == 1 and spec["relevance_limit"] != 1:  # 두 번째 문항의 검색에서 DB가 끊긴다
+            world.searches.append(spec)
+            raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+        return await real(settings, vector, spec, deadline)
+
+    monkeypatch.setattr("app.search_v2.search_v2", flaky)
+    world.replies = [model_output(), picks(), model_output(), OUT_OF_SCOPE]
+    assert start(data, world, "--approve", "calls20") == 1
+    rows, summary = rows_of(data), summary_of(data)
+    assert [(row["qid"], row["outcome"], row["status"], row["dbFailure"]) for row in rows] == [
+        ("q1", "OK", 200, False),
+        ("q2", "service_error", 503, True),
+        ("q9", "OK", 200, False),
+    ]
+    assert summary["finished"] is False and summary["outcomes"]["dbFailure"] == 1
+
+
+def test_search_timeout_is_a_service_result_not_a_database_failure(data, monkeypatch):
+    world = World(monkeypatch, THREE)
+    real = world.search
+
+    async def slow(settings, vector, spec, deadline):
+        if len(world.searches) == 1 and spec["relevance_limit"] != 1:
+            world.searches.append(spec)
+            raise SearchError(504, "AI_TIMEOUT", transient=True)
+        return await real(settings, vector, spec, deadline)
+
+    monkeypatch.setattr("app.search_v2.search_v2", slow)
+    world.replies = [model_output(), picks(), model_output(), OUT_OF_SCOPE]
+    assert start(data, world, "--approve", "calls20") == 0
+    rows, summary = rows_of(data), summary_of(data)
+    assert (rows[1]["outcome"], rows[1]["status"], rows[1]["dbFailure"]) == ("service_error", 504, False)
+    assert summary["finished"] is True
+
+
+def test_service_exception_is_counted_as_500_and_the_run_still_finishes(data, monkeypatch):
+    """서비스 코드의 예외는 평가에 쓰는 결과다(추천 0편). 실행을 버리지 않고 요약에 따로 센다(F-R006, L-069)."""
+    world = World(monkeypatch, THREE)
+    real = e2e.pipeline.run
+    calls = []
+
+    async def buggy(app, settings, request, deadline):
+        calls.append(request.requestId)
+        if len(calls) == 2:
+            raise KeyError("후보 코드의 버그")
+        return await real(app, settings, request, deadline)
+
+    monkeypatch.setattr(e2e.pipeline, "run", buggy)
+    world.replies = [model_output(), picks(), OUT_OF_SCOPE]
+    assert start(data, world, "--approve", "calls20") == 0
+    rows, summary = rows_of(data), summary_of(data)
+    assert (rows[1]["outcome"], rows[1]["status"], rows[1]["code"], rows[1]["picks"]) == (
+        "service_error",
+        500,
+        "INTERNAL_ERROR",
+        [],
+    )
+    assert summary["finished"] is True and summary["outcomes"]["internalError"] == 1
+
+
+def test_real_run_reads_everything_through_the_service_database_address(data, monkeypatch):
+    """본 실행은 작품 키도 서비스가 검색하는 주소로 읽는다. 다른 DB를 볼 수 있는 --docker는 받지 않는다(F-R001)."""
+    seen = []
+
+    class Recording(FakeDatabase):
+        def __init__(self, dsn):
+            super().__init__()
+            seen.append(dsn)
+
+    monkeypatch.setattr(e2e, "Reader", Recording)
+    monkeypatch.setenv("EVAL_PG_DSN", "postgresql://other-database")
+    world = World(monkeypatch, THREE)
+    assert e2e.main(command(data, "--approve", "calls20"), transport=world.transport) == 0
+    assert seen == [DSN]
+    with pytest.raises(SystemExit, match="--docker"):
+        e2e.main(["--data", str(data), "--run", "e2e-2", "--approve", "calls20", "--docker", "x"])
+
+
+def test_only_runs_the_named_questions_and_marks_the_run_partial(data, monkeypatch):
     world = World(monkeypatch, [model_output(), picks()])
     assert start(data, world, "--approve", "calls5", "--only", "q2") == 0
+    summary = summary_of(data)
     assert [row["qid"] for row in rows_of(data)] == ["q2"]
+    assert summary["scope"] == "partial" and summary["only"] == ["q2"] and summary["finished"] is True
+
+
+@pytest.mark.parametrize("only", ["q7", "q1,q7", "q1,q1", ","])
+def test_only_rejects_unknown_or_repeated_ids_before_any_request(data, monkeypatch, only):
+    """없는 번호를 조용히 빼면 일부만 돈 실행이 전체처럼 남는다(F-R007)."""
     world = World(monkeypatch, [])
-    with pytest.raises(SystemExit, match="실행할 문항이 없다"):
-        e2e.main(["--data", str(data), "--run", "e2e-2", "--dry-run", "--only", "q7"], database=FakeDatabase())
+    world.transport = httpx.MockTransport(never)
+    with pytest.raises(SystemExit, match="--only"):
+        start(data, world, "--approve", "calls5", "--only", only)
+    assert world.probes == [] and not (data / "out" / "e2e-1").exists()
 
 
-def test_other_questions_file_is_optional_and_ids_must_not_overlap(data, monkeypatch):
+def test_both_question_files_are_required_and_ids_must_not_overlap(data, monkeypatch):
     (data / "other_questions.csv").write_text(
         "qid,question,intent_label,expected_answer\nq1,겹치는 번호,데이터 밖,\n", encoding="utf-8"
     )
     with pytest.raises(SystemExit, match="같은 문항 번호"):
         start(data, World(monkeypatch, []), "--dry-run")
     (data / "other_questions.csv").unlink()
-    assert start(data, World(monkeypatch, []), "--dry-run") == 0
-    summary = summary_of(data)
-    assert summary["counts"]["그 밖 문항"] == 0 and set(summary["inputs"]) == {"questions"}
+    for mode in (("--dry-run",), ("--approve", "calls20")):
+        with pytest.raises(SystemExit, match="other_questions.csv"):
+            start(data, World(monkeypatch, []), *mode)
+    assert not (data / "out" / "e2e-1").exists()
 
 
 def test_run_name_and_existing_run_are_refused(data, monkeypatch):
@@ -485,3 +640,21 @@ def test_key_shaped_text_in_a_model_answer_is_masked_before_it_is_written(data, 
     start(data, world, "--approve", "calls5", "--only", "q1")
     text = (data / "out" / "e2e-1" / "results.jsonl").read_text(encoding="utf-8")
     assert KEY not in text and "[MASKED]" in text
+
+
+def test_unexpected_search_exception_is_a_database_failure_too(data, monkeypatch):
+    """검색 호출에서 난 그 밖의 예외(드라이버 오류 등)도 평가 환경의 문제로 센다."""
+    world = World(monkeypatch, [model_output(), picks(), model_output(), OUT_OF_SCOPE])
+    real = world.search
+
+    async def broken(settings, vector, spec, deadline):
+        if len(world.searches) == 1 and spec["relevance_limit"] != 1:
+            world.searches.append(spec)
+            raise OSError("드라이버 오류")
+        return await real(settings, vector, spec, deadline)
+
+    monkeypatch.setattr("app.search_v2.search_v2", broken)
+    assert start(data, world, "--approve", "calls20") == 1
+    rows, summary = rows_of(data), summary_of(data)
+    assert (rows[1]["status"], rows[1]["error"], rows[1]["dbFailure"]) == (500, "OSError", True)
+    assert summary["finished"] is False and summary["outcomes"]["dbFailure"] == 1
