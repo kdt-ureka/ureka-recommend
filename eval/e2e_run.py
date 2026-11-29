@@ -63,7 +63,7 @@ RUN_WIDE = frozenset({401, 403, 404})  # 키·권한·모델 이름의 문제. �
 KEY_MESSAGE = re.compile(
     r"api key (is )?(not valid|invalid|not found|missing|expired)|invalid api key|pass a valid api key", re.IGNORECASE
 )
-HEAD_STREAK = 3  # 처음 이만큼의 문항이 연달아 해석에서 거절되면 실행 전체의 문제로 보고 멈춘다
+HEAD_STREAK = 3  # 처음 이만큼의 문항이 연달아 해석에서 실패하면 실행 전체의 문제로 보고 멈춘다
 APPROVAL = re.compile(r"calls([1-9][0-9]{0,4})")
 SECRET = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -118,9 +118,6 @@ class Guard(httpx.AsyncBaseTransport):
     def __init__(self, cap: int, make: Callable[[], httpx.AsyncBaseTransport] = httpx.AsyncHTTPTransport):
         self.cap, self.make = cap, make
         self.sent = {"generate": 0, "embed": 0}
-        self.rejected = 0  # 거절됐지만 그 요청만의 문제일 수 있어 서비스에 넘긴 응답의 수
-        self.answered = 0  # 모델이 정상(200)으로 답한 수
-        self.last = ""  # 문항 안에서 마지막으로 받은 정상 응답 또는 거절: answered, rejected(문항마다 비운다)
 
     def total(self) -> int:
         return sum(self.sent.values())
@@ -142,13 +139,8 @@ class Guard(httpx.AsyncBaseTransport):
             status = response.status_code
             if status in RUN_WIDE or (status == 400 and about_key(response)):
                 raise Refused(status)
-            if status == 200:
-                self.answered += 1
-                self.last = "answered"
-            elif status not in RETRYABLE:
-                # 그 요청만의 문제일 수 있다(요청 내용 등). 서비스가 정한 결과(오류나 대체 추천)를 그대로 기록한다
-                self.rejected += 1
-                self.last = "rejected"
+            # 그 밖의 응답은 판단하지 않고 서비스에 넘긴다. 정상인지, 다시 보낼지, 오류로 끝낼지는 서비스 코드가 정하고
+            # 평가는 그 결과를 쓴다(이 도구가 응답을 따로 해석하면 서비스의 판단과 어긋나는 틈이 생긴다)
             return response
         finally:
             await inner.aclose()
@@ -157,7 +149,7 @@ class Guard(httpx.AsyncBaseTransport):
 def about_key(response: httpx.Response) -> bool:
     """400 응답이 키가 유효하지 않다는 내용인지. Gemini는 틀린 키에 401이 아니라 400을 주기도 한다.
 
-    본문의 모양이 달라 알아보지 못해도, 처음 문항들이 연달아 거절되면 실행이 멈춘다(HEAD_STREAK).
+    본문의 모양이 달라 알아보지 못해도, 처음 문항들이 연달아 해석에서 실패하면 실행이 멈춘다(HEAD_STREAK).
     """
     try:
         error = response.json()["error"]
@@ -483,10 +475,9 @@ async def run_all(
     전송 감시가 멈춘 문항(상한, 허용하지 않은 주소, 모델의 거절)은 결과에 쓰지 않는다(반쯤 돈 결과를 남기지 않는다).
     추천된 작품의 작품 키를 찾지 못하면 그 문항은 도구 오류다(응답은 남긴다). 정상적으로 0편인 것과 다르다.
     """
-    streak = 0  # 처음부터 연달아 해석 단계에서 거절된 문항 수
+    streak = 0  # 처음부터 연달아 해석 단계에서 실패한 문항 수
     for index, item in enumerate(items):
-        before, failures, answered = dict(guard.sent), watch.failures, guard.answered
-        guard.last = ""
+        before, failures = dict(guard.sent), watch.failures
         body = build_request(run, item["qid"], item["question"], item["otts"], datetime.now(UTC))
         try:
             row = await run_one(app, settings, body)
@@ -520,14 +511,14 @@ async def run_all(
                 }
             )
         )
-        # 이 문항에서 모델이 한 번도 정상으로 답하지 않았고 마지막 응답이 거절이면 "해석에서 거절"이다(해석이 성공해야
-        # 다음 요청이 나가므로, 정상 응답이 없으면 해석에서 끝난 것이다. 재시도가 끼어도 같다). 키나 모델 설정이 틀리면
-        # 모든 문항이 이렇게 끝난다. 본문으로 알아보지 못한 경우에도 요청을 계속 쓰지 않도록 처음 몇 문항에서 멈춘다
-        refused_at_interpret = guard.answered == answered and guard.last == "rejected"
-        if streak == index and refused_at_interpret:
+        # 서비스가 이 문항을 502로 끝냈고 임베딩을 보내지 않았으면 해석에서 실패한 것이다(해석이 성공해야 임베딩이
+        # 나간다). 모델이 요청을 거절했거나 읽을 수 없는 답을 준 경우다. 키나 모델 설정이 틀리면 모든 문항이 이렇게
+        # 끝나므로, 처음 몇 문항이 연달아 그러면 요청을 더 쓰지 않고 멈춘다. 판단은 서비스의 결과만 본다
+        failed_at_interpret = row["status"] == 502 and guard.sent["embed"] == before["embed"]
+        if streak == index and failed_at_interpret:
             streak += 1
             if streak >= min(HEAD_STREAK, len(items)):
-                return f"처음 {streak}문항이 연달아 해석 단계에서 거절됐다. 키·모델 이름·요청 형식을 확인한다"
+                return f"처음 {streak}문항이 연달아 해석 단계에서 실패했다. 키·모델 이름·요청 형식을 확인한다"
     return ""
 
 
@@ -670,11 +661,10 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
             "outcomes": outcomes,
             "stopped": stopped,
             # 끝까지 갔고, 도구 오류와 검색 DB 쪽 실패가 없을 때만 채점에 쓸 수 있는 실행이다
-            # 모델이 한 번도 정상으로 답하지 않은 실행은 문항이 모두 끝났어도 쓸 수 없다(키·모델 설정 문제의
-            # 마지막 방어)
-            "modelAnswers": guard.answered,
+            # 정상 응답으로 끝난 문항이 하나도 없는 실행은 문항이 모두 끝났어도 쓸 수 없다(키·모델 설정 문제의 마지막
+            # 방어). 정상 응답은 서비스가 모델의 답을 읽는 데 성공했다는 뜻이다
             "finished": not stopped
-            and guard.answered > 0
+            and outcomes["OK"] > 0
             and len(rows) == len(items)
             and not outcomes["tool_error"]
             and not outcomes["dbFailure"],
