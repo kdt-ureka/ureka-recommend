@@ -210,7 +210,8 @@ def test_condition_violations_and_unknowns_are_counted_separately(data):
     assert rows["q1"]["조건 위반 편수"] == "1" and rows["q1"]["조건 확인 불가 편수"] == "1"  # 영화 1편, DB에 없는 1편
     # q2는 조건이 없지만 DB에 없는 작품은 q2에서도 확인할 수 없다
     assert done["summary"]["조건 위반"] == 0.5 and done["summary"]["조건 확인 불가 편수"] == 2
-    assert {"지표": "조건 위반(편/질문)", "값": 0.5, "기준": "<= 0.05", "판정": "미달"} in done["limits"]
+    expected = {"지표": "조건 위반(편/질문)", "값": 0.5, "건수": "1/2", "기준": "<= 0.05", "판정": "미달"}
+    assert expected in done["limits"]
 
 
 def test_fallback_is_counted_and_its_fixed_reasons_are_left_out_of_tone(data):
@@ -434,6 +435,13 @@ def test_run_made_with_other_question_files_is_refused(data):
         [error("q1") | {"picks": ["movie:1", "movie:2", "movie:3"]}, *FULL[1:]],  # 오류로 끝난 줄에 작품이 남았다
         [rec("q1", ()) | {"outcome": "service_error", "status": 500}, *FULL[1:]],  # 오류인데 응답이 남았다
         [CLARIFY_WITH_WORKS, *FULL[1:]],  # 추천이 아닌 응답에 작품이 실렸다
+        [CLARIFY_WITH_WORKS | {"picks": []}, *FULL[1:]],  # 작품 목록은 비웠지만 응답 본문에 추천이 남았다
+        [rec("q1") | {"status": 500, "code": "INTERNAL_ERROR"}, *FULL[1:]],  # 정상이라면서 상태는 오류다(F-S002)
+        [rec("q1") | {"code": "INTERNAL_ERROR"}, *FULL[1:]],
+        [error("q1") | {"status": 200}, *FULL[1:]],  # 오류라면서 상태는 200이다
+        [error("q1") | {"code": None}, *FULL[1:]],
+        [error("q1") | {"status": "503"}, *FULL[1:]],
+        [other("q1", "rec", "TITLE_SEARCH", None), *FULL[1:]],  # 계약에 없는 응답 종류
         [rec("q1") | {"picks": ["movie:1", "movie:2"]}, *FULL[1:]],  # 응답의 추천 수와 작품 수가 다르다
         [*FULL[:2], other("o1", "other") | {"picks": ["movie:1"]}, *FULL[3:]],  # 안내로 끝난 줄에 작품이 있다
     ],
@@ -522,26 +530,50 @@ def test_unchecked_conditions_hold_the_violation_verdict(data):
     assert entry["판정"] == "판단 보류" and "6편" in entry["참고"]
 
 
+def limit_block(**counts):
+    """기준값 판정에 넣는 요약. 건수 [분자, 분모]만 판정에 쓰이고 표시값은 쓰이지 않는다."""
+    block = {key: 0.0 for _, key, _, _ in score.LIMITS} | {"제목 찾기 상위 3편 적중": "0/0", "제목 찾기 미지원 안내": 0}
+    block |= {"조건 확인 불가 편수": 0, "건수": {key: [0, 0] for _, key, _, _ in score.LIMITS} | counts}
+    return block
+
+
+def judged(block, name):
+    return next(item for item in score.against_limits(block) if item["지표"].startswith(name))["판정"]
+
+
 @pytest.mark.parametrize(
-    ("violations", "unknown", "expected"),
+    ("violations", "unknown", "questions", "expected"),
     [
-        (0.0, 0, "통과"),
-        (0.05, 0, "통과"),
-        (0.04, 1, "통과"),
-        (0.04, 2, "판단 보류"),
-        (0.06, 0, "미달"),
-        (0.06, 50, "미달"),
+        (0, 0, 100, "통과"),
+        (5, 0, 100, "통과"),
+        (4, 1, 100, "통과"),
+        (4, 2, 100, "판단 보류"),
+        (6, 0, 100, "미달"),
+        (6, 50, 100, "미달"),
+        (1, 2, 60, "통과"),  # 확인 불가가 모두 위반이어도 3/60 = 정확히 0.05다(반올림 값으로는 보류가 됐다, F-S005)
+        (1, 3, 60, "판단 보류"),
     ],
 )
-def test_violation_verdict_counts_unknowns_as_possible_violations(violations, unknown, expected):
-    """문항 100개: 확인된 위반만으로 넘으면 미달, 확인 불가가 모두 위반이어도 안 넘으면 통과, 그 사이는 보류다."""
-    block = {key: None for _, key, _, _ in score.LIMITS} | {
-        "제목 찾기 상위 3편 적중": "0/0",
-        "제목 찾기 미지원 안내": 0,
-    }
-    block |= {"조건 위반": violations, "조건 확인 불가 편수": unknown, "추천 문항": 100}
-    entry = next(item for item in score.against_limits(block) if item["지표"].startswith("조건 위반"))
-    assert entry["판정"] == expected
+def test_violation_verdict_counts_unknowns_as_possible_violations(violations, unknown, questions, expected):
+    """확인된 위반만으로 넘으면 미달, 확인 불가가 모두 위반이어도 안 넘으면 통과, 그 사이는 보류다."""
+    block = limit_block(**{"조건 위반": [violations, questions]}) | {"조건 확인 불가 편수": unknown}
+    assert judged(block, "조건 위반") == expected
+
+
+@pytest.mark.parametrize(
+    ("missed", "questions", "expected"),
+    [(6, 119, "미달"), (5, 100, "통과"), (6, 120, "통과"), (0, 0, "판정 없음")],  # 6/119 = 5.04%
+)
+def test_limits_are_judged_on_exact_counts_not_on_rounded_values(missed, questions, expected):
+    """판정은 건수로 한다. 표시값(소수 셋째 자리)은 5.04%를 0.050으로 보여 주지만 5% 기준은 넘었다(F-S005)."""
+    block = limit_block(**{"추천을 받지 못한 비율": [missed, questions]}) | {"추천을 받지 못한 비율": 0.05}
+    assert judged(block, "추천을 받지 못한") == expected
+
+
+@pytest.mark.parametrize(("right", "total", "expected"), [(9, 10, "통과"), (89, 100, "미달"), (179, 200, "미달")])
+def test_lower_limits_use_exact_counts_too(right, total, expected):
+    block = limit_block(**{"인물 질문 작품 일치율": [right, total]}) | {"인물 질문 작품 일치율": 0.9}
+    assert judged(block, "인물 질문") == expected
 
 
 def test_limit_on_blocked_recommendations_counts_errors_too(data):

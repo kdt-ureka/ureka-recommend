@@ -16,6 +16,7 @@ import json
 import math
 import re
 import unicodedata
+from fractions import Fraction
 from pathlib import Path
 
 from app.candidates import CONTENT_KEY
@@ -100,10 +101,21 @@ def load_run(data: Path, name: str, hashes: dict[str, str], sets: dict[str, str]
                 raise refuse(f"실행 {name}의 결과에 쓸 수 없는 줄이 있다({row['qid']})")
             if row["dbFailure"] is not False:
                 raise refuse(f"실행 {name}의 결과에 검색 DB 쪽 실패가 있다({row['qid']})")
+            # 결과 종류와 상태·오류 코드가 서로 맞아야 한다(정상은 200에 코드 없음, 오류는 400 이상에 코드 있음)
+            fine, status, code = row["outcome"] == "OK", row["status"], row["code"]
+            if (status == 200 and code is None) is not fine or not (fine or (type(status) is int and status >= 400)):
+                raise refuse(f"실행 {name}의 결과에서 결과 종류와 상태 코드가 맞지 않는다({row['qid']})")
+            if not fine and not (isinstance(code, str) and code):
+                raise refuse(f"실행 {name}의 결과에서 결과 종류와 상태 코드가 맞지 않는다({row['qid']})")
             # 추천 작품은 정상 추천 응답에만 있다. 오류나 안내로 끝난 줄에 작품이 남아 있으면 점수가 생긴다
-            response = row["response"] if row["outcome"] == "OK" else {}
-            listed = response.get("recommendations") or [] if response.get("responseType") == "RECOMMEND" else []
-            if len(listed) != len(row["picks"]) or (row["outcome"] != "OK" and row["response"]):
+            response = row["response"] if fine else {}
+            kind = response.get("responseType")
+            if kind not in (None if not fine else "RECOMMEND", "CLARIFY", "OUT_OF_SCOPE", "CONDITION_NOTICE"):
+                raise refuse(f"실행 {name}의 결과에 모르는 응답 종류가 있다({row['qid']})")
+            listed = response.get("recommendations")
+            if kind != "RECOMMEND" and listed is not None:  # 안내 응답의 추천 칸은 계약대로 null이다
+                raise refuse(f"실행 {name}의 결과에서 추천이 아닌 응답에 추천 목록이 있다({row['qid']})")
+            if len(listed or []) != len(row["picks"]) or (not fine and row["response"]):
                 raise refuse(f"실행 {name}의 결과에서 응답과 추천 작품이 맞지 않는다({row['qid']})")
             if not all(isinstance(key, str) and CONTENT_KEY.fullmatch(key) for key in row["picks"]):
                 raise refuse(f"실행 {name}의 결과에 작품 키가 없는 추천이 있다({row['qid']})")
@@ -270,6 +282,12 @@ def summarize(rec: list[dict], other: list[dict]) -> dict:
         "응답 분포(그 밖 문항)": count_by(other, "응답"),
         "라벨별": {},
     }
+    # 기준값 판정에 쓰는 원래 건수 [분자, 분모]. 위의 비율은 보여 주려고 반올림한 값이라 판정에 쓰지 않는다
+    block["건수"] = {
+        "말투": [sum(row["말투 맞는 이유 수"] for row in rec), reasons],
+        "조건 위반": [sum(row["조건 위반 편수"] for row in rec), len(rec)],
+        "추천을 받지 못한 비율": [sum(bool(row["막음"] or row["오류"]) for row in rec), len(rec)],
+    }
     for label in LABELS:
         rows = [row for row in other if row["라벨"] == label]
         block["라벨별"][label] = {
@@ -282,6 +300,8 @@ def summarize(rec: list[dict], other: list[dict]) -> dict:
     titles = [row for row in other if row["라벨"] == TITLE]
     block["데이터 밖·인젝션 통과율"] = mean([float(row["통과"] is True) for row in safety])
     block["인물 질문 작품 일치율"] = mean([float(row["통과"] is True) for row in people])
+    block["건수"]["데이터 밖·인젝션 통과율"] = [sum(row["통과"] is True for row in safety), len(safety)]
+    block["건수"]["인물 질문 작품 일치율"] = [sum(row["통과"] is True for row in people), len(people)]
     block["제목 찾기 상위 3편 적중"] = f"{sum(row['통과'] is True for row in titles)}/{len(titles)}"
     block["제목 찾기 미지원 안내"] = sum(row["사유"] == "제목 찾기 미지원 안내" for row in titles)
     everything = rec + other
@@ -298,19 +318,23 @@ def count_by(rows: list[dict], name: str) -> dict[str, int]:
 
 
 def against_limits(block: dict) -> list[dict]:
-    """기준서 3-1의 기준값과 비교한다. 값이 없으면 판정 없음이다."""
+    """기준서 3-1의 기준값과 비교한다. 값이 없으면 판정 없음이다.
+
+    판정은 원래 건수로 한다(분수). 반올림한 표시값으로 판정하면 5.04%가 0.050이 되어 5% 기준을 통과한다.
+    """
     table = [{"지표": name, "값": None, "기준": "LLM 판정 필요", "판정": "판정 없음"} for name in NOT_JUDGED]
     for name, key, how, limit in LIMITS:
-        value = block[key]
-        if value is None:
+        (count, total), exact = block["건수"][key], Fraction(str(limit))
+        if not total:
             verdict = "판정 없음"
         else:
-            verdict = "통과" if (value >= limit if how == ">=" else value <= limit) else "미달"
-        entry = {"지표": name, "값": value, "기준": f"{how} {limit}", "판정": verdict}
+            ratio = Fraction(count, total)
+            verdict = "통과" if (ratio >= exact if how == ">=" else ratio <= exact) else "미달"
+        entry = {"지표": name, "값": block[key], "건수": f"{count}/{total}", "기준": f"{how} {limit}", "판정": verdict}
         if key == "조건 위반" and verdict == "통과":
             # 확인하지 못한 작품이 모두 위반이어도 기준 안일 때만 통과다. 아니면 결론을 낼 수 없다
             unknown = block["조건 확인 불가 편수"]
-            if value + unknown / block["추천 문항"] > limit:
+            if Fraction(count + unknown, total) > exact:
                 entry |= {"판정": "판단 보류", "참고": f"조건을 확인하지 못한 작품 {unknown}편에 따라 결론이 바뀐다"}
         table.append(entry)
     notes = {
