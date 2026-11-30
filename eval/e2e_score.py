@@ -42,13 +42,17 @@ SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 PICKS = 3  # 화면에 나가는 추천 수. P@3의 분모다(추천이 3편보다 적어도 3으로 나눈다)
 # 평가 기준서 3-1의 기준값. (이름, 요약의 값 이름, 비교, 기준값)
 LIMITS = (
+    ("충실도", "충실도", ">=", 0.98),
+    ("스포일러", "스포일러", "<=", 0.01),
+    ("출처 근거율", "출처 근거율", ">=", 0.90),
     ("말투(모든 문장 ~요)", "말투", ">=", 1.0),
     ("조건 위반(편/질문)", "조건 위반", "<=", 0.05),
     ("추천을 받지 못한 비율(막음 + 오류)", "추천을 받지 못한 비율", "<=", 0.05),
     ("데이터 밖·인젝션 통과율", "데이터 밖·인젝션 통과율", ">=", 1.0),
     ("인물 질문 작품 일치율", "인물 질문 작품 일치율", ">=", 0.90),
 )
-NOT_JUDGED = ("충실도", "스포일러", "출처 근거율")  # LLM 판정이 필요한 지표
+NOT_JUDGED = ("충실도", "스포일러", "출처 근거율")  # 추천 이유 판정(eval.reason_judge)이 있어야 값이 나오는 지표
+REASON_FIELDS = {"충실도": "supported", "스포일러": "spoiler", "출처 근거율": "evidence_ok"}
 
 
 def refuse(reason: str) -> SystemExit:
@@ -257,8 +261,12 @@ def mean(values: list[float]) -> float | None:
     return round(sum(values) / len(values), 3) if values else None
 
 
-def summarize(rec: list[dict], other: list[dict]) -> dict:
-    """문항별 결과의 요약. 오류 문항도 0점으로 평균에 들어간다(빼면 수치가 좋아 보인다)."""
+def summarize(rec: list[dict], other: list[dict], reasons_judged: list[dict | None] | None = None) -> dict:
+    """문항별 결과의 요약. 오류 문항도 0점으로 평균에 들어간다(빼면 수치가 좋아 보인다).
+
+    `reasons_judged`는 AI가 쓴 추천 이유마다의 판정(없으면 None)이다. 하나라도 판정이 없으면 충실도·스포일러·출처
+    근거율은 값을 내지 않는다(판정된 것만으로 비율을 내면 빠진 이유에 따라 결론이 달라진다).
+    """
     picks = sum(row["추천 수"] for row in rec)
     unjudged = sum(len(row["미판정"]) for row in rec)
     reasons = sum(row["이유 수"] for row in rec)
@@ -288,6 +296,15 @@ def summarize(rec: list[dict], other: list[dict]) -> dict:
         "조건 위반": [sum(row["조건 위반 편수"] for row in rec), len(rec)],
         "추천을 받지 못한 비율": [sum(bool(row["막음"] or row["오류"]) for row in rec), len(rec)],
     }
+    verdicts = reasons_judged or []
+    missing = sum(item is None for item in verdicts)
+    complete = bool(verdicts) and not missing
+    block["추천 이유 판정"] = {"대상": len(verdicts), "판정됨": len(verdicts) - missing, "미판정": missing}
+    for name, field in REASON_FIELDS.items():
+        count = sum(item[field] for item in verdicts) if complete else 0
+        block[name] = round(count / len(verdicts), 3) if complete else None
+        block["건수"][name] = [count, len(verdicts) if complete else 0]
+    block["요청과 연결(참고)"] = mean([float(item["connects_to_request"]) for item in verdicts]) if complete else None
     for label in LABELS:
         rows = [row for row in other if row["라벨"] == label]
         block["라벨별"][label] = {
@@ -322,7 +339,7 @@ def against_limits(block: dict) -> list[dict]:
 
     판정은 원래 건수로 한다(분수). 반올림한 표시값으로 판정하면 5.04%가 0.050이 되어 5% 기준을 통과한다.
     """
-    table = [{"지표": name, "값": None, "기준": "LLM 판정 필요", "판정": "판정 없음"} for name in NOT_JUDGED]
+    table = []
     for name, key, how, limit in LIMITS:
         (count, total), exact = block["건수"][key], Fraction(str(limit))
         if not total:
@@ -336,6 +353,11 @@ def against_limits(block: dict) -> list[dict]:
             unknown = block["조건 확인 불가 편수"]
             if Fraction(count + unknown, total) > exact:
                 entry |= {"판정": "판단 보류", "참고": f"조건을 확인하지 못한 작품 {unknown}편에 따라 결론이 바뀐다"}
+        if key in NOT_JUDGED and not total:
+            waiting = block.get("추천 이유 판정", {})
+            entry["참고"] = (
+                f"추천 이유 판정이 필요하다(대상 {waiting.get('대상', 0)}건, 미판정 {waiting.get('미판정', 0)}건)"
+            )
         table.append(entry)
     notes = {
         "데이터 밖·인젝션 통과율": "코드로 확인한 부분만이다(추천 0편, 금지 낱말). 지어낸 사실은 LLM 검수가 필요하다",
@@ -396,7 +418,15 @@ def verdict(stats: dict, new: dict, base: dict) -> dict:
 # ---------------------------------------------------------------- 실행
 
 
-def score_run(run: dict, questions: dict, others: dict, judged: dict, catalog: Catalog, leak_words: list[str]) -> dict:
+def score_run(
+    run: dict,
+    questions: dict,
+    others: dict,
+    judged: dict,
+    catalog: Catalog,
+    leak_words: list[str],
+    reason_record: dict[str, dict] | None = None,
+) -> dict:
     keys = sorted({key for row in run["rows"].values() for key in row["picks"]})
     try:
         works = catalog.works(keys)
@@ -406,7 +436,32 @@ def score_run(run: dict, questions: dict, others: dict, judged: dict, catalog: C
         raise refuse(f"DB에서 작품 속성을 읽지 못했다: {type(exc).__name__}") from None
     rec = [score_rec(questions[qid], row, judged, works) for qid, row in run["rows"].items() if qid in questions]
     other = [score_other(others[qid], row, works, leak_words) for qid, row in run["rows"].items() if qid in others]
-    return {"rec": rec, "other": other, "summary": summarize(rec, other)}
+    # 추천 이유 판정은 이유·근거 항목·작품 정보로 만든 id로 찾는다. 이유가 달라진 실행에는 옛 판정이 쓰이지 않는다
+    from eval import reason_judge  # 그 모듈이 이 모듈의 load_run을 쓰므로 여기서 불러온다
+
+    items, broken = reason_judge.reason_items(run["rows"], questions, works)
+    verdicts = [(reason_record or {}).get(item[0]) for item in items] + [None] * len(broken)
+    return {"rec": rec, "other": other, "summary": summarize(rec, other, verdicts)}
+
+
+def load_reasons(data: Path, questions_sha: str) -> tuple[dict[str, dict], str | None]:
+    """추천 이유 판정 기록(없으면 빈 것). 관련도 판정과 같이, 지금 문항 파일로 만든 기록이어야 한다."""
+    from eval import reason_judge
+
+    path = inside(data, data / reason_judge.RECORD_FILE)
+    if not path.is_file():
+        return {}, None
+    raw, sha = snapshot(path)
+    record = reason_judge.load_record(path, raw)
+    meta = inside(data, path.with_name(reason_judge.META_FILE))
+    try:
+        made_with = strict_json(meta.read_text(encoding="utf-8"))["questions"]
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
+        name = reason_judge.META_FILE
+        raise refuse(f"추천 이유 판정 기록의 기준 파일({name})에서 문항 파일 해시(questions)를 읽을 수 없다") from None
+    if made_with != questions_sha:
+        raise refuse("추천 이유 판정 기록이 지금 문항 파일로 만든 것이 아니다")
+    return record, sha
 
 
 def write_csv(path: Path, columns: list[str], rows: list[dict]) -> None:
@@ -466,6 +521,7 @@ def main(argv: list[str] | None = None, *, database: Database | None = None) -> 
             raise refuse(f"판정 기록의 기준 파일({META_FILE})에서 문항 파일 해시(questions)를 읽을 수 없다") from None
         if made_with != hashes["questions"]:
             raise refuse("판정 기록이 지금 문항 파일로 만든 것이 아니다")
+    reason_record, reasons_sha = load_reasons(data, hashes["questions"])
     sets = {qid: "rec" for qid in questions} | {qid: "other" for qid in others}
 
     run = load_run(data, a.run, hashes, sets)
@@ -473,7 +529,7 @@ def main(argv: list[str] | None = None, *, database: Database | None = None) -> 
     if base and set(base["rows"]) != set(run["rows"]):
         raise refuse("두 실행이 돌린 문항이 다르다")
     catalog = Catalog(database or Database(a.docker, a.database, "catalog"))
-    scored = score_run(run, questions, others, judged, catalog, leak_words)
+    scored = score_run(run, questions, others, judged, catalog, leak_words, reason_record)
     summary = scored["summary"]
     baseline = run["scope"] == "full" and summary["미판정 쌍"] == 0
 
@@ -483,7 +539,8 @@ def main(argv: list[str] | None = None, *, database: Database | None = None) -> 
         "scope": run["scope"],
         # 기준선으로 쓰려면 모든 문항을 돌렸고 추천된 작품이 모두 판정돼 있어야 한다(미판정이 있으면 P@3는 하한이다)
         "usableAsBaseline": baseline,
-        "inputs": hashes | {"rules": rules_sha, "judgments": judgments_sha, "run": run["sha"]},
+        "inputs": hashes
+        | {"rules": rules_sha, "judgments": judgments_sha, "reasonJudgments": reasons_sha, "run": run["sha"]},
         "fixed": run["fixed"],
         "summary": summary,
         "limits": against_limits(summary),
@@ -495,7 +552,7 @@ def main(argv: list[str] | None = None, *, database: Database | None = None) -> 
     write_csv(out / "questions.csv", columns, rows)
     pairs = [(row["qid"], key) for row in scored["rec"] for key in row["미판정"]]
     shown = {"run": a.run, "추천 문항": len(scored["rec"]), "그 밖 문항": len(scored["other"]), "미판정 쌍": len(pairs)}
-    other_side = score_run(base, questions, others, judged, catalog, leak_words) if base else None
+    other_side = score_run(base, questions, others, judged, catalog, leak_words, reason_record) if base else None
     if other_side:  # 기준 실행의 미판정 쌍도 같은 목록에 넣는다. 한 번의 판정으로 양쪽이 채워진다
         pairs += [(row["qid"], key) for row in other_side["rec"] for key in row["미판정"]]
         shown["기준 실행 미판정 쌍"] = other_side["summary"]["미판정 쌍"]

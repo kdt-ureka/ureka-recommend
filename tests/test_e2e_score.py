@@ -68,8 +68,13 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def content_id(key):
+    """작품 키마다 정해지는 가짜 작품 ID(UUID 형식)."""
+    return f"00000000-0000-4000-8000-{int(key.split(':')[1]):012d}"
+
+
 def rec(qid, picks=("movie:1", "movie:2", "movie:3"), ai=True, reason=REASON, kind="rec", code=None):
-    items = [{"contentId": f"id-{key}", "reason": reason, "evidence": []} for key in picks]
+    items = [{"contentId": content_id(key), "reason": reason, "evidence": ["overview"]} for key in picks]
     response = {"responseType": "RECOMMEND", "recommendations": items, "notice": None, "messageCode": code}
     return row(qid, kind, response | {"aiGenerated": ai}, picks)
 
