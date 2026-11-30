@@ -29,6 +29,7 @@ from pathlib import Path
 import httpx
 
 from app.candidates import CONTENT_KEY
+from app.mapping import PROFILE
 from app.retrieval import GENRE_NAMES
 from app.search_v2 import RATING_RANK
 from eval.search_eval import (
@@ -90,6 +91,14 @@ SCHEMA = {
     },
     "required": ["judgments"],
 }
+# 서비스 검색 함수(content V19)가 쓰는 검색 문서만 붙이는 조건. 완료된 문서 가운데 서비스의 임베딩 설정(PROFILE)으로
+# 만든 활성·완료 임베딩이 있는 것이다. 다시 적재하면 옛 문서도 완료 상태로 남으므로(V6·V12) 이 조건이 없으면 한 작품이
+# 여러 줄이 된다(Codex F-RJ004). 값은 코드의 상수이고 따옴표가 없음을 시험이 확인한다
+CURRENT_DOCUMENT = f"""left join (rag.content_search_documents d
+  join rag.content_embeddings e on e.document_id = d.document_id and e.is_active and e.status = 'completed'
+    and e.embedding_model = '{PROFILE["model"]}' and e.document_format = '{PROFILE["document_format"]}'
+    and e.task_type = '{PROFILE["document_task"]}'
+) on d.content_id = c.content_id and d.generation_status = 'completed'"""
 # 작품마다 한 줄. 조건 확인과 판정자에게 보여 줄 작품 정보를 한 번에 읽는다
 WORKS = """
 select x.media_type || ':' || x.external_id, json_build_object(
@@ -135,9 +144,9 @@ from catalog.content_external_ids x
 join catalog.contents c on c.content_id = x.content_id
 left join catalog.movie_details m on m.content_id = c.content_id
 left join catalog.tv_series_details t on t.content_id = c.content_id
-left join rag.content_search_documents d on d.content_id = c.content_id
+CURRENT_DOCUMENT
 where x.source = 'tmdb' and x.media_type || ':' || x.external_id in ({keys});
-"""
+""".replace("CURRENT_DOCUMENT", CURRENT_DOCUMENT)
 
 Pair = tuple[str, str]
 
@@ -526,15 +535,31 @@ def scores(answer: object, asked: list[str]) -> dict[str, int]:
 class Gemini:
     """판정 모델 호출. 실제로 보내기 직전에 횟수를 세고, 승인한 횟수에 닿으면 보내지 않는다."""
 
-    def __init__(self, key: str, model: str, thinking: str, cap: int, transport=None, sleep=time.sleep):
+    def __init__(
+        self,
+        key: str,
+        model: str,
+        thinking: str,
+        cap: int,
+        transport=None,
+        sleep=time.sleep,
+        *,
+        schema: dict | None = None,
+        system: str | None = None,
+        max_output: int | None = None,
+    ):
+        """`schema`·`system`·`max_output`은 다른 판정(추천 이유)이 같은 호출부를 쓸 때 준다."""
         self.model, self.cap, self.sent, self.sleep = model, cap, 0, sleep
         self.tokens = {"input": 0, "output": 0, "unknown": 0}
+        self.system = system
         self.config = {
             "temperature": 0,
             "responseMimeType": "application/json",
-            "responseSchema": SCHEMA,
+            "responseSchema": schema or SCHEMA,
             "thinkingConfig": THINKING[thinking],
         }
+        if max_output:
+            self.config["maxOutputTokens"] = max_output
         self.client = httpx.Client(
             base_url="https://generativelanguage.googleapis.com",
             headers={"x-goog-api-key": key},
@@ -545,6 +570,8 @@ class Gemini:
     def ask(self, prompt: str) -> tuple[object, dict]:
         """(응답 JSON 또는 None, 호출 기록). 형식이 틀린 응답은 None이다(다시 보내지 않는다)."""
         body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": self.config}
+        if self.system:
+            body["systemInstruction"] = {"parts": [{"text": self.system}]}
         record = {"attempts": 0, "status": None, "inputTokens": None, "outputTokens": None}
         for attempt in range(1, ATTEMPTS + 1):
             if self.sent >= self.cap:
@@ -587,7 +614,7 @@ class Gemini:
 # ---------------------------------------------------------------- 판정 기록에 더하기
 
 
-def writable(path: Path) -> None:
+def writable(path: Path, columns: tuple[str, ...] = JUDGMENT_COLUMNS) -> None:
     """판정 기록에 더할 수 있는 상태인지. 모의 실행과 본 실행 모두 모델에 보내기 전에 본다.
 
     형식(열 네 개, 마지막 줄바꿈)과 실제 쓰기 권한을 본다. 파일이 없으면 그 폴더에 만들 수 있는지를 본다.
@@ -598,8 +625,8 @@ def writable(path: Path) -> None:
         return
     with open(path, encoding="utf-8-sig", newline="") as handle:
         header = next(csv.reader(handle), [])
-    if tuple(header) != JUDGMENT_COLUMNS:
-        raise SystemExit(f"판정 기록의 열이 {list(JUDGMENT_COLUMNS)}와 달라 더할 수 없다: {path.name}")
+    if tuple(header) != columns:
+        raise SystemExit(f"판정 기록의 열이 {list(columns)}와 달라 더할 수 없다: {path.name}")
     if path.read_bytes()[-1:] != b"\n":
         raise SystemExit(f"판정 기록이 줄바꿈으로 끝나지 않아 더할 수 없다: {path.name}")
     try:  # 쓰기로 열어 본다(아무것도 쓰지 않는다)
@@ -608,7 +635,7 @@ def writable(path: Path) -> None:
         raise SystemExit(f"판정 기록에 쓸 권한이 없어 더할 수 없다: {path.name}") from None
 
 
-def append(path: Path, rows: list[tuple[str, str, int, str]]) -> None:
+def append(path: Path, rows: list[tuple], columns: tuple[str, ...] = JUDGMENT_COLUMNS) -> None:
     """판정 기록 끝에 한 번에 더한다. 있는 줄은 건드리지 않는다. 파일이 없으면 열 이름부터 쓴다.
 
     묶음 전체를 한 번의 쓰기로 넣는다. 다 쓰지 못했거나 쓰는 중에 오류·Ctrl+C로 멈추면 쓰기 전 상태로 되돌린다:
@@ -618,12 +645,12 @@ def append(path: Path, rows: list[tuple[str, str, int, str]]) -> None:
     """
     if not rows:
         return
-    writable(path)
+    writable(path, columns)
     fresh = not path.exists()
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer, lineterminator="\n")
     if fresh:
-        writer.writerow(JUDGMENT_COLUMNS)
+        writer.writerow(columns)
     writer.writerows(rows)
     payload = buffer.getvalue().encode("utf-8")
     descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)

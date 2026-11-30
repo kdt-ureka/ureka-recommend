@@ -22,15 +22,45 @@ REASON = "잔잔한 분위기가 잘 맞아요. 가족과 보기 좋아요."
 FILM = MOVIE | {"title": "꿈의 설계자", "people": ["봉준호", "송강호"]}
 
 
-class FakeDatabase:
-    """작품 속성 조회. 기본은 영화이고 `changes`에 작품별로 바꿀 속성을 준다. `missing`의 작품은 DB에 없다."""
+CARD = {
+    "media_type": "movie",
+    "tv_kind": None,
+    "title": "꿈의 설계자",
+    "year": 2020,
+    "genres": ["Drama"],
+    "overview": "가" * 300,
+    "tags": ["잔잔한"],
+    "situations": ["혼자 볼 때"],
+    "runtime_minutes": 110,
+    "seasons": None,
+    "episodes": None,
+    "rating": "15",
+    "otts": ["Netflix"],
+    "cast": ["배우1", "배우2", "배우3", "배우4"],
+    "crew": "감독1",
+}
 
-    def __init__(self, changes=None, missing=()):
-        self.changes, self.missing = changes or {}, set(missing)
+
+class FakeDatabase:
+    """작품 속성 조회. 기본은 영화이고 `changes`에 작품별로 바꿀 속성을 준다. `missing`의 작품은 DB에 없다.
+
+    추천 이유 판정의 작품 정보 조회(작품 ID로 찾는다)에는 `CARD`에 `cards`의 작품별 값을 덮어 돌려준다.
+    """
+
+    def __init__(self, changes=None, missing=(), cards=None):
+        self.changes, self.missing, self.cards = changes or {}, set(missing), cards or {}
 
     def rows(self, statement):
-        keys = [part.strip().strip("'") for part in statement.rsplit("in (", 1)[1].split(")")[0].split(",")]
-        return [[k, json.dumps(work(**(FILM | self.changes.get(k, {}))))] for k in keys if k not in self.missing]
+        listed = [part.strip().strip("'") for part in statement.rsplit("in (", 1)[1].split(")")[0].split(",")]
+        if "c.content_id in (" in statement:
+            rows = []
+            for value in listed:
+                key = f"movie:{int(value[-12:])}"  # content_id()의 반대
+                if key not in self.missing:
+                    body = CARD | {"content_id": value, "content_key": key} | self.cards.get(key, {})
+                    rows.append([value, json.dumps(body, ensure_ascii=False)])
+            return rows
+        return [[k, json.dumps(work(**(FILM | self.changes.get(k, {}))))] for k in listed if k not in self.missing]
 
 
 def question(qid, gold="movie:1|movie:2|movie:3", hard=None):
@@ -68,8 +98,13 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def content_id(key):
+    """작품 키마다 정해지는 가짜 작품 ID(UUID 형식)."""
+    return f"00000000-0000-4000-8000-{int(key.split(':')[1]):012d}"
+
+
 def rec(qid, picks=("movie:1", "movie:2", "movie:3"), ai=True, reason=REASON, kind="rec", code=None):
-    items = [{"contentId": f"id-{key}", "reason": reason, "evidence": []} for key in picks]
+    items = [{"contentId": content_id(key), "reason": reason, "evidence": ["overview"]} for key in picks]
     response = {"responseType": "RECOMMEND", "recommendations": items, "notice": None, "messageCode": code}
     return row(qid, kind, response | {"aiGenerated": ai}, picks)
 
