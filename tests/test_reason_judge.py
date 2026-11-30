@@ -266,6 +266,19 @@ def test_work_whose_key_differs_from_the_run_or_fails_the_service_check_is_not_j
     }
 
 
+def test_both_queries_join_only_the_document_the_service_searches():
+    """다시 적재해 옛 문서가 완료 상태로 남아도 한 작품이 한 줄이 되게, 서비스 설정의 활성·완료 임베딩이 붙은 문서만
+    붙인다(Codex F-RJ004). 조인의 실제 동작은 가짜 DB로 볼 수 없어 인계 문서의 임시 PostgreSQL 확인으로 대신한다."""
+    judge = importlib.import_module("eval.judge")
+    profile = importlib.import_module("app.mapping").PROFILE
+    clause = judge.CURRENT_DOCUMENT
+    for value in (profile["model"], profile["document_format"], profile["document_task"]):
+        assert f"'{value}'" in clause and "'" not in value
+    assert "e.is_active and e.status = 'completed'" in clause and "d.generation_status = 'completed'" in clause
+    for query in (judge.WORKS, reasons.CARDS):
+        assert clause in query and query.count("rag.content_search_documents") == 1
+
+
 def test_record_made_with_other_questions_or_another_rubric_is_not_extended(data):
     start(data, "--approve", "calls6")
     (data / "reason_rubric.json").write_text(json.dumps(RUBRIC | {"system": "다른 지시"}), encoding="utf-8")

@@ -29,6 +29,7 @@ from pathlib import Path
 import httpx
 
 from app.candidates import CONTENT_KEY
+from app.mapping import PROFILE
 from app.retrieval import GENRE_NAMES
 from app.search_v2 import RATING_RANK
 from eval.search_eval import (
@@ -90,6 +91,14 @@ SCHEMA = {
     },
     "required": ["judgments"],
 }
+# 서비스 검색 함수(content V19)가 쓰는 검색 문서만 붙이는 조건. 완료된 문서 가운데 서비스의 임베딩 설정(PROFILE)으로
+# 만든 활성·완료 임베딩이 있는 것이다. 다시 적재하면 옛 문서도 완료 상태로 남으므로(V6·V12) 이 조건이 없으면 한 작품이
+# 여러 줄이 된다(Codex F-RJ004). 값은 코드의 상수이고 따옴표가 없음을 시험이 확인한다
+CURRENT_DOCUMENT = f"""left join (rag.content_search_documents d
+  join rag.content_embeddings e on e.document_id = d.document_id and e.is_active and e.status = 'completed'
+    and e.embedding_model = '{PROFILE["model"]}' and e.document_format = '{PROFILE["document_format"]}'
+    and e.task_type = '{PROFILE["document_task"]}'
+) on d.content_id = c.content_id and d.generation_status = 'completed'"""
 # 작품마다 한 줄. 조건 확인과 판정자에게 보여 줄 작품 정보를 한 번에 읽는다
 WORKS = """
 select x.media_type || ':' || x.external_id, json_build_object(
@@ -135,9 +144,9 @@ from catalog.content_external_ids x
 join catalog.contents c on c.content_id = x.content_id
 left join catalog.movie_details m on m.content_id = c.content_id
 left join catalog.tv_series_details t on t.content_id = c.content_id
-left join rag.content_search_documents d on d.content_id = c.content_id
+CURRENT_DOCUMENT
 where x.source = 'tmdb' and x.media_type || ':' || x.external_id in ({keys});
-"""
+""".replace("CURRENT_DOCUMENT", CURRENT_DOCUMENT)
 
 Pair = tuple[str, str]
 

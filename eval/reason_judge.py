@@ -28,6 +28,7 @@ from eval.e2e_run import OTHER_FILE, load_other
 from eval.e2e_score import load_run, recommended, refuse
 from eval.judge import (
     APPROVAL,
+    CURRENT_DOCUMENT,
     KEY_ENV,
     PLACEHOLDER,
     CapReached,
@@ -77,7 +78,8 @@ SCHEMA = {
 }
 # 판정자에게 보여 줄 작품 정보. 서비스의 검색 함수(content V19 `rag.search_contents_v2`)가 후보마다 돌려주는 칸을
 # 같은 규칙으로 읽는다: 제목·연도·장르 이름·TV 종류·줄거리·태그·추천 상황·러닝타임·시즌·회차·등급·OTT 이름·출연(전부,
-# 출연 순서)·감독(영화)이나 제작자(TV) 한 명. 서비스는 이것으로 후보 카드를 만들어 생성 모델에 보여 준다(Codex F-RJ001)
+# 출연 순서)·감독(영화)이나 제작자(TV) 한 명. 서비스는 이것으로 후보 카드를 만들어 생성 모델에 보여 준다(Codex F-RJ001).
+# 검색 문서는 서비스가 쓰는 것만 붙인다(`judge.CURRENT_DOCUMENT`, Codex F-RJ004)
 CARDS = """
 select c.content_id::text, jsonb_build_object(
   'content_id', c.content_id::text,
@@ -127,9 +129,9 @@ cross join lateral (
   select coalesce(array_agg(cg.genre_id order by cg.genre_id), '{}'::integer[]) as genre_ids
   from catalog.content_genres cg where cg.content_id = c.content_id
 ) g
-left join rag.content_search_documents d on d.content_id = c.content_id and d.generation_status = 'completed'
+CURRENT_DOCUMENT
 where c.content_id in ({ids});
-"""
+""".replace("CURRENT_DOCUMENT", CURRENT_DOCUMENT)
 
 
 def load_rubric(path: Path) -> tuple[dict, str]:
