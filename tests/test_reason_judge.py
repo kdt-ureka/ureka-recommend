@@ -131,7 +131,21 @@ def test_prompt_carries_question_card_reason_and_evidence(data):
     assert "[요청] q1 잔잔한 영화" in text and f"[이유] {helpers.REASON}" in text and "[근거] overview" in text
     # 작품 정보는 서비스의 후보 카드 형식이다. 칸의 위치는 비워 보여 준다
     assert "- content_key: movie:1 | slot: -" in text and "줄거리: " + "가" * 250 + "\n" in text
-    assert "출연: 배우" in text and "근거 가능: " in text
+    # 서비스의 후보 카드와 같은 값이다: 검색 함수가 주는 장르 이름·OTT 이름, 출연 앞의 3명과 감독(Codex F-RJ001)
+    assert "영화 | 제목: 꿈의 설계자 (2020) | 장르: Drama | 110분 | 등급: 15 | OTT: Netflix" in text
+    assert "출연: 배우1, 배우2, 배우3 / 감독: 감독1\n" in text and "배우4" not in text
+    assert "근거 가능: overview, tags, situations, genres, runtime, cast" in text
+
+
+def test_card_of_a_tv_series_names_its_kind_and_creator(data):
+    write_run(data, name="e2e-2", rows=[rec("q1", picks=("tv:1", "movie:2", "movie:3")), *FULL[1:]])
+    tv = {"content_key": "tv:1", "media_type": "tv", "tv_kind": "series", "runtime_minutes": None, "crew": "작가1"}
+    database = FakeDatabase(cards={"movie:1": tv | {"seasons": 2, "episodes": 16}})  # 가짜 ID는 번호만 본다
+    model = Model()
+    start(data, "--approve", "calls6", model=model, database=database, e2e="e2e-2")
+    text = model.requests[0]["contents"][0]["parts"][0]["text"]
+    assert "드라마 | 제목: 꿈의 설계자 (2020) | 장르: Drama | 2시즌 16화" in text and "/ 제작: 작가1\n" in text
+    assert "근거 가능: overview, tags, situations, genres, cast" in text  # TV는 러닝타임을 근거로 쓰지 않는다
 
 
 def test_reason_without_evidence_is_shown_as_none(data):
@@ -186,13 +200,15 @@ def test_changed_reason_is_a_new_judgment(data):
     )
 
 
-def test_missing_evidence_verdict_counts_as_true_and_malformed_answers_are_not_recorded(data):
+def test_missing_or_malformed_verdicts_are_not_recorded(data):
+    """evidence_ok가 빠진 응답도 판정하지 않은 것으로 남긴다(평가 v4는 참으로 봤다. Codex F-RJ002)."""
+    assert "evidence_ok" in reasons.SCHEMA["required"]
     partial = {"supported": True, "spoiler": False, "connects_to_request": True}  # evidence_ok가 없다
     wrong = GOOD | {"supported": "yes"}
     model = Model(partial, wrong, {"spoiler": False}, httpx.Response(200, text="JSON이 아니다"))
     assert start(data, "--approve", "calls6", model=model) == 1
     rows, done = record_of(data), summary_of(data)
-    assert len(rows) == 3 and rows[0]["evidence_ok"] == "true" and done["left"] == 3 and done["stopped"] == ""
+    assert len(rows) == 2 and done["left"] == 4 and done["stopped"] == ""
 
 
 def test_cap_is_checked_before_sending_and_stops_the_run_when_reached(data):
@@ -235,6 +251,19 @@ def test_work_missing_from_the_database_is_reported_and_not_judged(data):
         {"qid": "q1", "content_key": "movie:2", "reason": "KeyError"},
         {"qid": "q2", "content_key": "movie:2", "reason": "KeyError"},
     ]
+
+
+def test_work_whose_key_differs_from_the_run_or_fails_the_service_check_is_not_judged(data):
+    """DB의 작품 키가 실행 결과와 다르거나, 서비스가 받지 않는 값(러닝타임 0분)이면 판정하지 않고 알린다."""
+    cards = {"movie:1": {"content_key": "movie:99"}, "movie:3": {"runtime_minutes": 0}}
+    model = Model()
+    assert start(data, "--approve", "calls6", model=model, database=FakeDatabase(cards=cards)) == 1
+    done = summary_of(data)
+    assert len(model.requests) == 2 and done["counts"]["작품 정보를 만들지 못함"] == 4
+    assert {(item["content_key"], item["reason"]) for item in done["broken"]} == {
+        ("movie:1", "ValueError"),
+        ("movie:3", "ValidationError"),
+    }
 
 
 def test_record_made_with_other_questions_or_another_rubric_is_not_extended(data):
@@ -302,6 +331,26 @@ def test_score_gives_no_value_while_any_reason_is_unjudged(data):
     done = scored(data)
     assert done["summary"]["추천 이유 판정"] == {"대상": 6, "판정됨": 5, "미판정": 1}
     assert done["summary"]["충실도"] is None and judged(done, "스포일러")["판정"] == "판정 없음"
+
+
+def test_score_lists_which_reasons_are_unjudged_and_why(data):
+    """세 지표가 빈 까닭을 찾을 수 있게 빠진 이유마다 문항·작품·판정 id·까닭을 남긴다(Codex F-RJ003)."""
+    start(data, "--approve", "calls6", model=Model(GOOD, {"spoiler": False}))
+    database = FakeDatabase(missing=["movie:3"])
+    assert score.main(["--data", str(data), "--run", "e2e-1", "--name", "s1"], database=database) == 0
+    with open(data / "out" / "s1" / "unjudged_reasons.csv", encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    judged_ids = {row["id"] for row in record_of(data)}
+    assert [(row["run"], row["qid"], row["content_key"], row["why"]) for row in rows] == [
+        ("e2e-1", "q1", "movie:2", "판정 없음"),
+        ("e2e-1", "q1", "movie:3", "작품 정보를 만들지 못함(KeyError)"),
+        ("e2e-1", "q2", "movie:3", "작품 정보를 만들지 못함(KeyError)"),
+    ]
+    assert len(rows[0]["id"]) == 24 and rows[0]["id"] not in judged_ids
+    assert [row["id"] for row in rows[1:]] == ["", ""]
+    assert helpers.REASON not in (data / "out" / "s1" / "unjudged_reasons.csv").read_text(encoding="utf-8")
+    done = json.loads((data / "out" / "s1" / "score.json").read_text(encoding="utf-8"))
+    assert done["summary"]["추천 이유 판정"] == {"대상": 6, "판정됨": 3, "미판정": 3}
 
 
 def test_score_passes_when_every_reason_is_fine(data):

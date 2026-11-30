@@ -16,12 +16,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import ValidationError
 
-from app.candidates import CONTROL, Candidate
+from app.candidates import Candidate
 from app.generate import card
 from eval.e2e_run import OTHER_FILE, load_other
 from eval.e2e_score import load_run, recommended, refuse
@@ -30,13 +31,11 @@ from eval.judge import (
     KEY_ENV,
     PLACEHOLDER,
     CapReached,
-    Catalog,
     Gemini,
     Refused,
     append,
     check_standard,
     lock,
-    packet,
     standard,
     writable,
 )
@@ -62,7 +61,7 @@ VERDICTS = ("supported", "spoiler", "connects_to_request", "evidence_ok")
 PLACEHOLDERS = frozenset({"question", "card", "reason", "evidence"})
 MAX_OUTPUT = 250  # 평가 v4의 이유 검수와 같은 출력 상한
 BATCH = 10  # 이만큼 판정할 때마다 기록에 더한다
-RATINGS = ("ALL", "12", "15", "19")
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 SCHEMA = {
     "type": "OBJECT",
     "properties": {
@@ -72,8 +71,65 @@ SCHEMA = {
         "connects_to_request": {"type": "BOOLEAN"},
         "evidence_ok": {"type": "BOOLEAN"},
     },
-    "required": ["supported", "spoiler", "connects_to_request"],
+    # 평가 v4는 evidence_ok를 요구하지 않고 빠지면 참으로 봤다. 여기서는 출처 근거율을 실제로 재야 하므로
+    # 반드시 받고, 빠진 응답은 판정하지 않은 것으로 남긴다(Codex F-RJ002)
+    "required": ["supported", "spoiler", "connects_to_request", "evidence_ok"],
 }
+# 판정자에게 보여 줄 작품 정보. 서비스의 검색 함수(content V19 `rag.search_contents_v2`)가 후보마다 돌려주는 칸을
+# 같은 규칙으로 읽는다: 제목·연도·장르 이름·TV 종류·줄거리·태그·추천 상황·러닝타임·시즌·회차·등급·OTT 이름·출연(전부,
+# 출연 순서)·감독(영화)이나 제작자(TV) 한 명. 서비스는 이것으로 후보 카드를 만들어 생성 모델에 보여 준다(Codex F-RJ001)
+CARDS = """
+select c.content_id::text, jsonb_build_object(
+  'content_id', c.content_id::text,
+  'content_key', (select x.media_type || ':' || x.external_id::text from catalog.content_external_ids x
+                  where x.content_id = c.content_id and x.source = 'tmdb'),
+  'media_type', c.media_type,
+  'tv_kind', case
+      when c.media_type <> 'tv' then null
+      when coalesce(t.tv_type in ('Reality', 'Talk Show'), false) or c.content_type = 'VARIETY'
+           or g.genre_ids && array[10764, 10767] then 'variety'
+      when coalesce(t.tv_type in ('Documentary', 'News'), false) or c.content_type in ('FACTUAL', 'ANIMATION')
+           or g.genre_ids && array[99, 10763, 16] then 'other'
+      else 'series' end,
+  'title', c.title,
+  'year', coalesce(extract(year from c.initial_release_date)::integer, c.release_year),
+  'genres', to_jsonb(array(select gn.name from catalog.genres gn
+                           where gn.genre_id = any (g.genre_ids) order by gn.genre_id)),
+  'overview', c.overview,
+  'tags', to_jsonb(d.tags),
+  'situations', to_jsonb(d.situations),
+  'runtime_minutes', m.runtime_minutes,
+  'seasons', t.number_of_seasons,
+  'episodes', t.number_of_episodes,
+  'rating', case c.media_type when 'movie' then m.certification_kr_normalized else t.certification_normalized end,
+  'otts', to_jsonb(array(
+      select p.name from catalog.content_ott_availability a
+      join catalog.ott_providers p on p.ott_provider_id = a.ott_provider_id
+      where a.content_id = c.content_id and a.is_available and p.is_active
+        and a.region = 'KR' and a.offer_type = 'flatrate'
+      order by p.name, p.ott_provider_id)),
+  'cast', to_jsonb(array(
+      select coalesce(pe.name, pe.original_name) from catalog.content_credits cr
+      join catalog.people pe on pe.person_id = cr.person_id
+      where cr.content_id = c.content_id and cr.role = 'cast'
+      order by cr.billing_order, cr.person_id)),
+  'crew', (
+      select coalesce(pe.name, pe.original_name) from catalog.content_credits cr
+      join catalog.people pe on pe.person_id = cr.person_id
+      where cr.content_id = c.content_id
+        and cr.role = case c.media_type when 'movie' then 'director' else 'creator' end
+      order by cr.person_id limit 1)
+)::text
+from catalog.contents c
+left join catalog.movie_details m on m.content_id = c.content_id
+left join catalog.tv_series_details t on t.content_id = c.content_id
+cross join lateral (
+  select coalesce(array_agg(cg.genre_id order by cg.genre_id), '{}'::integer[]) as genre_ids
+  from catalog.content_genres cg where cg.content_id = c.content_id
+) g
+left join rag.content_search_documents d on d.content_id = c.content_id and d.generation_status = 'completed'
+where c.content_id in ({ids});
+"""
 
 
 def load_rubric(path: Path) -> tuple[dict, str]:
@@ -93,41 +149,31 @@ def load_rubric(path: Path) -> tuple[dict, str]:
     return rubric, sha
 
 
-def work_card(content_id: str, key: str, raw: dict) -> str:
-    """판정자에게 보여 줄 작품 정보. 서비스가 생성 모델에 보여 주는 후보 카드와 같은 형식·같은 길이 제한이다.
+def load_cards(db, content_ids: list[str]) -> dict[str, dict]:
+    """작품 ID → 검색 함수와 같은 규칙으로 읽은 후보 칸. DB에 없는 작품은 결과에 없다."""
+    ids = sorted(set(content_ids))
+    if not ids:
+        return {}
+    if not all(UUID.fullmatch(value) for value in ids):
+        raise ValueError("작품 ID 형식이 아니다")
+    # 조회문에 중괄호('{}')가 있어 format이 아니라 자리 표시만 바꾼다
+    rows = db.rows(CARDS.replace("{ids}", ", ".join(f"'{value}'" for value in ids)))
+    if len({row[0] for row in rows}) != len(rows):
+        raise SystemExit("한 작품의 작품 정보가 두 줄 이상이라 시작하지 않는다(검색 문서가 겹친다)")
+    return {row[0]: json.loads(row[1]) for row in rows}
 
-    실행 결과에는 생성 모델이 본 카드가 남지 않는다. 그래서 DB에서 작품 속성을 다시 읽어 서비스의 카드 함수
-    (`app.generate.card`)로 만든다. 줄거리·태그·추천 상황·출연의 내용과 길이 제한은 같다. 다른 점은 장르 이름의
-    표기(여기서는 한글), 제작자·감독 칸(여기서는 없음), TV 종류(여기서는 "TV")다.
+
+def work_card(key: str, raw: dict) -> str:
+    """판정자에게 보여 줄 작품 정보. 서비스가 생성 모델에 보여 주는 후보 카드와 같은 값·같은 형식이다.
+
+    실행 결과에는 생성 모델이 본 카드가 남지 않는다. 그래서 검색 함수와 같은 규칙으로 DB에서 다시 읽고
+    서비스처럼 검사(`Candidate`)한 뒤 출연을 앞의 3명으로 줄여(`app.search_v2`와 같음) 서비스의 카드 함수로
+    그린다. 칸의 위치(관련도·유명작)는 판정과 무관해 평가 v4처럼 비워 보여 준다.
     """
-    info = packet(key, raw)
-
-    def words(field: str) -> list[str]:
-        return [part for part in (CONTROL.sub(" ", item).strip() for item in info[field].split(", ")) if part]
-
-    def positive(value: object) -> int | None:
-        return value if type(value) is int and value > 0 else None
-
-    candidate = Candidate(
-        content_id=content_id,
-        content_key=key,
-        slot="relevance",
-        media_type=info["media_type"],
-        title=CONTROL.sub(" ", info["title"]).strip() or key,
-        year=int(info["release_date"][:4]) if info["release_date"][:4].isdigit() else None,
-        genres=words("genres"),
-        overview=info["overview"] or None,
-        tags=words("tags"),
-        situations=words("situations"),
-        runtime_minutes=positive(info["runtime"]),
-        seasons=positive(info["seasons"]),
-        episodes=positive(info["episodes"]),
-        rating=info["certification"] if info["certification"] in RATINGS else None,
-        otts=sorted(raw["otts"]),
-        cast=words("major_cast_names"),
-        score=0.0,
-    )
-    # 칸의 위치(관련도·유명작)는 판정과 무관하다. 평가 v4처럼 비워 보여 준다
+    if raw.get("content_key") != key:
+        raise ValueError("실행 결과의 작품 키와 DB의 작품 키가 다르다")
+    candidate = Candidate(**raw, slot="relevance", score=0.0)
+    candidate = candidate.model_copy(update={"cast": candidate.cast[:3]})
     return card(candidate).replace(" | slot: relevance\n", " | slot: -\n", 1)
 
 
@@ -137,10 +183,21 @@ def identity(qid: str, key: str, reason: str, evidence: list[str], shown: str) -
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
 
 
-def reason_items(rows: dict[str, dict], questions: dict[str, dict], works: dict[str, dict]) -> tuple[list, list]:
+def reason_ids(rows: dict[str, dict], questions: dict[str, dict]) -> list[str]:
+    """판정 대상 추천의 작품 ID(작품 정보를 읽을 목록)."""
+    return [
+        entry["contentId"]
+        for qid, row in rows.items()
+        if qid in questions and recommended(row) and row["response"]["aiGenerated"]
+        for entry in row["response"]["recommendations"]
+    ]
+
+
+def reason_items(rows: dict[str, dict], questions: dict[str, dict], cards: dict[str, dict]) -> tuple[list, list]:
     """판정할 추천 이유와, 작품 정보를 만들 수 없어 판정하지 못하는 것.
 
     추천 문항에서 AI가 쓴 추천만 본다. 판정할 것은 (id, qid, 작품 키, 추천 이유, 근거 항목, 작품 카드)다.
+    `cards`는 작품 ID → `load_cards`가 읽은 칸이다.
     """
     items, broken = [], []
     for qid, row in rows.items():
@@ -149,7 +206,7 @@ def reason_items(rows: dict[str, dict], questions: dict[str, dict], works: dict[
         for key, entry in zip(row["picks"], row["response"]["recommendations"], strict=True):
             reason, evidence = entry["reason"], list(entry.get("evidence") or [])
             try:
-                shown = work_card(entry["contentId"], key, works[key])
+                shown = work_card(key, cards[entry["contentId"]])
             except (KeyError, ValueError, TypeError, ValidationError) as exc:
                 broken.append({"qid": qid, "content_key": key, "reason": type(exc).__name__})
                 continue
@@ -164,17 +221,31 @@ def build_prompt(rubric: dict, question: str, item: tuple) -> str:
 
 
 def verdict(answer: object) -> tuple | None:
-    """응답에서 판정 네 개와 메모를 꺼낸다. 형식이 틀리면 None이다(기록하지 않는다).
+    """응답에서 판정 네 개와 메모를 꺼낸다. 형식이 틀리거나 판정이 하나라도 빠지면 None이다(기록하지 않는다).
 
-    evidence_ok가 빠지면 참으로 본다(평가 v4의 기본값과 같음).
+    평가 v4는 evidence_ok가 빠지면 참으로 봤다. 여기서는 판정하지 않은 것으로 남긴다(SCHEMA의 설명 참고).
     """
     if not isinstance(answer, dict):
         return None
-    values = [answer.get(name, True) if name == "evidence_ok" else answer.get(name) for name in VERDICTS]
+    values = [answer.get(name) for name in VERDICTS]
     note = answer.get("unsupported_part", "")
     if not all(type(value) is bool for value in values) or not isinstance(note, str):
         return None
     return (*(str(value).lower() for value in values), " ".join(note.split())[:300])
+
+
+def missing_reasons(items: list[tuple], broken: list[dict], record: dict[str, dict]) -> list[dict]:
+    """판정이 없는 추천 이유의 목록. 문항 번호·작품 키·판정 id(작품 정보를 만들지 못했으면 빈 값)·까닭."""
+    rows = [
+        {"qid": item[1], "content_key": item[2], "id": item[0], "why": "판정 없음"}
+        for item in items
+        if item[0] not in record
+    ]
+    rows += [
+        {"qid": b["qid"], "content_key": b["content_key"], "id": "", "why": f"작품 정보를 만들지 못함({b['reason']})"}
+        for b in broken
+    ]
+    return rows
 
 
 def load_record(path: Path, raw: bytes | None = None) -> dict[str, dict]:
@@ -294,14 +365,13 @@ def run(a, data: Path, out: Path, record: Path, meta: Path, paths: dict, cap: in
         raw, before = snapshot(record)
         judged = load_record(record, raw)
 
-    keys = sorted({key for row in source["rows"].values() for key in row["picks"]})
     try:
-        works = Catalog(database or Database(a.docker, a.database, "catalog")).works(keys)
+        cards = load_cards(database or Database(a.docker, a.database, "catalog"), reason_ids(source["rows"], questions))
     except SystemExit:
         raise
     except Exception as exc:
         raise refuse(f"DB에서 작품 속성을 읽지 못했다: {type(exc).__name__}") from None
-    items, broken = reason_items(source["rows"], questions, works)
+    items, broken = reason_items(source["rows"], questions, cards)
     todo = [item for item in items if item[0] not in judged]
     prompts = [build_prompt(rubric, questions[item[1]]["question"], item) for item in todo]
     counts = {

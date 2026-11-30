@@ -439,9 +439,21 @@ def score_run(
     # 추천 이유 판정은 이유·근거 항목·작품 정보로 만든 id로 찾는다. 이유가 달라진 실행에는 옛 판정이 쓰이지 않는다
     from eval import reason_judge  # 그 모듈이 이 모듈의 load_run을 쓰므로 여기서 불러온다
 
-    items, broken = reason_judge.reason_items(run["rows"], questions, works)
-    verdicts = [(reason_record or {}).get(item[0]) for item in items] + [None] * len(broken)
-    return {"rec": rec, "other": other, "summary": summarize(rec, other, verdicts)}
+    try:
+        cards = reason_judge.load_cards(catalog.db, reason_judge.reason_ids(run["rows"], questions))
+    except SystemExit:
+        raise
+    except Exception as exc:
+        raise refuse(f"DB에서 작품 정보를 읽지 못했다: {type(exc).__name__}") from None
+    items, broken = reason_judge.reason_items(run["rows"], questions, cards)
+    record = reason_record or {}
+    verdicts = [record.get(item[0]) for item in items] + [None] * len(broken)
+    return {
+        "rec": rec,
+        "other": other,
+        "summary": summarize(rec, other, verdicts),
+        "missingReasons": reason_judge.missing_reasons(items, broken, record),
+    }
 
 
 def load_reasons(data: Path, questions_sha: str) -> tuple[dict[str, dict], str | None]:
@@ -558,6 +570,11 @@ def main(argv: list[str] | None = None, *, database: Database | None = None) -> 
         shown["기준 실행 미판정 쌍"] = other_side["summary"]["미판정 쌍"]
     listed = [{"qid": qid, "content_key": key} for qid, key in dict.fromkeys(pairs)]
     write_csv(out / "unjudged_pairs.csv", ["qid", "content_key"], listed)
+    # 판정이 없는 추천 이유(세 지표가 비는 까닭). 문항 번호·작품 키·판정 id·까닭만 싣는다(추천 이유는 싣지 않는다)
+    missing = [{"run": a.run} | item for item in scored["missingReasons"]]
+    if other_side:
+        missing += [{"run": a.against} | item for item in other_side["missingReasons"]]
+    write_csv(out / "unjudged_reasons.csv", ["run", "qid", "content_key", "id", "why"], missing)
     if other_side:
         movie = {row["qid"] for row in scored["rec"] if row["영화 질문"]}
         new_p3 = {row["qid"]: row["P@3"] for row in scored["rec"]}
