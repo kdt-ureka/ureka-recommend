@@ -317,6 +317,14 @@ def test_backfill_answer_without_real_evidence_is_refused():
     assert ids(result) == [content_id(1)]  # TV에는 runtime 근거가 없다
 
 
+def test_response_evidence_has_at_most_three_names_on_both_paths():
+    """첫 생성과 보충 모두 근거를 3개까지만 내보낸다(이슈 #73)."""
+    six = ("overview", "tags", "situations", "genres", "runtime", "cast")
+    result, _ = run([gen(pick("movie:1", evidence=six), pick("movie:2")), bf(item_ok("movie:3", evidence=six))])
+    evidence = [item["evidence"] for item in result["recommendations"]]
+    assert evidence == [["overview", "tags", "situations"], ["overview"], ["overview", "tags", "situations"]]
+
+
 def test_candidates_run_out_gives_a_shortage_result():
     only_one = CandidateSet(relevance=[make_candidate(1)], famous=[])
     result, gemini = run([gen(pick("movie:1"))], candidates=only_one)

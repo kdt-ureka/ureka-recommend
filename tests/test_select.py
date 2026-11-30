@@ -6,6 +6,7 @@ from app.candidates import CandidateSet
 from app.generate import BackfillAnswer, RawPick
 from app.messages import FALLBACK_REASON
 from app.select import (
+    EVIDENCE_MAX,
     REASON_MAX,
     accept_backfill,
     backfill_candidates,
@@ -103,6 +104,30 @@ def test_clean_evidence_ignores_unknown_names():
     assert clean_evidence(["cast", "unknown", "overview"], make_candidate(1)) == ["cast", "overview"]
 
 
+ALL_SIX = ["overview", "tags", "situations", "genres", "runtime", "cast"]
+
+
+def test_evidence_keeps_at_most_three_in_the_models_order():
+    """모델이 "근거 가능" 목록을 통째로 옮겨 적어도 앞의 3개만 남는다(이슈 #73)."""
+    assert EVIDENCE_MAX == 3
+    result = validate_generation([raw("movie:1", evidence=ALL_SIX)], make_set(), set())
+    assert result.picks[0].evidence == ["overview", "tags", "situations"]
+    assert clean_evidence(["cast", "genres", "tags", "overview"], make_candidate(1)) == ["cast", "genres", "tags"]
+
+
+@pytest.mark.parametrize(
+    "evidence", [["cast"], ["genres", "cast"], ["overview", "cast", "runtime"]], ids=["one", "two", "three"]
+)
+def test_three_or_fewer_evidence_names_are_kept_as_they_are(evidence):
+    assert clean_evidence(evidence, make_candidate(1)) == evidence
+
+
+def test_dropped_names_do_not_take_one_of_the_three_places():
+    """후보에 없는 필드·계약에 없는 이름·중복은 먼저 빠지고, 그다음 항목이 자리를 채운다."""
+    names = ["runtime", "poster", "overview", "overview", "genres", "cast", "tags"]
+    assert clean_evidence(names, make_tv(1)) == ["overview", "genres", "cast"]  # TV의 runtime은 근거가 아니다
+
+
 def test_ranked_is_by_score_and_stable():
     a, b, c = make_candidate(1, score=0.5), make_candidate(2, score=0.9), make_candidate(3, score=0.5)
     assert [x.content_key for x in ranked([a, b, c])] == ["movie:2", "movie:1", "movie:3"]
@@ -184,6 +209,11 @@ def test_accept_backfill_only_for_suitable_answers_with_real_evidence():
     assert accept_backfill(answer("tv:3", evidence=["runtime"]), make_tv(3)) is None  # TV runtime은 근거가 아님
     assert accept_backfill(None, c) is None  # 항목이 없음
     assert accept_backfill(answer("movie:9"), c) is None  # 다른 작품의 항목
+
+
+def test_accept_backfill_keeps_at_most_three_evidence_names():
+    accepted = accept_backfill(answer(evidence=ALL_SIX), make_candidate(2))
+    assert accepted.evidence == ["overview", "tags", "situations"]
 
 
 # --- 안전 대체(M5) ---

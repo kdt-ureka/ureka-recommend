@@ -13,6 +13,9 @@ from app.generate import BackfillAnswer, RawPick
 from app.messages import FALLBACK_REASON
 
 MAX_PICKS = 3
+# 근거 항목 수의 상한. 생성·보충 프롬프트가 "실제로 쓴 정보만 1~3개"라고 지시하지만 모델이 후보 카드의 "근거 가능"
+# 목록을 통째로 옮겨 적는 일이 있어 코드에서도 지킨다(이슈 #73). 계약은 최대 개수를 정하지 않는다(최소 1개·중복 금지).
+EVIDENCE_MAX = 3
 # 생성 AI가 쓴 텍스트의 방어적 길이 상한(자동 보안 검토 지적, 2026-11-17). 계약에는 길이 제한이 없으므로 자르지 않고
 # 상한을 넘으면 규칙 위반으로 본다(이유) 또는 기본 안내로 대신한다(notice).
 # 프롬프트는 이유를 1~2문장(80자 안팎)으로 요구한다.
@@ -47,10 +50,16 @@ def ranked(candidates: list[Candidate]) -> list[Candidate]:
 
 
 def clean_evidence(evidence: list[str], candidate: Candidate) -> list[str]:
-    """후보에 실제 있는 근거 필드만, 순서를 지키고 중복 없이 남긴다. 없는 필드(예: TV의 runtime)는 뺀다."""
+    """후보에 실제 있는 근거 필드만, 순서를 지키고 중복 없이 앞에서부터 `EVIDENCE_MAX`개까지 남긴다.
+
+    없는 필드(예: TV의 runtime)와 중복은 먼저 빼므로 자리를 차지하지 않는다. 넘치는 항목은 모델이 적은 순서의
+    뒤쪽부터 버린다(실제로 쓴 근거를 골라내지는 않는다).
+    """
     available = candidate.evidence_available()
     kept: list[str] = []
     for name in evidence:
+        if len(kept) >= EVIDENCE_MAX:
+            break
         if name in EVIDENCE_ORDER and name in available and name not in kept:
             kept.append(name)
     return kept
