@@ -74,8 +74,13 @@ def _kind(c: Candidate) -> str:
     return {"variety": "예능", "series": "드라마"}.get(c.tv_kind or "", "TV")
 
 
-# 입력 조립 쪽에서 근거 이름의 범위를 못 박는다(채택 프롬프트 원문은 바꾸지 않는다).
-EVIDENCE_NOTE = "(evidence에는 각 작품의 '근거 가능'에 적힌 이름만 쓴다. 시즌·회차는 근거 이름이 아니라 설명 재료다.)"
+# 입력 조립 쪽에서 근거 규칙을 다시 짚는다(채택 프롬프트 원문은 바꾸지 않는다). 예전에는 카드마다 "근거 가능" 줄로
+# 쓸 수 있는 이름을 나열했지만, 거의 모든 작품에서 같은 목록이라 모델이 이유와 관계없이 통째로 옮겨 적었다(이슈 #73).
+# 그 줄은 빼고, 쓸 수 없는 이름(TV의 runtime, 값이 없는 칸)은 응답 전에 코드가 거른다(`select.clean_evidence`).
+EVIDENCE_NOTE = (
+    "(evidence에는 추천 이유에 실제로 쓴 정보의 이름만 적는다. TV 작품에는 runtime을 쓰지 않는다"
+    "(시즌·회차는 설명 재료일 뿐 근거 이름이 아니다). 값이 없는 칸은 근거로 쓰지 않는다.)"
+)
 
 
 def card(c: Candidate) -> str:
@@ -101,15 +106,8 @@ def card(c: Candidate) -> str:
         f"  줄거리: {clean(c.overview, 250)}\n"
         f"  태그: {join(c.tags, 8)}\n"
         f"  추천 상황: {join(c.situations, 3)}\n"
-        f"  출연: {people or '정보 없음'}\n"
-        f"  근거 가능: {evidence_names(c)}"
+        f"  출연: {people or '정보 없음'}"
     )
-
-
-def evidence_names(c: Candidate) -> str:
-    """evidence로 쓸 수 있는 이름(후보에 실제 데이터가 있는 필드만). 러닝타임이 없는 TV는 runtime이 빠진다."""
-    available = c.evidence_available()
-    return ", ".join(name for name in EVIDENCE_ORDER if name in available) or "없음"
 
 
 def conditions_summary(interpretation: dict, labels: dict[str, dict[str, str]] | None = None) -> str:

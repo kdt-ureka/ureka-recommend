@@ -134,7 +134,7 @@ def test_prompt_carries_question_card_reason_and_evidence(data):
     # 서비스의 후보 카드와 같은 값이다: 검색 함수가 주는 장르 이름·OTT 이름, 출연 앞의 3명과 감독(Codex F-RJ001)
     assert "영화 | 제목: 꿈의 설계자 (2020) | 장르: Drama | 110분 | 등급: 15 | OTT: Netflix" in text
     assert "출연: 배우1, 배우2, 배우3 / 감독: 감독1\n" in text and "배우4" not in text
-    assert "근거 가능: overview, tags, situations, genres, runtime, cast" in text
+    assert "근거 가능" not in text and text.count("\n  출연: ") == 1  # 서비스 카드처럼 근거 이름 목록이 없다
 
 
 def test_card_of_a_tv_series_names_its_kind_and_creator(data):
@@ -145,7 +145,6 @@ def test_card_of_a_tv_series_names_its_kind_and_creator(data):
     start(data, "--approve", "calls6", model=model, database=database, e2e="e2e-2")
     text = model.requests[0]["contents"][0]["parts"][0]["text"]
     assert "드라마 | 제목: 꿈의 설계자 (2020) | 장르: Drama | 2시즌 16화" in text and "/ 제작: 작가1\n" in text
-    assert "근거 가능: overview, tags, situations, genres, cast" in text  # TV는 러닝타임을 근거로 쓰지 않는다
 
 
 def test_reason_without_evidence_is_shown_as_none(data):

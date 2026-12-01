@@ -74,7 +74,7 @@ class Candidate(StrictModel):
         """이 후보에 실제로 있는 근거 필드. 없는 필드는 근거로 쓰지 않는다(02 4절).
 
         runtime은 영화만 근거가 된다. TV는 러닝타임 데이터가 없는 것으로 보고(사용자 결정, 2026-11-18) 값이 들어와도
-        근거로 쓰지 않는다. 시즌·회차는 runtime 근거로 세지 않는다. 안내(후보 카드)와 검증이 이 한 곳을 같이 쓴다.
+        근거로 쓰지 않는다. 시즌·회차는 runtime 근거로 세지 않는다. 응답 전 근거 검증(`select.clean_evidence`)이 쓴다.
         """
         available: set[str] = set()
         if self.overview and self.overview.strip():
