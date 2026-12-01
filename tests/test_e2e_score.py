@@ -404,6 +404,23 @@ def test_compare_counts_wins_and_losses_but_holds_the_verdict_while_pairs_are_un
     assert result(data)["usableAsBaseline"] is True  # 새 실행만 보면 쓸 수 있다. 비교의 판정은 따로다
 
 
+def test_compare_records_the_input_hashes_of_both_runs(data):
+    """비교 보고서는 두 실행의 입력 해시를 남긴다. 새 실행 쪽은 같은 채점의 score.json inputs.run과 같다(#78)."""
+    write_run(data, name="base", rows=[rec("q1", ("movie:1", "movie:8", "movie:9")), rec("q2"), *FULL[2:]])
+    write_run(data, name="new")
+    judgments(data, [("q1", "movie:8", 0), ("q1", "movie:9", 3)])
+    start(data, "--against", "base", run="new")
+    done, scored = result(data, file="compare.json"), result(data)
+
+    def files(name):
+        run = data / "out" / name
+        digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()  # noqa: E731
+        return {"summary": digest(run / "summary.json"), "results": digest(run / "results.jsonl")}
+
+    assert done["newInputs"] == scored["inputs"]["run"] == files("new")
+    assert done["baseInputs"] == files("base") != done["newInputs"]
+
+
 def test_compare_gives_a_verdict_only_for_two_full_runs_without_unjudged_pairs(data):
     write_run(data, name="base", rows=[rec("q1", ("movie:1", "movie:8", "movie:9")), rec("q2"), *FULL[2:]])
     write_run(data, name="new")

@@ -583,6 +583,8 @@ def main(argv: list[str] | None = None, *, database: Database | None = None) -> 
             "new": a.run,
             "base": a.against,
             "baseInputs": base["sha"],
+            # 새 실행의 입력 해시(score.json의 inputs.run과 같은 값). 두 파일이 같은 실행을 비교했는지 대조한다
+            "newInputs": run["sha"],
             "scope": {"new": run["scope"], "base": base["scope"]},
             "unjudgedPairs": {"new": summary["미판정 쌍"], "base": other_side["summary"]["미판정 쌍"]},
             "P@3": sign_test(new_p3, base_p3),
