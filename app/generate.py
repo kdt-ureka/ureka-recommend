@@ -2,7 +2,7 @@
 
 - gen-v4.4: 후보 15편에서 3편을 고르고 이유를 쓴다. 평가 채택본 gen-v4.1(ureka-ai-docs 인계_프롬프트/gen-v4.1.txt와
   같음)에서 근거(evidence) 규칙만 지웠다(evidence는 계약에서 뺐다, 이슈 #76). 버전 이력은 `app/prompts/README.md`.
-- backfill-v1: 코드가 정한 보충 작품 1~2편의 이유만 한 번의 호출로 쓴다. 생성 프롬프트의 추천 이유·안전 규칙을
+- backfill-v2: 코드가 정한 보충 작품 1~2편의 이유만 한 번의 호출로 쓴다. 생성 프롬프트의 추천 이유·안전 규칙을
   그대로 재사용하고 "요청에 맞는지" 판단 칸(suitable)만 더했다. ai-docs D54가 "구현 때 따로 검증"으로 남긴 항목이라
   채택본이 아니다.
 
@@ -18,7 +18,7 @@ from app.candidates import Candidate, CandidateSet
 from app.interpret import genre_names
 
 GEN_VERSION = "gen-v4.4"
-BACKFILL_VERSION = "backfill-v1"
+BACKFILL_VERSION = "backfill-v2"
 _PROMPTS = Path(__file__).parent / "prompts"
 GEN_SYSTEM = (_PROMPTS / f"{GEN_VERSION}.txt").read_text(encoding="utf-8")
 BACKFILL_SYSTEM = (_PROMPTS / f"{BACKFILL_VERSION}.txt").read_text(encoding="utf-8")

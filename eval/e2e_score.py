@@ -264,8 +264,8 @@ def mean(values: list[float]) -> float | None:
 def summarize(rec: list[dict], other: list[dict], reasons_judged: list[dict | None] | None = None) -> dict:
     """문항별 결과의 요약. 오류 문항도 0점으로 평균에 들어간다(빼면 수치가 좋아 보인다).
 
-    `reasons_judged`는 AI가 쓴 추천 이유마다의 판정(없으면 None)이다. 하나라도 판정이 없으면 충실도·스포일러·출처
-    근거율은 값을 내지 않는다(판정된 것만으로 비율을 내면 빠진 이유에 따라 결론이 달라진다).
+    `reasons_judged`는 AI가 쓴 추천 이유마다의 판정(없으면 None)이다. 하나라도 판정이 없으면 충실도·스포일러는
+    값을 내지 않는다(판정된 것만으로 비율을 내면 빠진 이유에 따라 결론이 달라진다).
     """
     picks = sum(row["추천 수"] for row in rec)
     unjudged = sum(len(row["미판정"]) for row in rec)
@@ -436,7 +436,8 @@ def score_run(
         raise refuse(f"DB에서 작품 속성을 읽지 못했다: {type(exc).__name__}") from None
     rec = [score_rec(questions[qid], row, judged, works) for qid, row in run["rows"].items() if qid in questions]
     other = [score_other(others[qid], row, works, leak_words) for qid, row in run["rows"].items() if qid in others]
-    # 추천 이유 판정은 이유·근거 항목·작품 정보로 만든 id로 찾는다. 이유가 달라진 실행에는 옛 판정이 쓰이지 않는다
+    # 추천 이유 판정은 이유·작품 정보로 만든 id로 찾는다(근거 항목은 넣지 않는다, 이슈 #76).
+    # 이유가 달라진 실행에는 옛 판정이 쓰이지 않는다
     from eval import reason_judge  # 그 모듈이 이 모듈의 load_run을 쓰므로 여기서 불러온다
 
     try:

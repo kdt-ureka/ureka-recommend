@@ -147,7 +147,12 @@ def load_rubric(path: Path) -> tuple[dict, str]:
         raise invalid(path.name, None, "system·template이 없거나 비었다")
     found = PLACEHOLDER.findall(rubric["template"])
     if set(found) != PLACEHOLDERS or len(found) != len(PLACEHOLDERS):
-        raise invalid(path.name, None, "프롬프트 틀의 자리 표시가 정해진 네 개와 다르다")
+        raise invalid(
+            path.name,
+            None,
+            "프롬프트 틀에는 {{question}}·{{card}}·{{reason}}만 한 번씩 있어야 한다"
+            "({{evidence}}가 있는 예전 틀은 쓰지 않는다)",
+        )
     return rubric, sha
 
 

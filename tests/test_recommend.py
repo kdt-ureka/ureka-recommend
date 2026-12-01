@@ -230,7 +230,7 @@ def test_missing_pick_is_backfilled_by_code_chosen_candidate():
     assert result["recommendations"][2] == {"contentId": content_id(2), "reason": "보충 이유예요."}
     assert result["shortage"] is False and result["aiGenerated"] is True and result["messageCode"] is None
     meta = result["metadata"]
-    assert meta["promptVersions"] == {"interpret": "interp-v3.2.1", "generate": "gen-v4.4", "backfill": "backfill-v1"}
+    assert meta["promptVersions"] == {"interpret": "interp-v3.2.1", "generate": "gen-v4.4", "backfill": "backfill-v2"}
     assert set(meta["execution"]) == {"interpret", "generate", "backfill"}
     # 보충 호출은 코드가 정한 다음 관련도 후보(movie:2) 1편만 보내고, 보충용 프롬프트·스키마를 쓴다
     assert len(gemini.calls) == 2 and gemini.system(1) == BACKFILL_SYSTEM

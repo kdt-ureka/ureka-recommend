@@ -45,7 +45,7 @@ def test_released_prompt_files_are_never_edited():
 
 
 def test_current_prompts_only_drop_the_evidence_rule():
-    """gen-v4.4·backfill-v1은 이전 버전에서 근거(evidence) 규칙만 지우고 뒤 번호를 당겼다(이슈 #76)."""
+    """gen-v4.4·backfill-v2은 이전 버전에서 근거(evidence) 규칙만 지우고 뒤 번호를 당겼다(이슈 #76)."""
     for old, new in (("gen-v4.1.txt", GEN_SYSTEM), ("backfill-v0.txt", BACKFILL_SYSTEM)):
         lines = (PROMPTS / old).read_text(encoding="utf-8").splitlines()
         before = [line for line in lines if "9. evidence" not in line]

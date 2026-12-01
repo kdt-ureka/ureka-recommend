@@ -305,8 +305,10 @@ def test_record_made_with_other_questions_or_another_rubric_is_not_extended(data
 )
 def test_rubric_must_have_the_instruction_and_the_three_placeholders_once(data, rubric):
     (data / "reason_rubric_v2.json").write_text(json.dumps(rubric, ensure_ascii=False), encoding="utf-8")
-    with pytest.raises(SystemExit, match="reason_rubric_v2.json"):
+    with pytest.raises(SystemExit, match="reason_rubric_v2.json") as caught:
         start(data, "--dry-run")
+    if "template" in rubric and rubric["system"]:  # 틀이 틀린 경우: 필요한 세 이름을 알려 준다(Codex F-E7602)
+        assert "{{question}}·{{card}}·{{reason}}" in str(caught.value)
 
 
 def test_unfinished_run_is_refused(data):
