@@ -524,7 +524,7 @@ python -m eval.e2e_score --data ~/ureka_data/eval_v4 --run e2e-2 --against e2e-1
 | `questions.csv` | 문항별 결과 |
 | `unjudged_pairs.csv` | 판정이 필요한 쌍(`qid`, `content_key`). 비교할 때는 기준 실행의 미판정 쌍도 함께 들어갑니다 |
 | `unjudged_reasons.csv` | 판정이 없는 추천 이유(`run`, `qid`, `content_key`, `id`, `why`). 아래 "추천 이유 판정" 참고 |
-| `compare.json` | `--against`일 때. 질문별 P@3의 부호 검정, 회귀 판정(`verdict`), 기준 실행의 요약 |
+| `compare.json` | `--against`일 때. 질문별 P@3의 부호 검정, 회귀 판정(`verdict`), 기준 실행의 요약. 두 실행의 입력 해시(`newInputs`·`baseInputs`, 각 실행의 `summary.json`·`results.jsonl`)도 남겨 `score.json`의 `inputs.run`과 같은 실행인지 대조할 수 있다 |
 
 - `usableAsBaseline`은 모든 문항을 돌렸고(`scope: full`) 미판정 쌍이 0일 때만 참입니다.
 - 비교는 질문마다 P@3가 어느 쪽이 높은지 세고, 같은 문항은 빼고 양쪽 부호 검정(정확한 이항 검정)을 합니다.
