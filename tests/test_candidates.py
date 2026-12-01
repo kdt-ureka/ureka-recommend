@@ -60,16 +60,12 @@ def test_set_rejects_slot_mismatch_and_duplicates():
         CandidateSet(relevance=[rel, make_candidate(3, "relevance", content_key="movie:1")], famous=[])  # 같은 키
 
 
-def test_evidence_available_uses_only_real_fields():
-    full = make_candidate(1)
-    assert full.evidence_available() == {"overview", "tags", "situations", "genres", "runtime", "cast"}
+def test_has_card_info_is_false_only_without_any_shown_field():
+    assert make_candidate(1).has_card_info() and make_tv(3).has_card_info()
     sparse = make_candidate(
         2, overview="  ", tags=[], situations=[], genres=[], runtime_minutes=None, cast=[], crew=None
     )
-    assert sparse.evidence_available() == set()
-    tv = make_tv(3)
-    assert "runtime" not in tv.evidence_available()  # TV는 시즌·회차가 있어도 runtime 근거가 아니다
-    assert "runtime" not in make_tv(4, runtime_minutes=45).evidence_available()  # 값이 들어와도 TV는 근거에서 제외
+    assert not sparse.has_card_info()
 
 
 def test_fake_source_records_the_search_spec():

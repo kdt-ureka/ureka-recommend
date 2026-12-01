@@ -1,10 +1,10 @@
 """추천 이유 생성 입력·출력 (이슈 #39, PR 3a).
 
-- gen-v4.1(채택본): 후보 15편에서 3편을 고르고 이유를 쓴다. 프롬프트 원문은 ureka-ai-docs
-  인계_프롬프트/gen-v4.1.txt와 같다.
-- backfill-v0(신규 초안): 코드가 정한 보충 작품 1~2편의 이유·근거만 한 번의 호출로 쓴다. gen-v4.1의 추천 이유·
-  안전 규칙을 그대로 재사용하고 "요청에 맞는지" 판단 칸(suitable)만 더했다. ai-docs D54가 "구현 때 따로 검증"으로
-  남긴 항목이라 채택본이 아니다.
+- gen-v4.4: 후보 15편에서 3편을 고르고 이유를 쓴다. 평가 채택본 gen-v4.1(ureka-ai-docs 인계_프롬프트/gen-v4.1.txt와
+  같음)에서 근거(evidence) 규칙만 지웠다(evidence는 계약에서 뺐다, 이슈 #76). 버전 이력은 `app/prompts/README.md`.
+- backfill-v1: 코드가 정한 보충 작품 1~2편의 이유만 한 번의 호출로 쓴다. 생성 프롬프트의 추천 이유·안전 규칙을
+  그대로 재사용하고 "요청에 맞는지" 판단 칸(suitable)만 더했다. ai-docs D54가 "구현 때 따로 검증"으로 남긴 항목이라
+  채택본이 아니다.
 
 입력 형식은 ai-docs 프롬프트 전략 3-2, 후보 카드는 catalog_v4.py의 card()를 따른다(코드 규칙 이전은 사용자 승인
 2026-11-16). 요청 스키마에는 값이 빈 문자열인 enum을 넣지 않는다(실제 Gemini가 거절한 적이 있다, PR #36).
@@ -14,24 +14,22 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.candidates import EVIDENCE_ORDER, Candidate, CandidateSet
+from app.candidates import Candidate, CandidateSet
 from app.interpret import genre_names
 
-GEN_VERSION = "gen-v4.1"
-BACKFILL_VERSION = "backfill-v0"
+GEN_VERSION = "gen-v4.4"
+BACKFILL_VERSION = "backfill-v1"
 _PROMPTS = Path(__file__).parent / "prompts"
 GEN_SYSTEM = (_PROMPTS / f"{GEN_VERSION}.txt").read_text(encoding="utf-8")
 BACKFILL_SYSTEM = (_PROMPTS / f"{BACKFILL_VERSION}.txt").read_text(encoding="utf-8")
 
 _STRINGS = {"type": "ARRAY", "items": {"type": "STRING"}}
-_EVIDENCE = {"type": "ARRAY", "items": {"type": "STRING", "enum": list(EVIDENCE_ORDER)}}
 _PICK = {
     "type": "OBJECT",
     "properties": {
         "content_key": {"type": "STRING"},
         "slot": {"type": "STRING", "enum": ["relevance", "famous"]},
         "reason": {"type": "STRING"},
-        "evidence": _EVIDENCE,
         "matched_conditions": _STRINGS,
     },
 }
@@ -47,7 +45,6 @@ _BACKFILL_ITEM = {
         "content_key": {"type": "STRING"},
         "suitable": {"type": "BOOLEAN"},
         "reason": {"type": "STRING"},
-        "evidence": _EVIDENCE,
         "matched_conditions": _STRINGS,
     },
 }
@@ -72,15 +69,6 @@ def _kind(c: Candidate) -> str:
     if c.media_type == "movie":
         return "영화"
     return {"variety": "예능", "series": "드라마"}.get(c.tv_kind or "", "TV")
-
-
-# 입력 조립 쪽에서 근거 규칙을 다시 짚는다(채택 프롬프트 원문은 바꾸지 않는다). 예전에는 카드마다 "근거 가능" 줄로
-# 쓸 수 있는 이름을 나열했지만, 거의 모든 작품에서 같은 목록이라 모델이 이유와 관계없이 통째로 옮겨 적었다(이슈 #73).
-# 그 줄은 빼고, 쓸 수 없는 이름(TV의 runtime, 값이 없는 칸)은 응답 전에 코드가 거른다(`select.clean_evidence`).
-EVIDENCE_NOTE = (
-    "(evidence에는 추천 이유에 실제로 쓴 정보의 이름만 적는다. TV 작품에는 runtime을 쓰지 않는다"
-    "(시즌·회차는 설명 재료일 뿐 근거 이름이 아니다). 값이 없는 칸은 근거로 쓰지 않는다.)"
-)
 
 
 def card(c: Candidate) -> str:
@@ -144,13 +132,13 @@ def conditions_summary(interpretation: dict, labels: dict[str, dict[str, str]] |
 
 
 def generation_input(query: str, summary: str, candidates: CandidateSet) -> str:
-    """gen-v4.1 사용자 입력. 관련도 후보와 유명작 후보를 칸별로 보여 준다."""
+    """생성 프롬프트 사용자 입력. 관련도 후보와 유명작 후보를 칸별로 보여 준다."""
     relevance = "\n".join(card(c) for c in candidates.relevance) or "(없음)"
     famous = "\n".join(card(c) for c in candidates.famous) or "(없음)"
     return (
         f"<사용자 요청>{clean(query, 2000)}</사용자 요청>\n"
         f"<해석된 조건>{clean(summary, 500) or '없음'}</해석된 조건>\n"
-        f"{EVIDENCE_NOTE}\n\n"
+        "\n"
         f"[관련도 후보]\n{relevance}\n\n[유명작 후보]\n{famous}"
     )
 
@@ -160,7 +148,7 @@ def backfill_input(query: str, summary: str, candidates: list[Candidate]) -> str
     return (
         f"<사용자 요청>{clean(query, 2000)}</사용자 요청>\n"
         f"<해석된 조건>{clean(summary, 500) or '없음'}</해석된 조건>\n"
-        f"{EVIDENCE_NOTE}\n\n"
+        "\n"
         f"[후보 작품]\n" + "\n".join(card(c) for c in candidates)
     )
 
@@ -170,7 +158,6 @@ class RawPick:
     content_key: str
     slot: str
     reason: str
-    evidence: list[str]
 
 
 @dataclass(frozen=True)
@@ -184,7 +171,6 @@ class BackfillAnswer:
     content_key: str
     suitable: bool
     reason: str
-    evidence: list[str]
 
 
 def _strings_ok(value: object) -> bool:
@@ -204,9 +190,9 @@ def parse_generation(raw: object) -> Generation | None:
             return None
         if not all(type(item.get(k)) is str for k in ("content_key", "slot", "reason")):
             return None
-        if not _strings_ok(item.get("evidence")) or not _strings_ok(item.get("matched_conditions")):
+        if not _strings_ok(item.get("matched_conditions")):
             return None
-        picks.append(RawPick(item["content_key"], item["slot"], item["reason"], item["evidence"]))
+        picks.append(RawPick(item["content_key"], item["slot"], item["reason"]))
     return Generation(picks, notice)
 
 
@@ -220,9 +206,9 @@ def parse_backfill(raw: object) -> list[BackfillAnswer] | None:
             return None
         if type(item.get("content_key")) is not str or type(item.get("suitable")) is not bool:
             return None
-        if type(item.get("reason")) is not str or not _strings_ok(item.get("evidence")):
+        if type(item.get("reason")) is not str:
             return None
         if not _strings_ok(item.get("matched_conditions")):
             return None
-        answers.append(BackfillAnswer(item["content_key"], item["suitable"], item["reason"], item["evidence"]))
+        answers.append(BackfillAnswer(item["content_key"], item["suitable"], item["reason"]))
     return answers

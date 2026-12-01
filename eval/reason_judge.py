@@ -1,15 +1,17 @@
 """추천 이유 판정. 끝까지 실행한 결과(`eval.e2e_run`)의 추천 이유를 LLM에 물어 판정 기록에 더한다.
 
-추천 하나마다 한 번 묻는다(평가 v4의 이유 검수와 같음). 묻는 것은 네 가지다.
+추천 하나마다 한 번 묻는다(평가 v4의 이유 검수와 같음). 묻는 것은 세 가지다.
 
 - supported: 추천 이유의 사실 주장이 모두 작품 정보로 뒷받침되는가 → 충실도
 - spoiler: 결말·반전 등을 드러내는가 → 스포일러
-- evidence_ok: 근거로 적은 항목이 추천 이유에 실제로 쓰였는가 → 출처 근거율
 - connects_to_request: 사용자 요청과 작품의 특징을 연결해 설명하는가(참고)
 
+근거 항목(evidence)과 출처 근거율은 뺐다. evidence는 계약에서 빠졌다(이슈 #76). 질문이 바뀌었으므로 검수 기준과
+판정 기록은 새 파일(`reason_rubric_v2.json`, `reason_judgments_v2.csv`)을 쓰고, 예전 파일(근거 질문 포함)은 남긴다.
+
 대상은 추천 문항에서 AI가 쓴 추천 이유다. 대체 추천의 고정 문구는 뺀다(평가 v4와 같음).
-검수 기준과 프롬프트 틀은 저장소에 두지 않고 데이터 폴더의 `reason_rubric.json`에서 읽는다.
-채점은 하지 않는다. 판정 기록을 읽어 세 지표를 내는 것은 채점 도구(`eval.e2e_score`)다.
+검수 기준과 프롬프트 틀은 저장소에 두지 않고 데이터 폴더의 `reason_rubric_v2.json`에서 읽는다.
+채점은 하지 않는다. 판정 기록을 읽어 지표를 내는 것은 채점 도구(`eval.e2e_score`)다.
 """
 
 import argparse
@@ -53,13 +55,13 @@ from eval.search_eval import (
     strict_json,
 )
 
-RUBRIC_FILE = "reason_rubric.json"
-RECORD_FILE = "reason_judgments.csv"
-META_FILE = "reason_judgments.meta.json"
-LOCK_FILE = "reason_judgments.csv.lock"
-COLUMNS = ("id", "qid", "content_key", "supported", "spoiler", "connects_to_request", "evidence_ok", "note")
-VERDICTS = ("supported", "spoiler", "connects_to_request", "evidence_ok")
-PLACEHOLDERS = frozenset({"question", "card", "reason", "evidence"})
+RUBRIC_FILE = "reason_rubric_v2.json"
+RECORD_FILE = "reason_judgments_v2.csv"
+META_FILE = "reason_judgments_v2.meta.json"
+LOCK_FILE = "reason_judgments_v2.csv.lock"
+COLUMNS = ("id", "qid", "content_key", "supported", "spoiler", "connects_to_request", "note")
+VERDICTS = ("supported", "spoiler", "connects_to_request")
+PLACEHOLDERS = frozenset({"question", "card", "reason"})
 MAX_OUTPUT = 250  # 평가 v4의 이유 검수와 같은 출력 상한
 BATCH = 10  # 이만큼 판정할 때마다 기록에 더한다
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -70,11 +72,9 @@ SCHEMA = {
         "unsupported_part": {"type": "STRING"},
         "spoiler": {"type": "BOOLEAN"},
         "connects_to_request": {"type": "BOOLEAN"},
-        "evidence_ok": {"type": "BOOLEAN"},
     },
-    # 평가 v4는 evidence_ok를 요구하지 않고 빠지면 참으로 봤다. 여기서는 출처 근거율을 실제로 재야 하므로
-    # 반드시 받고, 빠진 응답은 판정하지 않은 것으로 남긴다(Codex F-RJ002)
-    "required": ["supported", "spoiler", "connects_to_request", "evidence_ok"],
+    # 판정 세 개는 반드시 받고, 빠진 응답은 판정하지 않은 것으로 남긴다(Codex F-RJ002)
+    "required": ["supported", "spoiler", "connects_to_request"],
 }
 # 판정자에게 보여 줄 작품 정보. 서비스의 검색 함수(content V19 `rag.search_contents_v2`)가 후보마다 돌려주는 칸을
 # 같은 규칙으로 읽는다: 제목·연도·장르 이름·TV 종류·줄거리·태그·추천 상황·러닝타임·시즌·회차·등급·OTT 이름·출연(전부,
@@ -179,9 +179,9 @@ def work_card(key: str, raw: dict) -> str:
     return card(candidate).replace(" | slot: relevance\n", " | slot: -\n", 1)
 
 
-def identity(qid: str, key: str, reason: str, evidence: list[str], shown: str) -> str:
-    """판정 하나를 가리키는 값. 추천 이유·근거 항목·보여 준 작품 정보 중 하나라도 달라지면 다른 판정이다."""
-    text = json.dumps([qid, key, reason, evidence, shown], ensure_ascii=False)
+def identity(qid: str, key: str, reason: str, shown: str) -> str:
+    """판정 하나를 가리키는 값. 추천 이유·보여 준 작품 정보 중 하나라도 달라지면 다른 판정이다."""
+    text = json.dumps([qid, key, reason, shown], ensure_ascii=False)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
 
 
@@ -198,7 +198,8 @@ def reason_ids(rows: dict[str, dict], questions: dict[str, dict]) -> list[str]:
 def reason_items(rows: dict[str, dict], questions: dict[str, dict], cards: dict[str, dict]) -> tuple[list, list]:
     """판정할 추천 이유와, 작품 정보를 만들 수 없어 판정하지 못하는 것.
 
-    추천 문항에서 AI가 쓴 추천만 본다. 판정할 것은 (id, qid, 작품 키, 추천 이유, 근거 항목, 작품 카드)다.
+    추천 문항에서 AI가 쓴 추천만 본다. 판정할 것은 (id, qid, 작품 키, 추천 이유, 작품 카드)다. 예전
+    실행 결과에 evidence가 남아 있어도 읽지 않는다(근거는 판정하지 않는다).
     `cards`는 작품 ID → `load_cards`가 읽은 칸이다.
     """
     items, broken = [], []
@@ -206,27 +207,24 @@ def reason_items(rows: dict[str, dict], questions: dict[str, dict], cards: dict[
         if qid not in questions or not recommended(row) or not row["response"]["aiGenerated"]:
             continue
         for key, entry in zip(row["picks"], row["response"]["recommendations"], strict=True):
-            reason, evidence = entry["reason"], list(entry.get("evidence") or [])
+            reason = entry["reason"]
             try:
                 shown = work_card(key, cards[entry["contentId"]])
             except (KeyError, ValueError, TypeError, ValidationError) as exc:
                 broken.append({"qid": qid, "content_key": key, "reason": type(exc).__name__})
                 continue
-            items.append((identity(qid, key, reason, evidence, shown), qid, key, reason, evidence, shown))
+            items.append((identity(qid, key, reason, shown), qid, key, reason, shown))
     return items, broken
 
 
 def build_prompt(rubric: dict, question: str, item: tuple) -> str:
-    _, _, _, reason, evidence, shown = item
-    values = {"question": question, "card": shown, "reason": reason, "evidence": ", ".join(evidence) or "없음"}
+    _, _, _, reason, shown = item
+    values = {"question": question, "card": shown, "reason": reason}
     return PLACEHOLDER.sub(lambda match: values[match.group(1)], rubric["template"])
 
 
 def verdict(answer: object) -> tuple | None:
-    """응답에서 판정 네 개와 메모를 꺼낸다. 형식이 틀리거나 판정이 하나라도 빠지면 None이다(기록하지 않는다).
-
-    평가 v4는 evidence_ok가 빠지면 참으로 봤다. 여기서는 판정하지 않은 것으로 남긴다(SCHEMA의 설명 참고).
-    """
+    """응답에서 판정 세 개와 메모를 꺼낸다. 형식이 틀리거나 판정이 하나라도 빠지면 None이다(기록하지 않는다)."""
     if not isinstance(answer, dict):
         return None
     values = [answer.get(name) for name in VERDICTS]

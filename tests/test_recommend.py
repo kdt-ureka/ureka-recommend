@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from app.candidates import CandidateSet
 from app.config import Settings
@@ -52,26 +53,20 @@ class Gemini:
         return self.calls[n]["contents"][0]["parts"][0]["text"]
 
 
-def pick(key, slot="relevance", reason="잔잔해서 좋아요.", evidence=("overview",)):
-    return {"content_key": key, "slot": slot, "reason": reason, "evidence": list(evidence), "matched_conditions": []}
+def pick(key, slot="relevance", reason="잔잔해서 좋아요."):
+    return {"content_key": key, "slot": slot, "reason": reason, "matched_conditions": []}
 
 
 def gen(*picks, notice=None):
     return {"picks": list(picks), "notice": notice}
 
 
-def item_ok(key, reason="맞는 작품이에요.", evidence=("tags",)):
-    return {
-        "content_key": key,
-        "suitable": True,
-        "reason": reason,
-        "evidence": list(evidence),
-        "matched_conditions": [],
-    }
+def item_ok(key, reason="맞는 작품이에요."):
+    return {"content_key": key, "suitable": True, "reason": reason, "matched_conditions": []}
 
 
 def item_no(key):
-    return {"content_key": key, "suitable": False, "reason": "", "evidence": [], "matched_conditions": []}
+    return {"content_key": key, "suitable": False, "reason": "", "matched_conditions": []}
 
 
 def bf(*items):
@@ -132,7 +127,7 @@ def test_three_valid_picks_become_a_normal_recommendation():
     assert result["aiGenerated"] is True and result["shortage"] is False and result["suggestedGenres"] == []
     meta = result["metadata"]
     assert meta["resultCount"] == 3 and meta["mock"] is False and meta["mappingVersion"] == "synthetic-map"
-    assert meta["promptVersions"] == {"interpret": "interp-v3.2.1", "generate": "gen-v4.1", "backfill": None}
+    assert meta["promptVersions"] == {"interpret": "interp-v3.2.1", "generate": "gen-v4.4", "backfill": None}
     assert set(meta["execution"]) == {"interpret", "generate"}
     assert meta["execution"]["generate"]["attempts"] == 1 and meta["execution"]["generate"]["inputTokens"] == 900
     assert len(gemini.calls) == 1  # 3편이면 보충 호출이 없다
@@ -212,6 +207,19 @@ def test_model_cannot_bring_back_an_excluded_work():
 # --- D54 보충 ---
 
 
+@pytest.mark.parametrize(
+    "evidence",
+    [["overview"], ["overview", "tags", "situations", "genres", "runtime", "cast"], [], None, ["overview", "overview"]],
+)
+def test_response_contract_rejects_any_evidence(evidence):
+    """evidence는 계약에서 뺐다(공통 스키마 4.1절, 이슈 #76). recommend 응답에는 예전 형식이라도 있으면 실패다."""
+    result, _ = run([gen(pick("movie:1"), pick("movie:2"), pick("movie:11", "famous"))])
+    assert all(set(item) == {"contentId", "reason"} for item in result["recommendations"])
+    broken = {**result, "recommendations": [{**result["recommendations"][0], "evidence": evidence}]}
+    with pytest.raises(ValidationError):
+        RagResponse.model_validate(broken)
+
+
 def test_missing_pick_is_backfilled_by_code_chosen_candidate():
     replies = [
         gen(pick("movie:1"), pick("movie:11", "famous"), pick("movie:999")),
@@ -219,12 +227,10 @@ def test_missing_pick_is_backfilled_by_code_chosen_candidate():
     ]
     result, gemini = run(replies)
     assert ids(result) == [content_id(1), content_id(11), content_id(2)]  # AI가 고른 순서 뒤에 보충 작품
-    assert result["recommendations"][2]["reason"] == "보충 이유예요." and result["recommendations"][2]["evidence"] == [
-        "tags"
-    ]
+    assert result["recommendations"][2] == {"contentId": content_id(2), "reason": "보충 이유예요."}
     assert result["shortage"] is False and result["aiGenerated"] is True and result["messageCode"] is None
     meta = result["metadata"]
-    assert meta["promptVersions"] == {"interpret": "interp-v3.2.1", "generate": "gen-v4.1", "backfill": "backfill-v0"}
+    assert meta["promptVersions"] == {"interpret": "interp-v3.2.1", "generate": "gen-v4.4", "backfill": "backfill-v1"}
     assert set(meta["execution"]) == {"interpret", "generate", "backfill"}
     # 보충 호출은 코드가 정한 다음 관련도 후보(movie:2) 1편만 보내고, 보충용 프롬프트·스키마를 쓴다
     assert len(gemini.calls) == 2 and gemini.system(1) == BACKFILL_SYSTEM
@@ -311,10 +317,11 @@ def test_backfill_format_error_leaves_the_slot_empty():
     assert len(ids(result)) == 2
 
 
-def test_backfill_answer_without_real_evidence_is_refused():
+def test_backfill_tv_answer_is_accepted_without_evidence():
+    """evidence는 계약에서 뺐다(이슈 #76). TV 보충 작품도 이유만 맞으면 받는다."""
     tv_candidates = CandidateSet(relevance=[make_candidate(1), make_tv(2)], famous=[])
-    result, _ = run([gen(pick("movie:1")), bf(item_ok("tv:2", evidence=("runtime",)))], candidates=tv_candidates)
-    assert ids(result) == [content_id(1)]  # TV에는 runtime 근거가 없다
+    result, _ = run([gen(pick("movie:1")), bf(item_ok("tv:2"))], candidates=tv_candidates)
+    assert ids(result) == [content_id(1), content_id(2)]
 
 
 def test_candidates_run_out_gives_a_shortage_result():
@@ -355,7 +362,7 @@ def test_backfill_stage_records_its_own_attempts_exactly():
 def assert_fixed_fallback(result, keys=(1, 2, 11)):
     assert ids(result) == [content_id(n) for n in keys]
     assert all(
-        item["reason"] == FALLBACK_REASON and item["evidence"] == ["genres"] for item in result["recommendations"]
+        item == {"contentId": item["contentId"], "reason": FALLBACK_REASON} for item in result["recommendations"]
     )
     assert result["messageCode"] == "M5" and result["aiGenerated"] is False and result["shortage"] is False
     assert result["notice"] is None
@@ -366,7 +373,7 @@ def test_generation_failure_falls_back_to_fixed_reasons():
     assert_fixed_fallback(result)
     stage = result["metadata"]["execution"]["generate"]
     assert stage["attempts"] == 1 and stage["inputTokens"] is None  # 실패한 호출의 토큰은 모르는 값(0이 아님)
-    assert result["metadata"]["promptVersions"]["generate"] == "gen-v4.1" and len(gemini.calls) == 1
+    assert result["metadata"]["promptVersions"]["generate"] == "gen-v4.4" and len(gemini.calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -495,8 +502,8 @@ def test_any_fixed_reason_makes_the_whole_response_not_ai_generated():
     # 보충에서 고정 이유를 만드는 경로는 없지만, 어떤 경로로든 섞이면 전체를 false로 한다(방어)
     candidate = make_candidate(1)
     mixed = [
-        Pick(make_candidate(2), "AI가 쓴 이유예요.", ["overview"]),
-        Pick(candidate, FALLBACK_REASON, ["genres"], fixed=True),
+        Pick(make_candidate(2), "AI가 쓴 이유예요."),
+        Pick(candidate, FALLBACK_REASON, fixed=True),
     ]
     settings = Settings(_env_file=None, mock_mode=False, internal_service_token=TOKEN, gemini_api_key="x")
     response = assemble(

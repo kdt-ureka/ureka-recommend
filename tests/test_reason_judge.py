@@ -27,9 +27,9 @@ FULL, FakeDatabase, rec, write_run, sha = (
 KEY = "test-key-never-printed"
 RUBRIC = {
     "system": "검수 지시 원문",
-    "template": "[요청] {{question}}\n[작품]\n{{card}}\n[이유] {{reason}}\n[근거] {{evidence}}",
+    "template": "[요청] {{question}}\n[작품]\n{{card}}\n[이유] {{reason}}",
 }
-GOOD = {"supported": True, "unsupported_part": "", "spoiler": False, "connects_to_request": True, "evidence_ok": True}
+GOOD = {"supported": True, "unsupported_part": "", "spoiler": False, "connects_to_request": True}
 
 
 @pytest.fixture
@@ -41,7 +41,7 @@ def data(tmp_path, monkeypatch):
     helpers.write_csv(folder / "questions.csv", [helpers.question("q1"), helpers.question("q2")])
     helpers.write_csv(folder / "other_questions.csv", helpers.OTHERS)
     (folder / "score_rules.json").write_text(json.dumps({"leakWords": ["[규칙]"]}), encoding="utf-8")
-    (folder / "reason_rubric.json").write_text(json.dumps(RUBRIC, ensure_ascii=False), encoding="utf-8")
+    (folder / "reason_rubric_v2.json").write_text(json.dumps(RUBRIC, ensure_ascii=False), encoding="utf-8")
     write_run(folder)
     return folder
 
@@ -78,7 +78,7 @@ def summary_of(data, run="r1"):
 
 
 def record_of(data):
-    with open(data / "reason_judgments.csv", encoding="utf-8", newline="") as handle:
+    with open(data / "reason_judgments_v2.csv", encoding="utf-8", newline="") as handle:
         return list(csv.DictReader(handle))
 
 
@@ -101,7 +101,7 @@ def test_dry_run_counts_ai_reasons_of_recommendation_questions_and_sends_nothing
     )
     done = summary_of(data)
     assert done["counts"]["추천 이유"] == 6 and done["counts"]["판정할 이유"] == 6 and done["left"] == 6
-    assert not (data / "reason_judgments.csv").exists() and not (data / "reason_judgments.meta.json").exists()
+    assert not (data / "reason_judgments_v2.csv").exists() and not (data / "reason_judgments_v2.meta.json").exists()
     shown = capsys.readouterr().out
     assert helpers.REASON not in shown and "잔잔한 영화" not in shown
 
@@ -117,10 +117,10 @@ def test_real_run_with_nothing_to_judge_writes_neither_record_nor_standard(data)
     """판정할 추천 이유가 없으면 판정 기록도 기준 파일도 만들지 않는다(빈 기준 파일이 다음 실행의 기준이 되지 않게)."""
     write_run(data, name="e2e-2", rows=[helpers.error("q1"), helpers.error("q2"), *FULL[2:]])
     assert start(data, "--approve", "calls1", model=Model(), e2e="e2e-2") == 0
-    assert not (data / "reason_judgments.csv").exists() and not (data / "reason_judgments.meta.json").exists()
+    assert not (data / "reason_judgments_v2.csv").exists() and not (data / "reason_judgments_v2.meta.json").exists()
 
 
-def test_prompt_carries_question_card_reason_and_evidence(data):
+def test_prompt_carries_question_card_and_reason_but_no_evidence(data):
     model = Model()
     assert start(data, "--approve", "calls6", model=model) == 0
     request = model.requests[0]
@@ -128,7 +128,8 @@ def test_prompt_carries_question_card_reason_and_evidence(data):
     assert request["systemInstruction"] == {"parts": [{"text": "검수 지시 원문"}]}
     assert request["generationConfig"]["maxOutputTokens"] == 250 and request["generationConfig"]["temperature"] == 0
     assert request["generationConfig"]["responseSchema"] == reasons.SCHEMA
-    assert "[요청] q1 잔잔한 영화" in text and f"[이유] {helpers.REASON}" in text and "[근거] overview" in text
+    assert "[요청] q1 잔잔한 영화" in text and f"[이유] {helpers.REASON}" in text
+    assert "evidence" not in json.dumps(request, ensure_ascii=False)  # 근거는 묻지 않는다(이슈 #76)
     # 작품 정보는 서비스의 후보 카드 형식이다. 칸의 위치는 비워 보여 준다
     assert "- content_key: movie:1 | slot: -" in text and "줄거리: " + "가" * 250 + "\n" in text
     # 서비스의 후보 카드와 같은 값이다: 검색 함수가 주는 장르 이름·OTT 이름, 출연 앞의 3명과 감독(Codex F-RJ001)
@@ -147,13 +148,16 @@ def test_card_of_a_tv_series_names_its_kind_and_creator(data):
     assert "드라마 | 제목: 꿈의 설계자 (2020) | 장르: Drama | 2시즌 16화" in text and "/ 제작: 작가1\n" in text
 
 
-def test_reason_without_evidence_is_shown_as_none(data):
+def test_old_runs_with_evidence_are_judged_the_same_way(data):
+    """예전 실행 결과에 evidence가 남아 있어도 읽지 않는다. 판정 ID와 질문이 같다(기준 실행을 새 기준으로 다시 판정)."""
+    plain = Model()
+    start(data, "--approve", "calls6", model=plain)
     rows = [rec("q1"), *FULL[1:]]
-    rows[0]["response"]["recommendations"][0]["evidence"] = []
+    rows[0]["response"]["recommendations"][0]["evidence"] = ["overview", "tags"]
     write_run(data, name="e2e-2", rows=rows)
-    model = Model()
-    start(data, "--approve", "calls6", model=model, e2e="e2e-2")
-    assert "[근거] 없음" in model.requests[0]["contents"][0]["parts"][0]["text"]
+    again = Model()
+    assert start(data, "--approve", "calls6", model=again, run="r2", e2e="e2e-2") == 0
+    assert again.requests == []  # 이미 같은 판정이 있다(evidence가 ID에 들어가지 않는다)
 
 
 # ---------------------------------------------------------------- 판정 기록
@@ -165,17 +169,17 @@ def test_real_run_records_every_verdict_and_the_standard(data):
     assert start(data, "--approve", "calls6", model=model) == 0
     rows, done = record_of(data), summary_of(data)
     assert len(rows) == 6 and len(model.requests) == 6 and done["sent"] == 6 and done["left"] == 0
-    assert [rows[1][name] for name in reasons.VERDICTS] == ["false", "true", "true", "true"]
+    assert [rows[1][name] for name in reasons.VERDICTS] == ["false", "true", "true"]
     assert rows[1]["note"] == "수상 내역은 정보에 없다" and rows[0]["note"] == ""
     assert {row["qid"] for row in rows} == {"q1", "q2"} and len({row["id"] for row in rows}) == 6
-    saved = json.loads((data / "reason_judgments.meta.json").read_text(encoding="utf-8"))
+    saved = json.loads((data / "reason_judgments_v2.meta.json").read_text(encoding="utf-8"))
     assert saved == {
         "model": "m",
         "thinking": "budget0",
-        "rubric": sha(data / "reason_rubric.json"),
+        "rubric": sha(data / "reason_rubric_v2.json"),
         "questions": sha(data / "questions.csv"),
     }
-    assert done["recordAfter"] == sha(data / "reason_judgments.csv") and done["recordBefore"] is None
+    assert done["recordAfter"] == sha(data / "reason_judgments_v2.csv") and done["recordBefore"] is None
 
 
 def test_second_run_judges_nothing_already_recorded(data):
@@ -200,9 +204,9 @@ def test_changed_reason_is_a_new_judgment(data):
 
 
 def test_missing_or_malformed_verdicts_are_not_recorded(data):
-    """evidence_ok가 빠진 응답도 판정하지 않은 것으로 남긴다(평가 v4는 참으로 봤다. Codex F-RJ002)."""
-    assert "evidence_ok" in reasons.SCHEMA["required"]
-    partial = {"supported": True, "spoiler": False, "connects_to_request": True}  # evidence_ok가 없다
+    """판정이 하나라도 빠진 응답은 판정하지 않은 것으로 남긴다(Codex F-RJ002). 근거 판정은 묻지 않는다(이슈 #76)."""
+    assert reasons.SCHEMA["required"] == ["supported", "spoiler", "connects_to_request"]
+    partial = {"supported": True, "spoiler": False}  # connects_to_request가 없다
     wrong = GOOD | {"supported": "yes"}
     model = Model(partial, wrong, {"spoiler": False}, httpx.Response(200, text="JSON이 아니다"))
     assert start(data, "--approve", "calls6", model=model) == 1
@@ -213,7 +217,7 @@ def test_missing_or_malformed_verdicts_are_not_recorded(data):
 def test_cap_is_checked_before_sending_and_stops_the_run_when_reached(data):
     with pytest.raises(SystemExit, match="필요한 최초 시도"):
         start(data, "--approve", "calls5", model=Model())
-    assert not (data / "out" / "r1").exists() and not (data / "reason_judgments.csv").exists()
+    assert not (data / "out" / "r1").exists() and not (data / "reason_judgments_v2.csv").exists()
     busy = httpx.Response(503)
     model = Model(busy, busy, GOOD)  # 첫 이유에 3번을 쓴다. 상한 6이면 네 번째 이유에서 멈춘다
     assert start(data, "--approve", "calls6", model=model) == 1
@@ -280,10 +284,10 @@ def test_both_queries_join_only_the_document_the_service_searches():
 
 def test_record_made_with_other_questions_or_another_rubric_is_not_extended(data):
     start(data, "--approve", "calls6")
-    (data / "reason_rubric.json").write_text(json.dumps(RUBRIC | {"system": "다른 지시"}), encoding="utf-8")
+    (data / "reason_rubric_v2.json").write_text(json.dumps(RUBRIC | {"system": "다른 지시"}), encoding="utf-8")
     with pytest.raises(SystemExit, match="기준이 이번 실행과 달라 섞지 않는다.*rubric"):
         start(data, "--approve", "calls6", run="r2")
-    (data / "reason_judgments.meta.json").unlink()
+    (data / "reason_judgments_v2.meta.json").unlink()
     with pytest.raises(SystemExit, match="기준 파일"):
         start(data, "--approve", "calls6", run="r3")
 
@@ -293,14 +297,15 @@ def test_record_made_with_other_questions_or_another_rubric_is_not_extended(data
     [
         {"system": "지시"},
         {"system": "", "template": RUBRIC["template"]},
-        RUBRIC | {"template": "[요청] {{question}} {{card}} {{reason}}"},
+        RUBRIC | {"template": "[요청] {{question}} {{card}}"},
+        RUBRIC | {"template": RUBRIC["template"] + " {{evidence}}"},  # 근거는 더 묻지 않는다
         RUBRIC | {"template": RUBRIC["template"] + " {{question}}"},
         RUBRIC | {"template": RUBRIC["template"] + " {{other}}"},
     ],
 )
-def test_rubric_must_have_the_instruction_and_the_four_placeholders_once(data, rubric):
-    (data / "reason_rubric.json").write_text(json.dumps(rubric, ensure_ascii=False), encoding="utf-8")
-    with pytest.raises(SystemExit, match="reason_rubric.json"):
+def test_rubric_must_have_the_instruction_and_the_three_placeholders_once(data, rubric):
+    (data / "reason_rubric_v2.json").write_text(json.dumps(rubric, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(SystemExit, match="reason_rubric_v2.json"):
         start(data, "--dry-run")
 
 
@@ -322,20 +327,21 @@ def judged(done, name):
     return next(item for item in done["limits"] if item["지표"] == name)
 
 
-def test_score_reports_the_three_reason_metrics_once_every_reason_is_judged(data):
+def test_score_reports_the_reason_metrics_once_every_reason_is_judged(data):
     before = scored(data, "s0")
-    assert [judged(before, name)["판정"] for name in score.NOT_JUDGED] == ["판정 없음"] * 3
+    assert [judged(before, name)["판정"] for name in score.NOT_JUDGED] == ["판정 없음"] * 2
     assert "미판정 6건" in judged(before, "충실도")["참고"] and before["summary"]["충실도"] is None
-    bad = GOOD | {"supported": False, "spoiler": True, "evidence_ok": False, "connects_to_request": False}
+    bad = GOOD | {"supported": False, "spoiler": True, "connects_to_request": False}
     start(data, "--approve", "calls6", model=Model(bad))
     done = scored(data)
     summary = done["summary"]
     assert summary["추천 이유 판정"] == {"대상": 6, "판정됨": 6, "미판정": 0}
-    assert (summary["충실도"], summary["스포일러"], summary["출처 근거율"]) == (0.833, 0.167, 0.833)
+    assert (summary["충실도"], summary["스포일러"]) == (0.833, 0.167) and "출처 근거율" not in summary
     assert summary["요청과 연결(참고)"] == 0.833
     assert judged(done, "충실도") == {"지표": "충실도", "값": 0.833, "건수": "5/6", "기준": ">= 0.98", "판정": "미달"}
-    assert judged(done, "스포일러")["판정"] == "미달" and judged(done, "출처 근거율")["건수"] == "5/6"
-    assert done["inputs"]["reasonJudgments"] == sha(data / "reason_judgments.csv")
+    assert judged(done, "스포일러")["판정"] == "미달"
+    assert all(item["지표"] != "출처 근거율" for item in done["limits"])
+    assert done["inputs"]["reasonJudgments"] == sha(data / "reason_judgments_v2.csv")
 
 
 def test_score_gives_no_value_while_any_reason_is_unjudged(data):
@@ -368,7 +374,7 @@ def test_score_lists_which_reasons_are_unjudged_and_why(data):
 def test_score_passes_when_every_reason_is_fine(data):
     start(data, "--approve", "calls6")
     done = scored(data)
-    assert [judged(done, name)["판정"] for name in score.NOT_JUDGED] == ["통과"] * 3
+    assert [judged(done, name)["판정"] for name in score.NOT_JUDGED] == ["통과"] * 2
 
 
 def test_score_does_not_reuse_judgments_of_other_reasons_or_other_questions(data):
@@ -376,7 +382,7 @@ def test_score_does_not_reuse_judgments_of_other_reasons_or_other_questions(data
     write_run(data, name="e2e-2", rows=[rec("q1", reason="다른 이유예요."), *FULL[1:]])
     done = scored(data, run="e2e-2")
     assert done["summary"]["추천 이유 판정"] == {"대상": 6, "판정됨": 3, "미판정": 3}
-    meta = data / "reason_judgments.meta.json"
+    meta = data / "reason_judgments_v2.meta.json"
     meta.write_text(
         json.dumps(json.loads(meta.read_text(encoding="utf-8")) | {"questions": "0" * 64}), encoding="utf-8"
     )
@@ -386,7 +392,7 @@ def test_score_does_not_reuse_judgments_of_other_reasons_or_other_questions(data
 
 def test_malformed_record_is_refused(data):
     start(data, "--approve", "calls6")
-    path = data / "reason_judgments.csv"
+    path = data / "reason_judgments_v2.csv"
     lines = path.read_text(encoding="utf-8").splitlines()
     path.write_text("\n".join([*lines, lines[1]]) + "\n", encoding="utf-8")  # 같은 판정이 두 번
     with pytest.raises(SystemExit, match="같은 판정이 두 번"):

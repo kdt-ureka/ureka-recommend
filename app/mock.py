@@ -145,7 +145,6 @@ def respond(settings: Settings, request: RagRequest) -> dict:
         {
             "contentId": identity,
             "reason": FALLBACK_REASON if fallback else f"모의 추천 이유입니다({index}).",
-            "evidence": ["overview"],
         }
         for index, identity in enumerate(available[:wanted], start=1)
     ]

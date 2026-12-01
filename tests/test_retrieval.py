@@ -207,7 +207,7 @@ def test_chat_search_returns_three_and_records_every_executed_stage(world):
     meta = data["metadata"]
     assert (meta["mappingVersion"], meta["policyVersion"]) == ("synthetic-map", "rag-rerank-v2")
     assert set(meta["execution"]) == {"interpret", "embedding", "search", "generate"}
-    assert meta["promptVersions"]["interpret"] == "interp-v3.2.1" and meta["promptVersions"]["generate"] == "gen-v4.1"
+    assert meta["promptVersions"]["interpret"] == "interp-v3.2.1" and meta["promptVersions"]["generate"] == "gen-v4.4"
     assert fake.embed_texts == ["잔잔한 영화"]  # 해석이 만든 최종 검색 문장
     spec = fake.db_calls[0]
     assert (spec["relevance_limit"], spec["famous_limit"]) == (10, 5) and spec["policy_version"] == "rag-rerank-v2"
@@ -496,7 +496,7 @@ def test_genre_search_skips_interpretation_and_records_only_executed_stages(worl
     assert fake.embed_texts == ["드라마, SF, 스릴러 작품"]
     meta = data["metadata"]
     assert set(meta["execution"]) == {"embedding", "search", "generate"}
-    assert meta["promptVersions"] == {"interpret": None, "generate": "gen-v4.1", "backfill": None}
+    assert meta["promptVersions"] == {"interpret": None, "generate": "gen-v4.4", "backfill": None}
     assert (
         data["interpretation"]["intent"] == "recommend"
         and data["interpretation"]["semanticQuery"] == fake.embed_texts[0]

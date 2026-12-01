@@ -119,7 +119,7 @@ def test_unset_fields_are_omitted_not_null(client):
     data = ok(client, body())
     assert data["interpretation"]["filters"] == {}
     assert data["interpretation"]["effectiveConditions"] == {}
-    assert set(data["recommendations"][0]) == {"contentId", "reason", "evidence"}
+    assert set(data["recommendations"][0]) == {"contentId", "reason"}  # evidence는 계약에서 뺐다(이슈 #76)
     assert data["metadata"]["execution"] == {} and data["metadata"]["ignoredConditions"] == []
 
 
