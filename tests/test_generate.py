@@ -10,7 +10,6 @@ from app.candidates import CandidateSet
 from app.generate import (
     BACKFILL_SCHEMA,
     BACKFILL_SYSTEM,
-    EVIDENCE_NOTE,
     GEN_SCHEMA,
     GEN_SYSTEM,
     backfill_input,
@@ -37,6 +36,28 @@ def test_gen_prompt_is_the_adopted_original():
 @pytest.mark.skipif(not AI_DOCS_GEN.exists(), reason="ureka-ai-docs 사본은 CI에 없다(로컬에서만 원문과 직접 대조)")
 def test_gen_prompt_matches_ai_docs_copy_byte_for_byte():
     assert (PROMPTS / "gen-v4.1.txt").read_bytes() == AI_DOCS_GEN.read_bytes()
+
+
+def test_released_prompt_files_are_never_edited():
+    """배포한 버전 파일은 고치지 않고 새 버전 파일을 만든다(app/prompts/README.md). gen-v4.1은 위 시험이 지킨다."""
+    digest = hashlib.sha256((PROMPTS / "backfill-v0.txt").read_bytes()).hexdigest()
+    assert digest == "92073b0d01bd7a4e887b9682929215fad6f0ef1ba08ff88fcee3aadf60b497ea"
+
+
+def test_current_prompts_only_drop_the_evidence_rule():
+    """gen-v4.4·backfill-v2은 이전 버전에서 근거(evidence) 규칙만 지우고 뒤 번호를 당겼다(이슈 #76)."""
+    for old, new in (("gen-v4.1.txt", GEN_SYSTEM), ("backfill-v0.txt", BACKFILL_SYSTEM)):
+        lines = (PROMPTS / old).read_text(encoding="utf-8").splitlines()
+        before = [line for line in lines if "9. evidence" not in line]
+        after = new.splitlines()
+        renumber = {f"{n}. ": f"{n - 1}. " for n in range(10, 14)}
+        expected = []
+        for line in before:
+            head = line[:4]
+            expected.append(renumber[head] + line[4:] if head in renumber else line)
+        expected = [line.replace("evidence와 matched_conditions는", "matched_conditions는") for line in expected]
+        assert after == expected
+    assert "evidence" not in GEN_SYSTEM and "evidence" not in BACKFILL_SYSTEM
 
 
 def test_backfill_prompt_reuses_reason_and_safety_rules_verbatim():
@@ -68,9 +89,10 @@ def test_schema_has_no_empty_string_enum_and_requires_every_property(schema):
 def test_schema_enums_match_the_contract():
     pick = GEN_SCHEMA["properties"]["picks"]["items"]["properties"]
     assert pick["slot"]["enum"] == ["relevance", "famous"]
-    assert pick["evidence"]["items"]["enum"] == ["overview", "tags", "situations", "genres", "runtime", "cast"]
     item = BACKFILL_SCHEMA["properties"]["items"]["items"]["properties"]
-    assert item["evidence"]["items"]["enum"] == pick["evidence"]["items"]["enum"]
+    assert "evidence" not in pick and "evidence" not in item  # 계약에서 뺐다(이슈 #76)
+    assert set(pick) == {"content_key", "slot", "reason", "matched_conditions"}
+    assert set(item) == {"content_key", "suitable", "reason", "matched_conditions"}
 
 
 def test_movie_card_follows_catalog_format():
@@ -109,13 +131,11 @@ def test_card_has_no_list_of_evidence_names():
     assert card(bare).endswith("  출연: 정보 없음")
 
 
-def test_inputs_restate_the_evidence_rule_without_pointing_at_a_list():
+def test_inputs_do_not_mention_evidence():
     candidates = CandidateSet(relevance=[make_tv(6)], famous=[])
     for text in (generation_input("질문", "", candidates), backfill_input("질문", "", [make_tv(6)])):
-        assert EVIDENCE_NOTE in text and "근거 가능" not in text
-        assert "실제로 쓴 정보의 이름만" in text and "TV 작품에는 runtime을 쓰지 않는다" in text
-        assert "시즌·회차는 설명 재료일 뿐 근거 이름이 아니다" in text
-        assert text.index(EVIDENCE_NOTE) < text.index("- content_key:")  # 후보 목록보다 앞
+        assert "evidence" not in text and "근거 가능" not in text
+        assert text.startswith("<사용자 요청>질문</사용자 요청>\n<해석된 조건>없음</해석된 조건>\n\n[")
 
 
 def test_card_marks_missing_values_instead_of_inventing():
@@ -192,16 +212,14 @@ GOOD_PICK = {
     "content_key": "movie:1",
     "slot": "relevance",
     "reason": "잔잔해서 좋아요.",
-    "evidence": ["overview"],
     "matched_conditions": [],
 }
 
 
 def test_parse_generation_accepts_the_expected_shape():
     parsed = parse_generation({"picks": [GOOD_PICK], "notice": None})
-    assert (
-        parsed.notice is None and parsed.picks[0].content_key == "movie:1" and parsed.picks[0].evidence == ["overview"]
-    )
+    assert parsed.notice is None and parsed.picks[0].content_key == "movie:1"
+    assert parsed.picks[0].reason == "잔잔해서 좋아요."
     assert parse_generation({"picks": [], "notice": "조건을 조금 바꿔 보세요."}).notice == "조건을 조금 바꿔 보세요."
 
 
@@ -218,8 +236,6 @@ def test_parse_generation_accepts_the_expected_shape():
         {"picks": ["x"], "notice": None},
         {"picks": [{**GOOD_PICK, "content_key": 1}], "notice": None},
         {"picks": [{**GOOD_PICK, "reason": None}], "notice": None},
-        {"picks": [{**GOOD_PICK, "evidence": "overview"}], "notice": None},
-        {"picks": [{**GOOD_PICK, "evidence": ["overview", 3]}], "notice": None},
         {"picks": [{**GOOD_PICK, "matched_conditions": "x"}], "notice": None},
         {"picks": [{k: v for k, v in GOOD_PICK.items() if k != "slot"}], "notice": None},
     ],
@@ -233,16 +249,13 @@ def good_item(**changes):
         "content_key": "movie:2",
         "suitable": True,
         "reason": "맞아요.",
-        "evidence": ["tags"],
         "matched_conditions": [],
         **changes,
     }
 
 
 def test_parse_backfill_reads_one_answer_per_item():
-    answers = parse_backfill(
-        {"items": [good_item(), good_item(content_key="movie:3", suitable=False, reason="", evidence=[])]}
-    )
+    answers = parse_backfill({"items": [good_item(), good_item(content_key="movie:3", suitable=False, reason="")]})
     assert [(a.content_key, a.suitable) for a in answers] == [("movie:2", True), ("movie:3", False)]
     assert parse_backfill({"items": []}) == []
 
@@ -257,7 +270,6 @@ def test_parse_backfill_reads_one_answer_per_item():
         {"items": [good_item(content_key=2)]},
         {"items": [good_item(suitable="true")]},
         {"items": [good_item(reason=None)]},
-        {"items": [good_item(evidence=[1])]},
         {"items": [good_item(matched_conditions="x")]},
         {"items": [good_item(), {"content_key": "movie:3"}]},  # 항목 하나라도 모양이 틀리면 전체가 형식 오류
     ],

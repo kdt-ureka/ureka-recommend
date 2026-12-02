@@ -9,7 +9,6 @@ from app.select import (
     REASON_MAX,
     accept_backfill,
     backfill_candidates,
-    clean_evidence,
     fallback_picks,
     ranked,
     tidy_text,
@@ -18,8 +17,8 @@ from app.select import (
 from tests.fakes import content_id, make_candidate, make_set, make_tv
 
 
-def raw(key: str, slot: str = "relevance", reason: str = "잔잔해서 좋아요.", evidence=("overview",)) -> RawPick:
-    return RawPick(key, slot, reason, list(evidence))
+def raw(key: str, slot: str = "relevance", reason: str = "잔잔해서 좋아요.") -> RawPick:
+    return RawPick(key, slot, reason)
 
 
 def keys(validation) -> list[str]:
@@ -44,8 +43,6 @@ def test_three_relevance_picks_are_fine_when_no_famous_fits():
         (raw("movie:11", "relevance"), "SLOT_MISMATCH"),  # 유명작 후보를 관련도 칸으로 표시
         (raw("movie:1", "famous"), "SLOT_MISMATCH"),
         (raw("movie:1", reason="   "), "REASON_EMPTY"),
-        (raw("movie:1", evidence=[]), "EVIDENCE_UNSUPPORTED"),
-        (raw("movie:1", evidence=["poster", "score"]), "EVIDENCE_UNSUPPORTED"),  # 계약에 없는 근거 이름
     ],
 )
 def test_each_rule_violation_drops_only_that_pick(pick, reason):
@@ -87,20 +84,23 @@ def test_fourth_pick_is_cut():
     assert keys(result) == ["movie:1", "movie:2", "movie:3"] and result.dropped == {"movie:4": "OVER_LIMIT"}
 
 
-def test_evidence_is_limited_to_real_fields_in_order_without_duplicates():
-    tv = make_tv(1)  # runtime 데이터가 없는 TV
-    candidates = CandidateSet(relevance=[tv], famous=[])
-    result = validate_generation([raw("tv:1", evidence=["runtime", "genres", "genres", "overview"])], candidates, set())
-    assert result.picks[0].evidence == ["genres", "overview"]  # TV runtime은 근거가 아니다
-    only_runtime = validate_generation([raw("tv:1", evidence=["runtime"])], candidates, set())
-    assert only_runtime.picks == [] and only_runtime.dropped == {"tv:1": "EVIDENCE_UNSUPPORTED"}
-    with_value = CandidateSet(relevance=[make_tv(2, runtime_minutes=45)], famous=[])  # 값이 들어와도 TV는 같다
-    refused = validate_generation([raw("tv:2", evidence=["runtime"])], with_value, set())
-    assert refused.picks == [] and refused.dropped == {"tv:2": "EVIDENCE_UNSUPPORTED"}
+def test_picks_no_longer_carry_evidence():
+    """evidence는 계약에서 뺐다(이슈 #76). 근거 이름 때문에 작품을 빼는 규칙(EVIDENCE_UNSUPPORTED)도 없다."""
+    result = validate_generation([raw("tv:1")], CandidateSet(relevance=[make_tv(1)], famous=[]), set())
+    assert keys(result) == ["tv:1"] and result.dropped == {}
+    assert not hasattr(result.picks[0], "evidence")
 
 
-def test_clean_evidence_ignores_unknown_names():
-    assert clean_evidence(["cast", "unknown", "overview"], make_candidate(1)) == ["cast", "overview"]
+def test_has_card_info_counts_any_shown_field_and_ignores_tv_runtime():
+    bare = dict(overview=None, tags=[], situations=[], genres=[], runtime_minutes=None, cast=[], crew=None)
+    assert not make_candidate(1, **bare).has_card_info()
+    assert not make_candidate(1, **{**bare, "overview": "   "}).has_card_info()  # 공백뿐인 줄거리는 정보가 아니다
+    for field, value in (("overview", "줄거리"), ("tags", ["t"]), ("situations", ["s"]), ("genres", ["g"])):
+        assert make_candidate(1, **{**bare, field: value}).has_card_info()
+    assert make_candidate(1, **{**bare, "runtime_minutes": 100}).has_card_info()
+    assert make_candidate(1, **{**bare, "cast": ["배우"]}).has_card_info()
+    assert make_candidate(1, **{**bare, "crew": "감독"}).has_card_info()
+    assert not make_tv(2, **{**bare, "runtime_minutes": 45}).has_card_info()  # TV 러닝타임은 정보로 세지 않는다
 
 
 def test_ranked_is_by_score_and_stable():
@@ -159,7 +159,7 @@ def test_backfill_never_uses_famous_candidates_and_stops_when_exhausted():
     assert chosen(two, picks_of(two, raw("movie:1")), count=2) == ["movie:2"]  # 후보가 모자라면 있는 만큼만
 
 
-def test_backfill_skips_candidates_without_any_evidence_field():
+def test_backfill_skips_candidates_without_any_card_info():
     empty = make_candidate(
         2, overview=None, tags=[], situations=[], genres=[], runtime_minutes=None, cast=[], crew=None
     )
@@ -169,19 +169,17 @@ def test_backfill_skips_candidates_without_any_evidence_field():
 
 
 def answer(key="movie:2", **changes) -> BackfillAnswer:
-    return BackfillAnswer(
-        **{"content_key": key, "suitable": True, "reason": "맞아요.", "evidence": ["tags"], **changes}
-    )
+    return BackfillAnswer(**{"content_key": key, "suitable": True, "reason": "맞아요.", **changes})
 
 
-def test_accept_backfill_only_for_suitable_answers_with_real_evidence():
+def test_accept_backfill_only_for_suitable_answers_with_a_reason():
     c = make_candidate(2)
     accepted = accept_backfill(answer(), c)
-    assert accepted.reason == "맞아요." and accepted.evidence == ["tags"] and accepted.fixed is False
+    assert accepted.reason == "맞아요." and accepted.fixed is False
     assert accept_backfill(answer(suitable=False), c) is None  # AI가 요청에 맞지 않는다고 답함 = 거절
     assert accept_backfill(answer(reason=" "), c) is None
-    assert accept_backfill(answer(evidence=[]), c) is None
-    assert accept_backfill(answer("tv:3", evidence=["runtime"]), make_tv(3)) is None  # TV runtime은 근거가 아님
+    assert accept_backfill(answer(reason="가" * (REASON_MAX + 1)), c) is None
+    assert accept_backfill(answer("tv:3"), make_tv(3)).reason == "맞아요."  # TV도 근거 이름 없이 받는다
     assert accept_backfill(None, c) is None  # 항목이 없음
     assert accept_backfill(answer("movie:9"), c) is None  # 다른 작품의 항목
 
@@ -193,7 +191,6 @@ def test_fallback_is_two_relevance_plus_one_famous_by_score_with_fixed_reason():
     picks = fallback_picks(make_set(), set())
     assert [p.candidate.content_key for p in picks] == ["movie:1", "movie:2", "movie:11"]
     assert all(p.fixed and p.reason == FALLBACK_REASON for p in picks)
-    assert [p.evidence for p in picks] == [["genres"]] * 3
 
 
 def test_fallback_orders_by_score_not_input_order():
@@ -232,15 +229,14 @@ def test_fallback_gives_fewer_than_three_when_candidates_run_out():
     assert fallback_picks(make_set(relevance=0, famous=0), set()) == []
 
 
-def test_fallback_uses_only_real_evidence_fields_and_skips_candidates_without_any():
+def test_fallback_skips_candidates_without_any_card_info():
+    """정보가 하나도 없는 작품은 대체 추천에 넣지 않는다. 예전 근거 필드 검사가 하던 일을 그대로 남긴다(이슈 #76)."""
     bare = make_candidate(1, overview=None, tags=[], situations=[], genres=[], runtime_minutes=None, cast=[], crew=None)
     only_overview = make_candidate(2, genres=[], tags=[], situations=[], runtime_minutes=None, cast=[], crew=None)
-    candidates = CandidateSet(relevance=[bare, only_overview, make_candidate(3)], famous=[])
+    bare_tv = make_tv(4, overview=None, tags=[], situations=[], genres=[], runtime_minutes=45, cast=[], crew=None)
+    candidates = CandidateSet(relevance=[bare, only_overview, bare_tv, make_candidate(3)], famous=[])
     picks = fallback_picks(candidates, set())
-    assert [(p.candidate.content_key, p.evidence) for p in picks] == [
-        ("movie:2", ["overview"]),
-        ("movie:3", ["genres"]),
-    ]
+    assert [p.candidate.content_key for p in picks] == ["movie:2", "movie:3"]
 
 
 def test_reason_is_flattened_and_capped_not_truncated():

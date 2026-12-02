@@ -8,7 +8,7 @@
 
 from dataclasses import dataclass, field
 
-from app.candidates import CONTROL, EVIDENCE_ORDER, Candidate, CandidateSet
+from app.candidates import CONTROL, Candidate, CandidateSet
 from app.generate import BackfillAnswer, RawPick
 from app.messages import FALLBACK_REASON
 
@@ -18,15 +18,12 @@ MAX_PICKS = 3
 # 프롬프트는 이유를 1~2문장(80자 안팎)으로 요구한다.
 REASON_MAX = 500
 NOTICE_MAX = 300
-# 고정 이유("요청 조건에 가까운 작품")의 근거로 쓸 필드 우선순위. 후보에 실제 있는 필드만 쓴다.
-FIXED_EVIDENCE_ORDER = ("genres", "overview", "tags", "situations", "cast", "runtime")
 
 
 @dataclass(frozen=True)
 class Pick:
     candidate: Candidate
     reason: str
-    evidence: list[str]
     fixed: bool = False  # True면 고정 대체 이유(M5), 생성 AI가 쓴 이유가 아니다
 
 
@@ -44,16 +41,6 @@ def tidy_text(text: str) -> str:
 def ranked(candidates: list[Candidate]) -> list[Candidate]:
     """점수 내림차순. 같으면 입력 순서를 지킨다(안정 정렬)."""
     return sorted(candidates, key=lambda c: -c.score)
-
-
-def clean_evidence(evidence: list[str], candidate: Candidate) -> list[str]:
-    """후보에 실제 있는 근거 필드만, 순서를 지키고 중복 없이 남긴다. 없는 필드(예: TV의 runtime)는 뺀다."""
-    available = candidate.evidence_available()
-    kept: list[str] = []
-    for name in evidence:
-        if name in EVIDENCE_ORDER and name in available and name not in kept:
-            kept.append(name)
-    return kept
 
 
 def _collections(picks: list[Pick]) -> set[int]:
@@ -86,15 +73,12 @@ def validate_generation(raw_picks: list[RawPick], candidates: CandidateSet, excl
             reason = "REASON_EMPTY"
         elif len(tidy_text(raw.reason)) > REASON_MAX:
             reason = "REASON_TOO_LONG"
-        evidence = clean_evidence(raw.evidence, candidate)
-        if reason is None and not evidence:
-            reason = "EVIDENCE_UNSUPPORTED"  # 이유에 쓴 근거가 후보에 실제 없는 필드뿐
         if reason is None and len(result.picks) >= MAX_PICKS:
             reason = "OVER_LIMIT"
         if reason is not None:
             result.dropped[key] = reason
             continue
-        result.picks.append(Pick(candidate, tidy_text(raw.reason), evidence))
+        result.picks.append(Pick(candidate, tidy_text(raw.reason)))
     return result
 
 
@@ -103,8 +87,8 @@ def backfill_candidates(
 ) -> list[Candidate]:
     """보충할 관련도 후보를 코드가 점수 순으로 `count`편까지 정한다(D54: 고르기는 코드, AI는 이유만).
 
-    이미 고른 작품, 검증에서 빠진 작품, 제외 목록, 같은 collection은 건너뛴다. 근거로 쓸 필드가 하나도 없는 후보도
-    건너뛴다(이유와 근거를 만들 수 없다). 이번에 함께 정한 후보끼리도 같은 collection이면 한 편만 정한다.
+    이미 고른 작품, 검증에서 빠진 작품, 제외 목록, 같은 collection은 건너뛴다. 작품 정보가 하나도 없는 후보도
+    건너뛴다(이유를 쓸 재료가 없다). 이번에 함께 정한 후보끼리도 같은 collection이면 한 편만 정한다.
     """
     taken = {p.candidate.content_key for p in picks}
     collections = _collections(picks)
@@ -116,7 +100,7 @@ def backfill_candidates(
             continue
         if c.collection_id is not None and c.collection_id in collections:
             continue
-        if not c.evidence_available():
+        if not c.has_card_info():
             continue
         chosen.append(c)
         taken.add(c.content_key)
@@ -126,22 +110,19 @@ def backfill_candidates(
 
 
 def accept_backfill(answer: BackfillAnswer | None, candidate: Candidate) -> Pick | None:
-    """보충 호출의 항목 하나를 확인한다. 항목이 없거나 부적합·근거 없음이면 None(그 칸은 비운다)."""
+    """보충 호출의 항목 하나를 확인한다. 항목이 없거나 부적합·이유가 비거나 너무 길면 None(그 칸은 비운다)."""
     if answer is None or answer.content_key != candidate.content_key or not answer.suitable:
         return None
     reason = tidy_text(answer.reason)
     if not reason or len(reason) > REASON_MAX:
         return None
-    evidence = clean_evidence(answer.evidence, candidate)
-    if not evidence:
-        return None
-    return Pick(candidate, reason, evidence)
+    return Pick(candidate, reason)
 
 
 def fallback_picks(candidates: CandidateSet, excluded_ids: set[str]) -> list[Pick]:
     """안전 대체(M5): 점수순 관련도 2 + 유명작 1에 고정 이유를 붙인다. 무작위가 아니다.
 
-    각 작품도 생성 결과와 같은 검증(제외 목록·같은 collection·근거 필드)을 통과해야 한다. 적합한 유명작이 없으면
+    각 작품도 생성 결과와 같은 검증(제외 목록·같은 collection·작품 정보 있음)을 통과해야 한다. 적합한 유명작이 없으면
     다음 관련도 후보를 쓰고, 수가 모자라면 모자란 대로 돌려준다(3편을 억지로 채우지 않는다).
     """
     picks: list[Pick] = []
@@ -154,10 +135,9 @@ def fallback_picks(candidates: CandidateSet, excluded_ids: set[str]) -> list[Pic
                 continue
             if c.content_id in excluded_ids or (c.collection_id is not None and c.collection_id in _collections(picks)):
                 continue
-            name = next((n for n in FIXED_EVIDENCE_ORDER if n in c.evidence_available()), None)
-            if name is None:
+            if not c.has_card_info():
                 continue
-            picks.append(Pick(c, FALLBACK_REASON, [name], fixed=True))
+            picks.append(Pick(c, FALLBACK_REASON, fixed=True))
 
     take(candidates.relevance, 2)
     take(candidates.famous, len(picks) + 1)  # 유명작은 최대 1편이다(관련도가 모자라도 유명작으로 채우지 않는다)

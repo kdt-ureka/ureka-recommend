@@ -193,7 +193,7 @@ async def backfill(
 
 
 def item(pick: Pick) -> dict:
-    return {"contentId": pick.candidate.content_id, "reason": pick.reason, "evidence": pick.evidence}
+    return {"contentId": pick.candidate.content_id, "reason": pick.reason}
 
 
 def assemble(

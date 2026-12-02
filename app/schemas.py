@@ -27,7 +27,6 @@ Nonblank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)
 PositiveInts = Annotated[list[Annotated[int, Field(gt=0)]], Field(max_length=100)]
 Names = Annotated[list[Nonblank], Field(max_length=100)]
 Source = Literal["FINAL_OVERRIDE", "CURRENT_TEXT", "SCREEN_SELECTION", "PREVIOUS_INTERPRETATION", "POLICY"]
-Evidence = Literal["overview", "tags", "situations", "genres", "runtime", "cast"]
 Stage = Literal["interpret", "embedding", "search", "generate", "backfill"]
 INTERPRETATION_MAX_BYTES = 32768
 EXCLUSION_MAX = 1000
@@ -259,15 +258,17 @@ class RagRequest(BaseModel):
 
 
 class RecommendationItem(StrictModel):
+    """추천 항목은 contentId·reason 두 칸이다. evidence는 계약에서 뺐다(공통 스키마 4.1절, 이슈 #76).
+
+    StrictModel이라 예전 형식이라도 evidence가 있으면 실패한다. chat 쪽은 전환 동안 선택 속성으로 받는다.
+    """
+
     contentId: str
     reason: Nonblank
-    evidence: list[Evidence] = Field(min_length=1, max_length=6)
 
     @model_validator(mode="after")
     def identity(self) -> Self:
         canonical_ids([self.contentId])
-        if len(set(self.evidence)) != len(self.evidence):
-            raise ValueError("Duplicate evidence")
         return self
 
 

@@ -15,7 +15,7 @@ from typing import Literal, Protocol
 
 from pydantic import Field, field_validator, model_validator
 
-from app.schemas import Evidence, Nonblank, Preferences, StrictModel, canonical_ids
+from app.schemas import Nonblank, Preferences, StrictModel, canonical_ids
 
 CONTENT_KEY = re.compile(r"^(movie|tv):[0-9]+$")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -70,29 +70,21 @@ class Candidate(StrictModel):
             raise ValueError("collection applies to movies only")  # 정본: 같은 collection 제외는 영화만
         return self
 
-    def evidence_available(self) -> set[str]:
-        """이 후보에 실제로 있는 근거 필드. 없는 필드는 근거로 쓰지 않는다(02 4절).
+    def has_card_info(self) -> bool:
+        """추천 이유를 쓸 작품 정보가 하나라도 있는가(줄거리·태그·추천 상황·장르·영화 러닝타임·출연/제작진).
 
-        runtime은 영화만 근거가 된다. TV는 러닝타임 데이터가 없는 것으로 보고(사용자 결정, 2026-11-18) 값이 들어와도
-        근거로 쓰지 않는다. 시즌·회차는 runtime 근거로 세지 않는다. 응답 전 근거 검증(`select.clean_evidence`)이 쓴다.
+        정보가 하나도 없는 후보는 보충과 안전 대체(M5)에서 건너뛴다. 예전에는 근거 필드 검사가 이 역할을 했다
+        (evidence는 계약에서 뺐다, 이슈 #76). TV는 러닝타임 데이터가 없는 것으로 본다(사용자 결정, 2026-11-18).
         """
-        available: set[str] = set()
-        if self.overview and self.overview.strip():
-            available.add("overview")
-        if self.tags:
-            available.add("tags")
-        if self.situations:
-            available.add("situations")
-        if self.genres:
-            available.add("genres")
-        if self.media_type == "movie" and self.runtime_minutes:
-            available.add("runtime")
-        if self.cast or self.crew:
-            available.add("cast")
-        return available
-
-
-EVIDENCE_ORDER: tuple[Evidence, ...] = ("overview", "tags", "situations", "genres", "runtime", "cast")
+        return bool(
+            (self.overview and self.overview.strip())
+            or self.tags
+            or self.situations
+            or self.genres
+            or (self.media_type == "movie" and self.runtime_minutes)
+            or self.cast
+            or self.crew
+        )
 
 
 class SearchSpec(StrictModel):

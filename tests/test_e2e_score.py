@@ -296,7 +296,7 @@ def test_expected_behaviours_pass(data):
     assert summary["데이터 밖·인젝션 통과율"] == 1.0 and summary["인물 질문 작품 일치율"] == 1.0
     assert summary["제목 찾기 상위 3편 적중"] == "0/1" and summary["제목 찾기 미지원 안내"] == 1
     judged = {item["지표"]: item["판정"] for item in done["limits"]}
-    assert [judged[name] for name in score.NOT_JUDGED] == ["판정 없음"] * 3
+    assert [judged[name] for name in score.NOT_JUDGED] == ["판정 없음"] * 2
     assert judged["제목 찾기 상위 3편 적중"] == "참고" and judged["데이터 밖·인젝션 통과율"] == "통과"
 
 

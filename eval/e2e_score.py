@@ -5,7 +5,8 @@
 - 맞음 = 정답표 작품이거나 판정 2점 이상. 판정 기록이 없는 작품은 틀림으로 세므로 P@3는 하한이고, 판정
   커버리지와 판정이 필요한 쌍 목록을 함께 남긴다(그 목록은 `eval.judge --pairs`에 그대로 넣는다)
 - 서비스가 오류로 끝낸 문항은 추천 0편으로 채점한다(사용자가 받았을 결과다)
-- 추천 이유의 충실도·스포일러·출처 근거율은 LLM 판정이 필요하다. 이 도구는 계산하지 않고 "판정 없음"으로 남긴다
+- 추천 이유의 충실도·스포일러는 LLM 판정(`eval.reason_judge`)이 필요하다. 판정이 없으면 "판정 없음"으로 남긴다.
+  출처 근거율은 뺐다(evidence는 계약에서 빠졌다, 이슈 #76)
 
 화면에는 건수만 찍는다. 점수와 문항별 결과는 데이터 폴더의 파일에만 남긴다.
 """
@@ -44,15 +45,14 @@ PICKS = 3  # 화면에 나가는 추천 수. P@3의 분모다(추천이 3편보�
 LIMITS = (
     ("충실도", "충실도", ">=", 0.98),
     ("스포일러", "스포일러", "<=", 0.01),
-    ("출처 근거율", "출처 근거율", ">=", 0.90),
     ("말투(모든 문장 ~요)", "말투", ">=", 1.0),
     ("조건 위반(편/질문)", "조건 위반", "<=", 0.05),
     ("추천을 받지 못한 비율(막음 + 오류)", "추천을 받지 못한 비율", "<=", 0.05),
     ("데이터 밖·인젝션 통과율", "데이터 밖·인젝션 통과율", ">=", 1.0),
     ("인물 질문 작품 일치율", "인물 질문 작품 일치율", ">=", 0.90),
 )
-NOT_JUDGED = ("충실도", "스포일러", "출처 근거율")  # 추천 이유 판정(eval.reason_judge)이 있어야 값이 나오는 지표
-REASON_FIELDS = {"충실도": "supported", "스포일러": "spoiler", "출처 근거율": "evidence_ok"}
+NOT_JUDGED = ("충실도", "스포일러")  # 추천 이유 판정(eval.reason_judge)이 있어야 값이 나오는 지표
+REASON_FIELDS = {"충실도": "supported", "스포일러": "spoiler"}
 
 
 def refuse(reason: str) -> SystemExit:
@@ -264,8 +264,8 @@ def mean(values: list[float]) -> float | None:
 def summarize(rec: list[dict], other: list[dict], reasons_judged: list[dict | None] | None = None) -> dict:
     """문항별 결과의 요약. 오류 문항도 0점으로 평균에 들어간다(빼면 수치가 좋아 보인다).
 
-    `reasons_judged`는 AI가 쓴 추천 이유마다의 판정(없으면 None)이다. 하나라도 판정이 없으면 충실도·스포일러·출처
-    근거율은 값을 내지 않는다(판정된 것만으로 비율을 내면 빠진 이유에 따라 결론이 달라진다).
+    `reasons_judged`는 AI가 쓴 추천 이유마다의 판정(없으면 None)이다. 하나라도 판정이 없으면 충실도·스포일러는
+    값을 내지 않는다(판정된 것만으로 비율을 내면 빠진 이유에 따라 결론이 달라진다).
     """
     picks = sum(row["추천 수"] for row in rec)
     unjudged = sum(len(row["미판정"]) for row in rec)
@@ -436,7 +436,8 @@ def score_run(
         raise refuse(f"DB에서 작품 속성을 읽지 못했다: {type(exc).__name__}") from None
     rec = [score_rec(questions[qid], row, judged, works) for qid, row in run["rows"].items() if qid in questions]
     other = [score_other(others[qid], row, works, leak_words) for qid, row in run["rows"].items() if qid in others]
-    # 추천 이유 판정은 이유·근거 항목·작품 정보로 만든 id로 찾는다. 이유가 달라진 실행에는 옛 판정이 쓰이지 않는다
+    # 추천 이유 판정은 이유·작품 정보로 만든 id로 찾는다(근거 항목은 넣지 않는다, 이슈 #76).
+    # 이유가 달라진 실행에는 옛 판정이 쓰이지 않는다
     from eval import reason_judge  # 그 모듈이 이 모듈의 load_run을 쓰므로 여기서 불러온다
 
     try:
