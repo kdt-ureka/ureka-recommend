@@ -218,9 +218,8 @@ def build_titles(spec: SearchSpec) -> dict:
     reference = list(spec.filters.get("referenceTitles") or [])
     exclude = list(spec.filters.get("excludeTitles") or [])
     if reference:
-        if spec.reference_weight is None:
-            raise violation("REFERENCE_WEIGHT_MISSING")  # 함수에 기본값이 없다. 비율 없이 제목만 보내지 않는다
         extra["reference_titles"] = reference
+        # 함수에 기본값이 없어 항상 함께 보낸다. 비율이 없거나 0~1 밖이면 validate_body가 보내기 전에 끝낸다
         extra["reference_weight"] = spec.reference_weight
     if exclude:
         extra["exclude_titles"] = exclude

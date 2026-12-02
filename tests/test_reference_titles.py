@@ -368,6 +368,34 @@ def test_probe_remembers_what_the_function_says_it_supports(monkeypatch, tmp_pat
         assert (TITLE_CAPABILITIES <= readiness.SEEN_CAPABILITIES) is expected
 
 
+def test_monitor_keeps_the_supported_names_of_the_last_successful_probe(monkeypatch, tmp_path):
+    from tests.test_readiness import Loop, make_settings
+    from tests.test_search_v2 import RULES
+
+    mapping = tmp_path / "map.json"
+    mapping.write_text(json.dumps(RULES))
+    results = iter([("ok", {"media", *TITLE_CAPABILITIES}), ("transient", None), ("ok", {"media"})])
+    seen = []
+
+    class Reporting(Loop):
+        async def probe(self, _settings, rules=None):
+            kind, names = next(results)
+            if names is not None:  # 실제 probe는 성공했을 때만 채운다
+                readiness.SEEN_CAPABILITIES.update(names)
+            return kind
+
+        async def sleep(self, seconds):
+            seen.append(getattr(self.holder.state, "search_capabilities", None))
+            await super().sleep(seconds)
+
+    loop = Reporting(monkeypatch, [], stop_after=4)
+    loop.run(make_settings(str(mapping)))
+    first, after_failure, rolled_back = seen[1:4]  # seen[0]은 첫 점검 전의 대기다
+    assert TITLE_CAPABILITIES <= first
+    assert after_failure == first  # 점검이 실패하면 마지막으로 확인한 값을 그대로 둔다
+    assert rolled_back == frozenset({"media"})  # 이전 점검의 이름이 남지 않는다(함수를 되돌린 환경)
+
+
 # 끝까지 연결 ----------------------------------------------------------------------------------
 
 
