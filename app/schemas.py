@@ -244,13 +244,16 @@ class RagRequest(BaseModel):
             raise ValueError("Invalid previousChangeNotApplied")
 
     def _check_notice_code(self) -> None:
-        """코드가 있으면 저장된 이전 해석과 맞아야 한다. 해석만으로 안내 여부를 추정하지는 않는다."""
+        """코드가 있으면 저장된 이전 해석과 맞아야 한다. 해석만으로 안내 여부를 추정하지는 않는다.
+
+        맞는 코드는 둘이다(5.1절 전환): 지금 우선순위로 고른 코드와, 기준 작품·제목 제외를 건너뛰고 고른 코드.
+        """
         previous = self.previousInterpretation
         if (
             self.requestKind == "GENRE"
             or previous is None
             or previous.intent not in {"recommend", "refine"}
-            or condition_notice.first_code(previous) != self.previousConditionNoticeCode
+            or self.previousConditionNoticeCode not in condition_notice.accepted_codes(previous)
         ):
             raise ValueError("Invalid previousConditionNoticeCode")
 
@@ -371,13 +374,15 @@ class RagResponse(StrictModel):
                 raise ValueError("Invalid change notice")
             return self
         if kind == "CONDITION_NOTICE":
-            # 코드는 최종 조건에서 우선순위로 고른 첫 코드와 같아야 한다. 검색하지 않았으므로 실행한 interpret만 둔다.
+            # 코드는 최종 조건에서 우선순위로 고른 첫 코드(①) 또는 기준 작품·제목 제외를 건너뛰고 고른 코드(②)다.
+            # 이 모델은 요청이 어느 쪽을 골랐는지 모른다. 고른 쪽과 같은지는 pipeline.checked가 확인한다(5.1절).
+            # 검색하지 않았으므로 실행한 interpret만 둔다.
             if (
                 intent not in {"recommend", "refine"}
                 or self.notice is not None
                 or self.aiGenerated
                 or self.messageCode not in condition_notice.PRIORITY
-                or self.messageCode != condition_notice.first_code(self.interpretation)
+                or self.messageCode not in condition_notice.accepted_codes(self.interpretation)
                 or set(self.metadata.execution) != {"interpret"}
             ):
                 raise ValueError("Invalid condition notice")
