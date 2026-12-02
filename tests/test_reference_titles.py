@@ -307,6 +307,24 @@ def test_candidate_whose_title_is_an_exclude_title_is_rejected_even_when_none_wa
     rejected(lambda: parsed(spec, result))
 
 
+@pytest.mark.parametrize(
+    ("asked", "shown"),
+    [
+        ("ΟΣ", "ος"),  # DB(libc)는 οσ와 ος로 다르게 본다. Python lower()는 둘 다 ος다
+        ("ÉTÉ", "été"),  # 영문 밖의 대소문자는 DB 로캘에 달렸다
+        ("인셉션", "인\u3000셉션"),  # 빈칸(U+0020)이 아닌 공백 문자
+        ("İstanbul", "istanbul"),
+    ],
+)
+def test_title_comparison_that_may_differ_from_the_database_does_not_reject(asked, shown):
+    # DB와 판정이 같다고 보장되지 않는 꼴로는 바른 응답을 503으로 끝내지 않는다(ID 대조는 그대로 한다)
+    for titles in ({"reference": [asked]}, {"exclude": [asked]}):
+        spec = build(title_spec(**titles))
+        result = with_titles(spec, make_result(spec, 2, 1, 0.0), [FOUND] if "reference" in titles else None)
+        result["relevance"][0]["title"] = shown
+        assert len(parsed(spec, result).relevance) == 2
+
+
 def test_candidate_whose_title_only_contains_the_asked_title_is_kept():
     spec = build(title_spec(["인셉션"], ["기생충"]))
     result = with_titles(spec, make_result(spec, 2, 1, 0.0), [FOUND], [[OTHER]])
