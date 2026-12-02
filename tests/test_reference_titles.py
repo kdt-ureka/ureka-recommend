@@ -8,6 +8,7 @@ Gemini·임베딩·content·검색 함수는 모두 가짜다(유료 호출 없�
 import copy
 import json
 import math
+import time
 
 import httpx
 import pytest
@@ -289,6 +290,51 @@ def test_no_reference_found_with_a_searched_pool_is_rejected():
     rejected(lambda: parsed(spec, result))
 
 
+@pytest.mark.parametrize("shown", ["인셉션", "인 셉션", " 인셉션 "])
+def test_candidate_whose_title_is_a_reference_title_is_rejected_even_under_another_id(shown):
+    # 함수가 고른 한 편(FOUND)과 다른 ID의 같은 제목 작품: 일치한 작품 전부가 빠졌어야 한다(3.5절)
+    spec = build(title_spec(["인셉션"]))
+    result = with_titles(spec, make_result(spec, 2, 1, 0.0), [FOUND])
+    result["relevance"][1]["title"] = shown
+    rejected(lambda: parsed(spec, result))
+
+
+@pytest.mark.parametrize("slot", ["relevance", "famous"])
+def test_candidate_whose_title_is_an_exclude_title_is_rejected_even_when_none_was_reported(slot):
+    spec = build(title_spec(exclude=["The Host"]))
+    result = with_titles(spec, make_result(spec, 2, 1, 0.0), exclude=[[]])  # 함수는 찾지 못했다고 함
+    result[slot][0]["title"] = "the  host"  # 띄어쓰기를 없애고 소문자로 맞추면 같은 제목
+    rejected(lambda: parsed(spec, result))
+
+
+def test_candidate_whose_title_only_contains_the_asked_title_is_kept():
+    spec = build(title_spec(["인셉션"], ["기생충"]))
+    result = with_titles(spec, make_result(spec, 2, 1, 0.0), [FOUND], [[OTHER]])
+    result["relevance"][0]["title"] = "인셉션 2"  # 부분 일치는 같은 제목이 아니다
+    result["relevance"][1]["title"] = "기생충: 흑백판"
+    assert len(parsed(spec, result).relevance) == 2
+
+
+@pytest.mark.parametrize("missing", sorted(TITLE_CAPABILITIES))
+@pytest.mark.parametrize("titles", [{"reference": ["인셉션"]}, {"exclude": ["기생충"]}], ids=["기준만", "제외만"])
+def test_result_of_a_title_request_must_report_both_supported_names(titles, missing):
+    # reference_titles는 applied_filters에 없어, 기준 작품만 있는 요청은 이 검사가 없으면 두 이름이 빠져도 통과한다
+    spec = build(title_spec(**titles))
+    result = with_titles(spec, make_result(spec, 2, 1, 0.0), [FOUND] if "reference" in titles else None)
+    parsed(spec, result)
+    result["metadata"]["capabilities"]["filters"].remove(missing)
+    rejected(lambda: parsed(spec, result))
+
+
+def test_result_of_a_request_without_titles_is_accepted_with_or_without_the_new_names():
+    spec = build(make_spec())
+    result = make_result(spec, 1, 0, 0.0)
+    assert not TITLE_CAPABILITIES & set(result["metadata"]["capabilities"]["filters"])
+    parsed(spec, result)  # 반영 전의 함수
+    result["metadata"]["capabilities"]["filters"] += sorted(TITLE_CAPABILITIES)
+    parsed(spec, result)  # 반영 뒤의 함수
+
+
 def test_title_matches_on_a_request_without_titles_is_rejected():
     spec = build(make_spec())
     result = make_result(spec, 1, 0, 0.0)
@@ -299,7 +345,15 @@ def test_title_matches_on_a_request_without_titles_is_rejected():
 # 요청마다의 판단 ------------------------------------------------------------------------------
 
 
-def fake_app(capabilities=None):
+def probed(capabilities, **changes):
+    """방금 성공한 준비 점검의 상태. changes로 위반·만료·연속 실패를 만든다."""
+    state = readiness.ProbeState(last_success=time.monotonic(), capabilities=frozenset(capabilities))
+    for name, value in changes.items():
+        setattr(state, name, value)
+    return state
+
+
+def fake_app(capabilities=None, **changes):
     class State:
         pass
 
@@ -307,7 +361,7 @@ def fake_app(capabilities=None):
         state = State()
 
     if capabilities is not None:
-        App.state.search_capabilities = frozenset(capabilities)
+        App.state.search_probe = probed(capabilities, **changes)
     return App
 
 
@@ -330,6 +384,28 @@ def switch(enabled=True):
 def test_titles_are_sent_only_when_switch_database_and_titles_all_allow(enabled, capabilities, filters, expected):
     state = interpretation(filters=filters)
     assert retrieval.title_search_supported(fake_app(capabilities), switch(enabled), state) is expected
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"fatal": True},  # 점검이 계약·설정·권한 위반을 확인함
+        {"last_success": -readiness.MAX_AGE_SECONDS - 1},  # 마지막 성공이 오래됨
+        {"last_success": None},
+        {"transient_failures": readiness.TRANSIENT_FAILURES_ALLOWED + 1},  # 일시 실패가 이어짐
+    ],
+)
+def test_supported_names_are_not_used_while_the_probe_result_is_not_valid(changes):
+    if changes.get("last_success", 0) is not None and "last_success" in changes:
+        changes = {"last_success": time.monotonic() + changes["last_success"]}
+    state = interpretation(filters={"referenceTitles": ["인셉션"]})
+    assert retrieval.title_search_supported(fake_app(TITLE_CAPABILITIES, **changes), switch(), state) is False
+    assert readiness.search_capabilities(fake_app(TITLE_CAPABILITIES, **changes)) == frozenset()
+
+
+def test_supported_names_survive_the_allowed_transient_failures():
+    held = fake_app(TITLE_CAPABILITIES, transient_failures=readiness.TRANSIENT_FAILURES_ALLOWED)
+    assert retrieval.title_search_supported(held, switch(), interpretation(filters={"referenceTitles": ["인셉션"]}))
 
 
 def test_switch_is_off_by_default_and_weight_is_half(monkeypatch):
@@ -385,7 +461,8 @@ def test_monitor_keeps_the_supported_names_of_the_last_successful_probe(monkeypa
             return kind
 
         async def sleep(self, seconds):
-            seen.append(getattr(self.holder.state, "search_capabilities", None))
+            state = getattr(self.holder.state, "search_probe", None)
+            seen.append(state.capabilities if state else None)
             await super().sleep(seconds)
 
     loop = Reporting(monkeypatch, [], stop_after=4)
@@ -403,7 +480,8 @@ def test_monitor_keeps_the_supported_names_of_the_last_successful_probe(monkeypa
 def world(tmp_path, monkeypatch):
     """test_retrieval의 world에 기준 작품 스위치와 "함수가 지원한다고 알려 온 조건"을 더한 것."""
 
-    def start(replies, enabled=True, capabilities=TITLE_CAPABILITIES, **kwargs):
+    def start(replies, enabled=True, capabilities=TITLE_CAPABILITIES, probe=None, **kwargs):
+        probe = probe or {}
         fake = World(tmp_path, monkeypatch, replies, **kwargs)
         settings = Settings(
             _env_file=None, mock_mode=False, internal_service_token=TOKEN, gemini_api_key="synthetic",
@@ -418,14 +496,14 @@ def world(tmp_path, monkeypatch):
         app.state.genai_sleep = fake.sleep
         app.state.embedding_sleep = fake.sleep
         app.state.catalog_cache = None
-        app.state.search_capabilities = frozenset(capabilities)
+        app.state.search_probe = probed(capabilities, **probe)
         return fake, TestClient(app)
 
     yield start
     app.dependency_overrides.clear()
     for name in (
         "genai_transport", "embedding_transport", "catalog_transport", "genai_sleep", "embedding_sleep",
-        "catalog_cache", "search_capabilities",
+        "catalog_cache", "search_probe",
     ):  # fmt: skip
         if hasattr(app.state, name):
             delattr(app.state, name)
@@ -548,6 +626,37 @@ def test_database_that_rejects_the_new_input_is_not_called_at_all(world):
     # 반영 전의 함수는 모르는 입력을 거절한다. 지원한다고 알려 오지 않은 환경에는 보내지 않는다(정의서 8.1절)
     fake, client = world([model_output(exclude_titles=["기생충"])], capabilities=frozenset({"media"}))
     assert valid(post(client, body()))["messageCode"] == EXCLUDE and fake.db_calls == []
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        {"fatal": True},
+        {"last_success": -1000.0},
+        {"transient_failures": readiness.TRANSIENT_FAILURES_ALLOWED + 1},
+    ],
+    ids=["점검이 위반을 확인함", "마지막 성공이 오래됨", "일시 실패가 이어짐"],
+)
+def test_supported_names_of_an_invalid_probe_send_nothing(world, probe):
+    # /readyz가 503인 상태에서는 예전에 확인한 지원 이름으로 새 입력을 보내지 않는다(임베딩·DB 호출 0회)
+    if "last_success" in probe:
+        probe = {"last_success": time.monotonic() + probe["last_success"]}
+    assert notice_only(world, model_output(reference_titles=["인셉션"]), probe=probe)["messageCode"] == REFERENCE
+
+
+def test_restarting_the_app_forgets_the_supported_names(world, monkeypatch):
+    fake, _ = world([model_output(reference_titles=["인셉션"])])
+    monkeypatch.setattr(readiness, "monitor", never_probes)
+    with TestClient(app) as client:  # lifespan을 다시 시작한다. 새 점검이 성공하기 전이다
+        assert readiness.search_capabilities(app) == frozenset()
+        assert valid(post(client, body()))["messageCode"] == REFERENCE
+    assert fake.db_calls == [] and fake.embed_texts == []
+
+
+async def never_probes(_app, _settings):
+    import asyncio
+
+    await asyncio.Event().wait()
 
 
 # 켬↔끔 전환: 저장된 안내의 다음 요청 --------------------------------------------------------------

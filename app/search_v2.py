@@ -209,6 +209,11 @@ def valid_title(title: object) -> bool:
     return isinstance(title, str) and len(title) <= TITLE_MAX_LENGTH and bool(WHITESPACE.sub("", title))
 
 
+def title_key(title: str) -> str:
+    """제목을 대조하는 꼴: 띄어쓰기를 없애고 소문자로 맞춘다(정의서 3.5절 "제목으로 작품을 찾는 규칙")."""
+    return WHITESPACE.sub("", title).lower()
+
+
 def build_titles(spec: SearchSpec) -> dict:
     """기준 작품·제목 제외의 맨 위 입력. 넘기지 않는 요청과 제목 조건이 없는 요청은 아무 키도 더하지 않는다."""
     if not spec.send_titles:
@@ -809,6 +814,9 @@ def check_metadata(raw: dict, body: dict, applied: set[str]) -> dict:
         raise violation("APPLIED_FILTERS")  # 요청에 적은 조건과 함수가 적용했다고 한 조건이 같아야 한다(0건도 같다)
     if not applied <= set(capabilities["filters"]):
         raise violation("CAPABILITIES_FILTERS")
+    if any(key in body for key in TITLE_INPUTS) and not TITLE_CAPABILITIES <= set(capabilities["filters"]):
+        # 제목 입력을 처리한 함수는 두 이름을 모두 알린다(5절). reference_titles는 applied_filters에 없어 따로 본다
+        raise violation("CAPABILITIES_TITLES")
     return metadata
 
 
@@ -855,6 +863,11 @@ def _parse_result(raw: object, body: dict) -> CandidateSet:
     matched = title_excluded | {found for found in reference or [] if found}
     if any(c.content_id.lower() in matched for slot in candidates.values() for c in slot):
         raise violation("TITLE_MATCH_RETURNED")  # 기준 작품과 제목으로 뺀 작품은 후보에 나오지 않는다(3.5절)
+    asked = {title_key(title) for key in ("reference_titles", "exclude_titles") for title in body.get(key, [])}
+    if asked and any(title_key(c.title) in asked for slot in candidates.values() for c in slot):
+        # 함수가 알려 준 ID에 없어도, 후보의 제목이 요청한 제목과 같으면 빠졌어야 할 작품이다(일치한 작품 전부를 뺀다).
+        # 여기서 볼 수 있는 것은 후보의 표시 제목뿐이다. 원제·별칭으로 맞는 작품의 제외는 함수의 시험이 맡는다
+        raise violation("TITLE_MATCH_RETURNED")
     reference_missing = reference is not None and not any(reference)
     if reference_missing and (rows or metadata["semantic_pool_size"] != 0):
         raise violation("REFERENCE_MISSING_NOT_EMPTY")  # 하나도 찾지 못했으면 함수는 검색하지 않는다(3.5절)

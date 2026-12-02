@@ -12,7 +12,7 @@ from datetime import datetime
 
 from fastapi import FastAPI
 
-from app import conditions
+from app import conditions, readiness
 from app.candidates import SearchSpec
 from app.config import Settings
 from app.errors import SearchError
@@ -164,13 +164,13 @@ def genre_interpreted(request: RagRequest, labels: dict[str, dict[str, str]]) ->
 def title_search_supported(app: FastAPI, settings: Settings, interpretation: dict) -> bool:
     """이 요청에서 기준 작품·제목 제외를 검색 함수에 넘기는가(공통 스키마 5.1절 "기준 작품과 제목 제외의 전환").
 
-    스위치가 켜져 있고, 이 환경의 검색 함수가 두 입력을 지원한다고 알려 왔고(준비 점검이 기억한 지원 조건 이름),
+    스위치가 켜져 있고, 이 환경의 검색 함수가 두 입력을 지원한다고 알려 왔고(지금 유효한 준비 점검의 지원 조건 이름),
     해석의 제목 조건을 자르지 않고 그대로 보낼 수 있을 때만 참이다. 하나라도 아니면 두 조건을 모두 넘기지 않고
     지금처럼 미지원 조건 안내로 끝낸다. 한 종류만 넘기지 않는다.
     """
     if not settings.reference_title_search_enabled:
         return False
-    if not TITLE_CAPABILITIES <= getattr(app.state, "search_capabilities", frozenset()):
+    if not TITLE_CAPABILITIES <= readiness.search_capabilities(app):
         return False
     return titles_sendable(interpretation.get("filters", {}))
 
