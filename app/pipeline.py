@@ -146,13 +146,20 @@ async def run(app: FastAPI, settings: Settings, request: RagRequest, deadline: d
     if result.interpretation["intent"] in ("recommend", "refine"):
         # 최종 조건에 미지원 조건이 남았으면 검색하지 않고 안내로 끝낸다. 스위치가 꺼져 있으면 안내를 만들지 않는다.
         # 이 검사는 검색 스위치와 상관없이 항상 검색보다 앞이다(조건을 임의로 빼고 검색하지 않는다).
-        code = condition_notice.first_code(result.interpretation)
+        # 기준 작품·제목 제외는 이 요청에서 검색 함수에 넘길 수 있으면 미지원으로 세지 않는다(5.1절 전환).
+        # 안내 코드를 고르는 곳, 내보내기 전 확인, 검색 요청이 모두 같은 판단(titles)을 쓴다.
+        titles = retrieval.title_search_supported(app, settings, result.interpretation)
+        code = condition_notice.first_code(result.interpretation, titles_supported=titles)
         if code is not None:
             if settings.condition_notice_enabled:
-                return checked(condition_notice_response(settings, result, code), deadline)
+                response = condition_notice_response(settings, result, code)
+                return checked(response, deadline, titles_supported=titles)
             raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
         # 검색 스위치가 꺼져 있으면 지금처럼 503이다(docs#48 6절). 켜져 있으면 v2 검색 → 선택 → 이유.
         if not settings.search_enabled:
             raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
-        return checked(await retrieval.search_and_recommend(app, settings, request, result, labels, deadline), deadline)
+        response = await retrieval.search_and_recommend(
+            app, settings, request, result, labels, deadline, send_titles=titles
+        )
+        return checked(response, deadline, titles_supported=titles)
     return checked(non_search_response(settings, result), deadline)

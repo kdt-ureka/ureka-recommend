@@ -74,6 +74,7 @@ SWITCHES = {
     "search_enabled": True,
     "condition_notice_enabled": False,
     "condition_limit_notice_enabled": False,
+    "reference_title_search_enabled": False,
     "langfuse_enabled": False,
     "langfuse_capture_text": False,
 }
@@ -86,6 +87,7 @@ DEFAULTS = (
     "retry_base_delay",
     "candidate_limit",
     "backfill_min_remaining_seconds",
+    "reference_weight",
 )
 
 

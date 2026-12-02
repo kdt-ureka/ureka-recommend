@@ -38,7 +38,14 @@ from app.generate import (
     parse_generation,
 )
 from app.interpret import PROMPT_VERSION, Interpreted
-from app.messages import IGNORED_RUNTIME_NOTICE, PEOPLE_ZERO_NOTICE, TV_EXCLUDED_NOTICE, ZERO_NOTICE, shortage_notice
+from app.messages import (
+    IGNORED_RUNTIME_NOTICE,
+    PEOPLE_ZERO_NOTICE,
+    REFERENCE_ZERO_NOTICE,
+    TV_EXCLUDED_NOTICE,
+    ZERO_NOTICE,
+    shortage_notice,
+)
 from app.schemas import RagRequest
 from app.select import (
     MAX_PICKS,
@@ -210,7 +217,11 @@ def assemble(
     fixed = any(p.fixed for p in picks)  # 고정 대체 이유가 하나라도 있으면 전체 aiGenerated=false
     if count == 0:
         # 인물 조건을 풀지 않고 0편이면 인물 이름이나 다른 조건을 바꿔 보라고 안내한다(공통 스키마 5.1절)
-        base, code = PEOPLE_ZERO_NOTICE if state["filters"].get("people") else ZERO_NOTICE, "M1"
+        if candidates.reference_missing:
+            # 기준 작품을 하나도 찾지 못해 검색하지 않았다. 조건을 넓히라는 안내가 아니라 제목을 확인해 달라고 한다
+            base, code = REFERENCE_ZERO_NOTICE, "M1"
+        else:
+            base, code = PEOPLE_ZERO_NOTICE if state["filters"].get("people") else ZERO_NOTICE, "M1"
     elif count < MAX_PICKS:
         base, code = ai_notice or shortage_notice(count), "M5" if fixed else None
     else:

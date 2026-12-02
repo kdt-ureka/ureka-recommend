@@ -79,10 +79,16 @@ def config_valid(settings: Settings, rules: dict | None = None) -> bool:
     return True
 
 
+# 마지막으로 성공한 점검에서 함수가 알려 준 지원 조건 이름(capabilities.filters). 점검 루프는 프로세스당 하나라
+# 여기 한 곳에 둔다. monitor가 점검 직전에 비우고, 성공한 점검이 채우면 app.state.search_capabilities로 옮긴다.
+SEEN_CAPABILITIES: set[str] = set()
+
+
 async def probe(settings: Settings, rules: dict | None = None) -> str:
     """v2 검색 함수를 최소 한도로 한 번 호출해 지원 여부를 확인한다. OK·TRANSIENT·FATAL 중 하나를 돌려준다.
 
-    rules는 실제 검색이 쓰는 매핑 스냅샷이다(monitor가 넘긴다). 없으면 파일을 읽는다. 실패 사유는 코드만 기록한다."""
+    rules는 실제 검색이 쓰는 매핑 스냅샷이다(monitor가 넘긴다). 없으면 파일을 읽는다. 실패 사유는 코드만 기록한다.
+    성공하면 함수가 알려 준 지원 조건 이름을 SEEN_CAPABILITIES에 채운다."""
     try:
         if not config_valid(settings, rules):
             logger.warning("Search readiness probe skipped: CONFIG_INVALID")
@@ -99,6 +105,8 @@ async def probe(settings: Settings, rules: dict | None = None) -> str:
         if not REQUIRED_CAPABILITIES <= set(raw["metadata"]["capabilities"]["filters"]):
             logger.warning("Search readiness probe failed: CAPABILITIES_MISSING")
             return FATAL
+        SEEN_CAPABILITIES.clear()
+        SEEN_CAPABILITIES.update(raw["metadata"]["capabilities"]["filters"])
         return OK
     except SearchError as exc:
         kind = TRANSIENT if exc.transient else FATAL
@@ -146,9 +154,13 @@ async def monitor(app: FastAPI, settings: Settings) -> None:
             except SearchError:
                 pass
         rules = getattr(app.state, "mapping_rules", None)
+        SEEN_CAPABILITIES.clear()  # 이번 점검이 채운 값만 옮긴다(이전 점검의 값이 남아 있지 않게)
         result = FATAL if rules is None else await probe(settings, rules)
         if result == OK:
             state.last_success, state.transient_failures, state.fatal, failures = time.monotonic(), 0, False, 0
+            # 이 환경의 검색 함수가 지원하는 조건 이름. 기준 작품·제목 제외를 넘길 수 있는지 요청마다 여기서 본다
+            # (retrieval.title_search_supported). 점검이 실패하면 마지막으로 확인한 값을 그대로 둔다.
+            app.state.search_capabilities = frozenset(SEEN_CAPABILITIES)
         else:
             failures += 1
             if result == TRANSIENT:
