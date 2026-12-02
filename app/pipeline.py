@@ -13,12 +13,21 @@ from app.schemas import RagRequest, RagResponse
 CLARIFY_DEFAULT = "어떤 분위기나 상황에서 볼 작품을 찾으세요?"
 
 
-def checked(response: dict, deadline: datetime) -> dict:
-    """반환 전에 계약 모델로 검증한다. 어긋나면 잘못된 응답을 내보내지 않고 503."""
+def checked(response: dict, deadline: datetime, *, titles_supported: bool = False) -> dict:
+    """반환 전에 계약 모델로 검증한다. 어긋나면 잘못된 응답을 내보내지 않고 503.
+
+    미지원 조건 안내의 코드는 이 요청에서 고른 쪽과 같아야 한다(5.1절 "recommend 송신 검증"). `titles_supported`는
+    이 요청이 기준 작품·제목 제외를 검색 함수에 넘기는지다. 응답 모델은 두 코드를 모두 받으므로 여기서 좁힌다.
+    """
     try:
         RagResponse.model_validate(response)
     except (ValidationError, ValueError):
         raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE") from None
+    code = response.get("messageCode")
+    if response.get("responseType") == "CONDITION_NOTICE" and code in condition_notice.PRIORITY:
+        chosen = condition_notice.first_code(response["interpretation"], titles_supported=titles_supported)
+        if code != chosen:
+            raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
     # 응답을 만들고 검증하는 동안 마감이 지났으면 늦은 성공 대신 504로 끝낸다.
     remaining(deadline)
     return response

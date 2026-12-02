@@ -2235,3 +2235,146 @@ def test_title_before_a_demonstrative_release_keeps_the_saved_titles(real):  # n
         data = response.json()
         assert data["interpretation"]["filters"]["excludeTitles"] == [DUNE, INTERSTELLAR]
         assert data["messageCode"] == EXCLUDE
+
+
+# 기준 작품·제목 제외의 전환: 안내 코드 두 가지 (공통 스키마 5.1절, 이슈 #80) --------------------------
+# ①은 지금 우선순위로 고른 코드, ②는 기준 작품·제목 제외를 건너뛰고 고른 코드다. 받는 쪽은 둘 다 받고,
+# 내보내는 쪽은 그 요청에서 고른 쪽만 내보낸다. 이 단계에는 스위치가 없어 recommend가 고르는 쪽은 항상 ①이다.
+
+REFERENCE_AND_TV = {"referenceTitles": ["가"], "media": "tv", "runtimeMax": 40}
+EXCLUDE_AND_TV = {"excludeTitles": ["나"], "media": "tv", "runtimeMax": 40}
+BOTH_TITLES = {"referenceTitles": ["가"], "excludeTitles": ["나"]}
+
+
+@pytest.mark.parametrize(
+    ("filters", "accepted"),
+    [
+        (REFERENCE_AND_TV, {REFERENCE, TV_RUNTIME}),
+        (EXCLUDE_AND_TV, {EXCLUDE, TV_RUNTIME}),
+        (BOTH_TITLES, {REFERENCE}),  # 제목 조건만 있으면 ②로는 안내가 없다
+        ({**REFERENCE_AND_TV, "scopeNote": "episode"}, {EPISODE}),  # 특정 회차는 어느 쪽에서도 가장 앞이다
+        ({"media": "tv", "runtimeMax": 40}, {TV_RUNTIME}),  # 제목 조건이 없으면 ①과 ②가 같다
+        ({"media": "movie"}, set()),
+    ],
+)
+def test_accepted_codes_are_the_two_priorities(filters, accepted):
+    assert condition_notice.accepted_codes({"filters": filters}) == accepted
+
+
+def test_skipping_titles_changes_only_the_two_title_codes():
+    everything = {**BOTH_TITLES, "scopeNote": "episode", "media": "tv", "runtimeMax": 40}
+    assert unsupported_codes({"filters": everything}, titles_supported=True) == [EPISODE, TV_RUNTIME]
+    assert unsupported_codes({"filters": everything}) == CODES  # 기본값은 지금의 동작
+    assert first_code({"filters": REFERENCE_AND_TV}, titles_supported=True) == TV_RUNTIME
+    assert first_code({"filters": BOTH_TITLES}, titles_supported=True) is None
+
+
+@pytest.mark.parametrize(
+    ("filters", "code"),
+    [
+        (REFERENCE_AND_TV, REFERENCE),  # ① 끈 상태에서 저장된 안내
+        (REFERENCE_AND_TV, TV_RUNTIME),  # ② 켠 상태에서 저장된 안내
+        (EXCLUDE_AND_TV, EXCLUDE),
+        (EXCLUDE_AND_TV, TV_RUNTIME),
+    ],
+)
+def test_next_request_accepts_either_stored_code(filters, code):
+    request = request_with(previousInterpretation=interpretation(filters=filters), previousConditionNoticeCode=code)
+    assert request.previousConditionNoticeCode == code
+
+
+@pytest.mark.parametrize(
+    ("filters", "code"),
+    [
+        (REFERENCE_AND_TV, EXCLUDE),  # ①(기준 작품)도 ②(TV 시간)도 아니다
+        (REFERENCE_AND_TV, EPISODE),
+        (BOTH_TITLES, EXCLUDE),  # ①은 기준 작품이고 ②는 없다
+        (BOTH_TITLES, TV_RUNTIME),
+        ({**REFERENCE_AND_TV, "scopeNote": "episode"}, TV_RUNTIME),  # 특정 회차가 있으면 ②도 특정 회차다
+        ({**REFERENCE_AND_TV, "scopeNote": "episode"}, REFERENCE),
+    ],
+)
+def test_next_request_rejects_a_code_that_is_neither(filters, code):
+    with pytest.raises(ValidationError):
+        request_with(previousInterpretation=interpretation(filters=filters), previousConditionNoticeCode=code)
+
+
+def test_http_accepts_the_second_code_and_rejects_neither(client):  # noqa: F811
+    previous = interpretation(filters=REFERENCE_AND_TV)
+    accepted = mock_post(client, body(previousInterpretation=previous, previousConditionNoticeCode=TV_RUNTIME))
+    assert accepted.status_code == 200, accepted.text
+    rejected = mock_post(client, body(previousInterpretation=previous, previousConditionNoticeCode=EXCLUDE))
+    assert rejected.status_code == 400 and rejected.json()["error"]["code"] == "COMMON_INVALID_INPUT"
+
+
+@pytest.mark.parametrize("code", [REFERENCE, TV_RUNTIME])
+def test_response_model_accepts_either_code(code):
+    RagResponse.model_validate(notice_response(code, interpretation=interpretation(filters=REFERENCE_AND_TV)))
+
+
+@pytest.mark.parametrize(("filters", "code"), [(REFERENCE_AND_TV, EXCLUDE), (BOTH_TITLES, EXCLUDE)])
+def test_response_model_rejects_a_code_that_is_neither(filters, code):
+    with pytest.raises(ValidationError):
+        RagResponse.model_validate(notice_response(code, interpretation=interpretation(filters=filters)))
+
+
+def send(code, filters, **options):
+    """응답을 내보내기 직전의 검증(pipeline.checked). 통과하면 응답을, 막으면 SearchError를 낸다."""
+    from datetime import UTC, datetime, timedelta
+
+    from app.pipeline import checked
+
+    response = notice_response(code, interpretation=interpretation(filters=filters))
+    return checked(response, datetime.now(UTC) + timedelta(seconds=30), **options)
+
+
+def test_send_check_passes_only_the_code_this_request_chose():
+    from app.errors import SearchError
+
+    # 두 조건을 검색 함수에 넘기지 않는 요청(지금의 모든 요청)이 고르는 쪽은 ①이다
+    assert send(REFERENCE, REFERENCE_AND_TV)["messageCode"] == REFERENCE
+    with pytest.raises(SearchError) as blocked:
+        send(TV_RUNTIME, REFERENCE_AND_TV)  # 응답 모델은 받는 ②지만 이 요청이 고른 쪽이 아니다
+    assert (blocked.value.status, blocked.value.code) == (503, "COMMON_SERVICE_UNAVAILABLE")
+    # 두 조건을 넘기는 요청이 고르는 쪽은 ②다
+    assert send(TV_RUNTIME, REFERENCE_AND_TV, titles_supported=True)["messageCode"] == TV_RUNTIME
+    for code, filters in ((REFERENCE, REFERENCE_AND_TV), (REFERENCE, BOTH_TITLES)):
+        with pytest.raises(SearchError):
+            send(code, filters, titles_supported=True)  # 넘기는 요청은 제목 안내를 내보내지 않는다
+
+
+@pytest.mark.parametrize("code", [EPISODE, TV_RUNTIME])
+def test_send_check_is_the_same_when_no_title_condition_is_left(code):
+    filters = previous_for(code)["filters"]
+    assert send(code, filters)["messageCode"] == code
+    assert send(code, filters, titles_supported=True)["messageCode"] == code
+
+
+def stored_second_code(query):
+    """켠 상태에서 저장된 안내(② TV 시간)가 다음 요청에 실려 온 경우. 지금 recommend는 두 조건을 넘기지 않는다."""
+    return body(
+        query=query,
+        previousInterpretation=interpretation(filters=REFERENCE_AND_TV),
+        previousConditionNoticeCode=TV_RUNTIME,
+    )
+
+
+def test_stored_second_code_is_judged_again_with_the_current_support(real):  # noqa: F811
+    # 조건을 그대로 이어가면 지금 미지원인 기준 작품 안내(①)가 다시 나간다. 조건은 하나도 사라지지 않는다
+    _, response = run_real(real, lost_everything_output(), stored_second_code("응"), condition_notice_enabled=True)
+    data = response.json()
+    RagResponse.model_validate(data)
+    assert (response.status_code, data["responseType"], data["messageCode"]) == (200, "CONDITION_NOTICE", REFERENCE)
+    assert data["interpretation"]["filters"] == REFERENCE_AND_TV
+
+
+def test_that_condition_after_a_stored_second_code_releases_the_announced_type(real):  # noqa: F811
+    # "그 조건"은 사용자가 안내받은 종류(저장된 코드: TV 시간)를 푼다. 기준 작품은 남아 그 안내가 나간다
+    _, response = run_real(
+        real, lost_everything_output(), stored_second_code("그 조건은 빼줘"), condition_notice_enabled=True
+    )
+    data = response.json()
+    RagResponse.model_validate(data)
+    assert data["messageCode"] == REFERENCE
+    filters = data["interpretation"]["filters"]
+    assert filters["referenceTitles"] == ["가"] and "runtimeMax" not in filters
