@@ -303,7 +303,7 @@ def test_candidate_whose_title_is_a_reference_title_is_rejected_even_under_anoth
 def test_candidate_whose_title_is_an_exclude_title_is_rejected_even_when_none_was_reported(slot):
     spec = build(title_spec(exclude=["The Host"]))
     result = with_titles(spec, make_result(spec, 2, 1, 0.0), exclude=[[]])  # 함수는 찾지 못했다고 함
-    result[slot][0]["title"] = "the  host"  # 띄어쓰기를 없애고 소문자로 맞추면 같은 제목
+    result[slot][0]["title"] = "The  Host"  # 빈칸만 다르다. 어떤 로캘에서도 같은 제목
     rejected(lambda: parsed(spec, result))
 
 
@@ -314,6 +314,10 @@ def test_candidate_whose_title_is_an_exclude_title_is_rejected_even_when_none_wa
         ("ÉTÉ", "été"),  # 영문 밖의 대소문자는 DB 로캘에 달렸다
         ("인셉션", "인\u3000셉션"),  # 빈칸(U+0020)이 아닌 공백 문자
         ("İstanbul", "istanbul"),
+        ("Istanbul", "istanbul"),  # ICU 터키어 로캘은 ıstanbul과 istanbul로 다르게 본다
+        ("The Host", "the host"),
+        ("인셉션", "\u00a0인셉션"),  # DB 원문의 앞 공백 문자. 후보 모델은 다듬지만 대조는 원문으로 한다
+        ("인셉션", "인셉션\u00a0"),
     ],
 )
 def test_title_comparison_that_may_differ_from_the_database_does_not_reject(asked, shown):

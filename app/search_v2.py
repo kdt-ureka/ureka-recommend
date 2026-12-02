@@ -209,18 +209,15 @@ def valid_title(title: object) -> bool:
     return isinstance(title, str) and len(title) <= TITLE_MAX_LENGTH and bool(WHITESPACE.sub("", title))
 
 
-ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
-
-
 def title_key(title: str) -> str:
-    """후보의 표시 제목을 요청 제목과 대조하는 꼴: 빈칸(U+0020)을 없애고 영문 대문자만 소문자로 바꾼다.
+    """검색 함수가 돌려준 제목 원문을 요청 제목과 대조하는 꼴: 빈칸(U+0020)만 없앤다.
 
     검색 함수의 규칙(정의서 3.5절: 띄어쓰기를 없애고 소문자로 맞춘다)보다 좁다. 이 꼴이 같으면 DB가 어떤 로캘로
-    소문자를 만들어도 같은 제목이다. 영문 밖의 대소문자(예: 그리스 문자의 끝 시그마)와 다른 공백 문자는 Python과
-    DB의 변환이 다를 수 있어 여기서 판정하지 않는다. 바른 응답을 503으로 거절하지 않기 위해서다. 그런 제목의
-    제외는 함수가 알려 준 ID 대조와 함수의 시험이 맡는다.
+    소문자를 만들어도 같은 제목이다. 대소문자(로캘에 따라 영문 I도 다르게 바뀐다)와 다른 공백 문자는 Python과 DB의
+    변환이 다를 수 있어 여기서 판정하지 않는다. 바른 응답을 503으로 거절하지 않기 위해서다. 그런 제목의 제외는
+    함수가 알려 준 ID 대조와 함수의 시험이 맡는다.
     """
-    return title.replace(" ", "").translate(ASCII_LOWER)
+    return title.replace(" ", "")
 
 
 def build_titles(spec: SearchSpec) -> dict:
@@ -873,10 +870,10 @@ def _parse_result(raw: object, body: dict) -> CandidateSet:
     if any(c.content_id.lower() in matched for slot in candidates.values() for c in slot):
         raise violation("TITLE_MATCH_RETURNED")  # 기준 작품과 제목으로 뺀 작품은 후보에 나오지 않는다(3.5절)
     asked = {title_key(title) for key in ("reference_titles", "exclude_titles") for title in body.get(key, [])}
-    if asked and any(title_key(c.title) in asked for slot in candidates.values() for c in slot):
+    if asked and any(title_key(row["title"]) in asked for _, row in rows):
         # 함수가 알려 준 ID에 없어도, 후보의 제목이 요청한 제목과 같으면 빠졌어야 할 작품이다(일치한 작품 전부를 뺀다).
         # 여기서 볼 수 있는 것은 후보의 표시 제목뿐이고, DB와 판정이 같다고 보장되는 꼴만 본다(title_key).
-        # 원제·별칭으로 맞는 작품과 영문 밖 대소문자의 제외는 함수의 시험이 맡는다
+        # 후보 모델이 다듬기 전의 원문(row)을 쓴다. 원제·별칭·대소문자만 다른 작품의 제외는 함수의 시험이 맡는다
         raise violation("TITLE_MATCH_RETURNED")
     reference_missing = reference is not None and not any(reference)
     if reference_missing and (rows or metadata["semantic_pool_size"] != 0):
