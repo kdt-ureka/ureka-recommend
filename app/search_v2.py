@@ -191,18 +191,13 @@ def build_filters(spec: SearchSpec) -> dict:
     return filters
 
 
-def distinct_titles(source: dict, name: str) -> list[str]:
-    values = source.get(name) or []
-    return list(dict.fromkeys(values))  # 같은 제목을 두 번 적은 것은 한 번으로 본다(함수는 중복을 거절한다)
-
-
 def titles_sendable(filters: dict) -> bool:
     """해석의 제목 조건을 자르거나 빼지 않고 그대로 보낼 수 있는가(정의서 3.3절의 상한, 3.5절).
 
     기준 제목이 4개 이상이거나 제목 하나가 200자를 넘으면(띄어쓰기뿐이어도) 보낼 수 없다. 그런 요청은 두 조건을
     모두 넘기지 않고 미지원 조건 안내로 끝낸다(공통 스키마 5.1절 "보낼 수 없는 제목").
     """
-    reference, exclude = distinct_titles(filters, "referenceTitles"), distinct_titles(filters, "excludeTitles")
+    reference, exclude = filters.get("referenceTitles") or [], filters.get("excludeTitles") or []
     return (
         len(reference) <= REFERENCE_TITLES_MAX
         and len(exclude) <= EXCLUDE_TITLES_MAX
@@ -219,8 +214,9 @@ def build_titles(spec: SearchSpec) -> dict:
     if not spec.send_titles:
         return {}
     extra: dict = {}
-    reference = distinct_titles(spec.filters, "referenceTitles")
-    exclude = distinct_titles(spec.filters, "excludeTitles")
+    # 해석 결과의 제목 목록은 중복이 없다(Filters 모델이 거절한다). 순서는 해석의 순서 그대로 보낸다
+    reference = list(spec.filters.get("referenceTitles") or [])
+    exclude = list(spec.filters.get("excludeTitles") or [])
     if reference:
         if spec.reference_weight is None:
             raise violation("REFERENCE_WEIGHT_MISSING")  # 함수에 기본값이 없다. 비율 없이 제목만 보내지 않는다
