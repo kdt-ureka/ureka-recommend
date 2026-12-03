@@ -1,0 +1,620 @@
+{
+  "mappingVersion": "genre-map-v2",
+  "policyVersion": "rag-rerank-v1",
+  "embeddingProfile": {
+    "model": "gemini-embedding-001",
+    "dimension": 1024,
+    "document_format": "title_text",
+    "query_task": "RETRIEVAL_QUERY",
+    "document_task": "RETRIEVAL_DOCUMENT"
+  },
+  "genres": {
+    "00000000-0000-7000-8000-000000000111": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000111",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        18
+      ]
+    },
+    "00000000-0000-7000-8000-000000000401": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000401",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        35
+      ]
+    },
+    "00000000-0000-7000-8000-000000000402": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000402",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        28,
+        10759
+      ]
+    },
+    "00000000-0000-7000-8000-000000000112": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000112",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        53
+      ]
+    },
+    "00000000-0000-7000-8000-000000000403": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000403",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        14,
+        878,
+        10765
+      ]
+    },
+    "00000000-0000-7000-8000-000000000115": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000115",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        80
+      ]
+    },
+    "00000000-0000-7000-8000-000000000404": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000404",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        10749
+      ]
+    },
+    "00000000-0000-7000-8000-000000000405": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000405",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        9648
+      ]
+    },
+    "00000000-0000-7000-8000-000000000406": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000406",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        27
+      ]
+    },
+    "00000000-0000-7000-8000-000000000407": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000407",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        12
+      ]
+    },
+    "00000000-0000-7000-8000-000000000408": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000408",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        10751
+      ]
+    },
+    "00000000-0000-7000-8000-000000000409": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000409",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        10752,
+        10768
+      ]
+    },
+    "00000000-0000-7000-8000-000000000410": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000410",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        36
+      ]
+    },
+    "00000000-0000-7000-8000-000000000411": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000411",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        10402
+      ]
+    },
+    "00000000-0000-7000-8000-000000000412": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000412",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        10762
+      ]
+    },
+    "00000000-0000-7000-8000-000000000413": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000101",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000413",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "MOVIE"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        37
+      ]
+    },
+    "00000000-0000-7000-8000-000000000415": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000102",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000415",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "ANIMATION"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        14,
+        878,
+        10765
+      ]
+    },
+    "00000000-0000-7000-8000-000000000416": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000102",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000416",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "ANIMATION"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        35
+      ]
+    },
+    "00000000-0000-7000-8000-000000000417": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000102",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000417",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "ANIMATION"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        28,
+        10759
+      ]
+    },
+    "00000000-0000-7000-8000-000000000116": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000102",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000116",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "ANIMATION"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        10751
+      ]
+    },
+    "00000000-0000-7000-8000-000000000418": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000102",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000418",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "ANIMATION"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        18
+      ]
+    },
+    "00000000-0000-7000-8000-000000000419": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000102",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000419",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "ANIMATION"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        12
+      ]
+    },
+    "00000000-0000-7000-8000-000000000420": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000102",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000420",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "ANIMATION"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        10762
+      ]
+    },
+    "00000000-0000-7000-8000-000000000421": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000102",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000421",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "ANIMATION"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        9648
+      ]
+    },
+    "00000000-0000-7000-8000-000000000422": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000102",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000422",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "ANIMATION"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        10749
+      ]
+    },
+    "00000000-0000-7000-8000-000000000423": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000102",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000423",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "ANIMATION"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        10402
+      ]
+    },
+    "00000000-0000-7000-8000-000000000424": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000102",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000424",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "ANIMATION"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        80
+      ]
+    },
+    "00000000-0000-7000-8000-000000000425": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000103",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000425",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "VARIETY"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        10764
+      ]
+    },
+    "00000000-0000-7000-8000-000000000426": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000103",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000426",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "VARIETY"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        10767
+      ]
+    },
+    "00000000-0000-7000-8000-000000000427": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000103",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000427",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "VARIETY"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        99
+      ]
+    },
+    "00000000-0000-7000-8000-000000000428": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000103",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000428",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "VARIETY"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        35
+      ]
+    },
+    "00000000-0000-7000-8000-000000000429": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000103",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000429",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "VARIETY"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        10402
+      ]
+    },
+    "00000000-0000-7000-8000-000000000430": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000104",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000430",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "FACTUAL"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        99,
+        10763,
+        10767
+      ]
+    },
+    "00000000-0000-7000-8000-000000000431": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000104",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000431",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "FACTUAL"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        80
+      ]
+    },
+    "00000000-0000-7000-8000-000000000432": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000104",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000432",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "FACTUAL"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        10402
+      ]
+    },
+    "00000000-0000-7000-8000-000000000433": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000104",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000433",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "FACTUAL"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        18
+      ]
+    },
+    "00000000-0000-7000-8000-000000000434": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000104",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000434",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "FACTUAL"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        36
+      ]
+    },
+    "00000000-0000-7000-8000-000000000435": {
+      "groupOptionId": "00000000-0000-7000-8000-000000000104",
+      "selectedOptionId": "00000000-0000-7000-8000-000000000435",
+      "mediaTypes": [
+        "movie",
+        "tv"
+      ],
+      "contentTypes": [
+        "FACTUAL"
+      ],
+      "mustGenreIds": [],
+      "anyGenreIds": [
+        35
+      ]
+    }
+  },
+  "eras": {
+    "00000000-0000-7000-8000-000000000121": {
+      "from": "2020-01-01",
+      "to": "2029-12-31"
+    },
+    "00000000-0000-7000-8000-000000000122": {
+      "from": "2010-01-01",
+      "to": "2019-12-31"
+    },
+    "00000000-0000-7000-8000-000000000123": {
+      "from": "2000-01-01",
+      "to": "2009-12-31"
+    },
+    "00000000-0000-7000-8000-000000000124": {
+      "from": "1990-01-01",
+      "to": "1999-12-31"
+    },
+    "00000000-0000-7000-8000-000000000125": {
+      "noPreference": true
+    }
+  },
+  "activeOttProviderIds": [
+    "00000000-0000-7000-8000-000000000011",
+    "00000000-0000-7000-8000-000000000012",
+    "00000000-0000-7000-8000-000000000014",
+    "00000000-0000-7000-8000-000000000015",
+    "00000000-0000-7000-8000-000000000016"
+  ]
+}
