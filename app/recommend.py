@@ -231,10 +231,13 @@ def assemble(
     policy = IGNORED_RUNTIME_NOTICE if interpreted.ignored else None
     # 매체를 지정하지 않고 시간 조건만 있으면 함수가 TV를 제외한다. 편수와 관계없이 그 사실을 한 번 알린다.
     # 드라마·예능의 시간 조건 정책 안내(media가 series·variety일 때)와는 조건이 달라 겹치지 않는다.
+    # 기준 작품을 찾지 못해 검색하지 않았으면 제외한 것이 없으므로 알리지 않는다.
     filters = state["filters"]
     tv_excluded = (
         TV_EXCLUDED_NOTICE
-        if not filters.get("media") and (filters.get("runtimeMin") is not None or filters.get("runtimeMax") is not None)
+        if not candidates.reference_missing
+        and not filters.get("media")
+        and (filters.get("runtimeMin") is not None or filters.get("runtimeMax") is not None)
         else None
     )
     notice = " ".join(part for part in (base, policy, tv_excluded) if part) or None

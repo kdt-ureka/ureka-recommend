@@ -17,7 +17,13 @@ from fastapi.testclient import TestClient
 from app import readiness, retrieval
 from app.config import Settings, get_settings
 from app.main import app
-from app.messages import PEOPLE_ZERO_NOTICE, REFERENCE_ZERO_NOTICE, ZERO_NOTICE
+from app.messages import (
+    IGNORED_RUNTIME_NOTICE,
+    PEOPLE_ZERO_NOTICE,
+    REFERENCE_ZERO_NOTICE,
+    TV_EXCLUDED_NOTICE,
+    ZERO_NOTICE,
+)
 from app.schemas import RagResponse
 from app.search_v2 import (
     TITLE_CAPABILITIES,
@@ -592,6 +598,40 @@ def test_reference_found_but_nothing_matches_is_the_usual_zero_notice(world):
 def test_no_reference_found_notice_comes_before_the_people_notice(world):
     _, client = world([model_output(reference_titles=["없는 제목"], people=["배우 가"])], db_result=nothing_found)
     assert valid(post(client, body()))["notice"] == REFERENCE_ZERO_NOTICE
+
+
+def test_no_reference_found_does_not_say_tv_was_excluded(world):
+    # 매체를 말하지 않고 시간 조건만 있어도, 검색하지 않았으면 "TV를 제외했다"고 하지 않는다
+    for runtime in ({"runtime_max": 90}, {"runtime_min": 120}, {"runtime_min": 60, "runtime_max": 90}):
+        output = model_output(reference_titles=["없는 제목"], filters=runtime)
+        _, client = world([output], db_result=nothing_found)
+        data = valid(post(client, body(query="없는 제목 같은 90분 이내 작품")))
+        assert data["recommendations"] == [] and data["notice"] == REFERENCE_ZERO_NOTICE
+
+
+def test_reference_found_with_runtime_still_says_tv_was_excluded(world):
+    output = model_output(reference_titles=["인셉션"], filters={"runtime_max": 90})
+
+    def short(spec):  # 근거의 러닝타임이 조건 안에 있어야 어댑터가 받는다
+        return with_titles(spec, make_result(spec, 2, 1, 0.0, runtime_minutes=80), [FOUND])
+
+    _, client = world([output, search_picks()], db_result=short)
+    data = valid(post(client, body(query="인셉션 같은 90분 이내 작품")))
+    assert len(data["recommendations"]) == 3 and data["notice"] == TV_EXCLUDED_NOTICE
+
+    def zero(spec):
+        return with_titles(spec, make_result(spec, 0, 0, 0.0), [FOUND])
+
+    _, client = world([output], db_result=zero)  # 찾았지만 0편: 검색은 했으므로 그대로 알린다
+    assert valid(post(client, body()))["notice"] == f"{ZERO_NOTICE} {TV_EXCLUDED_NOTICE}"
+
+
+def test_no_reference_found_with_series_runtime_keeps_the_policy_notice(world):
+    output = model_output(reference_titles=["없는 제목"], filters={"media": "series", "runtime_max": 60})
+    _, client = world([output], db_result=nothing_found)
+    data = valid(post(client, body()))  # 이 안내는 검색 결과가 아니라 조건 정책을 알리는 것이라 그대로 붙는다
+    assert data["notice"] == f"{REFERENCE_ZERO_NOTICE} {IGNORED_RUNTIME_NOTICE}"
+    assert data["metadata"]["ignoredConditions"]
 
 
 def notice_only(world, output, payload=None, **options):
