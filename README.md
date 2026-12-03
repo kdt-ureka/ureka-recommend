@@ -113,7 +113,7 @@ chat의 모의 content는 유지하고 추천 요청만 **실제 recommend 컨�
 | GENERATION_MODEL | 해석·생성 모델, 기본 gemini-3.1-flash-lite |
 | CONTENT_BASE_URL | 화면 선택지 이름을 받을 content 주소(API-CONTENT-001). 실제 모드 필수 |
 | PG_DSN | content_db 검색 전용 계정의 DSN, SecretStr 처리. 검색 함수 `rag.search_contents_v2` 실행 권한만 가진 전용 계정만 넣고, 앱 공용 계정이나 표 조회·쓰기 권한이 있는 계정은 쓰지 않습니다. 실제 요청과 `/readyz` 점검은 v2만 부르며 v1 권한은 필요 없습니다. URI(`postgresql://…`)와 `key=value` 형식 모두 받습니다 |
-| MAPPING_FILE | 아래 형식의 실제 검증된 매핑 JSON 경로. 이미지에 `app/mappings/genre-map-v1.json`(content V16 스냅샷 `genre-map-v1`의 장르 3개, V4의 시대 5개)이 들어 있어 서버는 `/app/app/mappings/genre-map-v1.json`을 쓸 수 있다(배포 차트가 파일을 마운트하지 못하므로). 매핑을 바꾸면 이미지를 새로 만든다 |
+| MAPPING_FILE | 아래 형식의 실제 검증된 매핑 JSON 경로. 이미지에 `app/mappings/genre-map-v1.json`(content V16 스냅샷 `genre-map-v1`의 장르 3개, V4의 시대 5개)이 들어 있어 서버는 `/app/app/mappings/genre-map-v1.json`을 쓸 수 있다(배포 차트가 파일을 마운트하지 못하므로). 매핑을 바꾸면 이미지를 새로 만든다. 이미지에는 `app/mappings/genre-map-v2.json`(장르 선택지 38개와 유형 조건, 아래 "매핑 v2로 바꾸기")도 들어 있다 |
 | EMBEDDING_MODEL | 현재 gemini-embedding-001만 지원 |
 | VECTOR_SCHEMA | pgvector 타입 설치 위치, 기본 catalog |
 | MAX_ATTEMPTS | 외부 AI(임베딩·해석) 호출 최초 포함1~4회, 기본3 |
@@ -121,7 +121,22 @@ chat의 모의 content는 유지하고 추천 요청만 **실제 recommend 컨�
 | BACKFILL_MIN_REMAINING_SECONDS | 보충 호출을 시작하기 전에 남아 있어야 하는 시간(초) 0~15 미만, 기본 0(시간이 남아 있으면 시도). 정본이 값을 정하지 않아 운영 실측 뒤 CN과 정합니다 |
 | CANDIDATE_LIMIT | DB 후보 상한3~100, 기본20; 최종 카드 수와 별개 |
 
-매핑 파일은 `mappingVersion`, `policyVersion`, `embeddingProfile`, `genres`, `eras`, `activeOttProviderIds`를 갖습니다. genres는 사용자 장르 UUID → `{groupOptionId,selectedOptionId,mediaTypes,mustGenreIds,anyGenreIds}`, eras는 시대 선택지 UUID → `{from,to}`(실제 날짜 `YYYY-MM-DD`, from <= to, 양끝 포함) 또는 `{"noPreference": true}`입니다. 후자는 "상관없어요"처럼 구간이 없는 선택지로, 날짜 구간을 만들지 않고 시대 가산점을 끕니다(ERD v1.1: 상관없어요는 조건 없음). 구체적인 시대와 함께 고르면 구체적인 시대만 반영합니다. 두 형식을 섞거나 모르는 키·true가 아닌 값(`1` 포함)·없는 날짜가 있으면 앱이 시작할 때 설정 오류로 드러나고(준비 안 됨), 요청에 매핑에 없는 시대가 오면 503입니다. 장르 항목도 시작할 때 전부 검사합니다(장르 키는 요청과 같은 소문자 UUID, 정해진 다섯 필드만, 두 ID는 UUID, 매체는 movie·tv 중 중복 없이 하나 이상, 장르 번호는 중복 없는 1 이상 정수이고 anyGenreIds는 하나 이상, 같은 groupOptionId끼리 표기·매체·mustGenreIds가 같고, 같은 selectedOptionId는 anyGenreIds도 같음). activeOttProviderIds는 중복 없는 소문자 UUID 목록이어야 합니다. 선택지·OTT 개수 상한은 요청 하나의 제한이라 파일 전체에는 적용하지 않습니다. 틀리면 그 장르를 고르지 않아도 시작할 때 준비 안 됨입니다(readyz 점검 입력에는 장르가 없어 예전에는 그 장르를 고른 요청에서야 드러났습니다). 시대 선택을 쓰는 사용자(온보딩의 시기 선택)가 있으므로 운영 매핑에는 content의 ERA 선택지 5개가 모두 있어야 합니다. embeddingProfile은 docs의 model/dimension/document_format/query_task/document_task를 그대로 사용합니다. 임의의 production UUID나 재정렬 정책을 생성하지 않습니다. 미확보/불일치 매핑은503으로 실패합니다.
+### 매핑 v2로 바꾸기
+
+`genre-map-v2`는 장르 선택지를 38개로 늘리고, 검색 요청의 그룹마다 유형 조건(`content_types`)을 붙입니다. 예를 들어 "영화·드라마 → 드라마"를 고르면 유형이 `MOVIE`인 작품만 나옵니다. 계약은 ureka-docs `db/erd-v1.1/04_매핑버전_V16_계약.md`의 `genre-map-v2` 절과 검색 함수 v2 정의서 3.4절입니다.
+
+- 이미지에는 두 파일이 함께 있습니다. 어느 쪽을 쓸지는 `MAPPING_FILE`이 정합니다: `/app/app/mappings/genre-map-v1.json` 또는 `/app/app/mappings/genre-map-v2.json`. 이 값을 바꾸기 전에는 동작이 v1 그대로입니다.
+- v2 파일의 장르 항목에는 `contentTypes`(`MOVIE`·`ANIMATION`·`VARIETY`·`FACTUAL` 중 하나 이상, 중복 없음)가 있어야 하고, v1 파일에는 없어야 합니다. 어긋나면 시작할 때 준비 안 됨이 됩니다. 같은 그룹의 선택지는 유형 값이 같아야 합니다(순서는 보지 않음).
+- 바꾸는 순서(계약의 "새 선택지를 여는 순서와 되돌리기"와 같습니다):
+  1. 그 환경의 content DB에 `genre-map-v2`가 반영됩니다(content V22~V24). 새 선택지는 꺼진 채 들어갑니다.
+  2. `MAPPING_FILE`을 v2 경로로 바꿉니다. 새 선택지를 켜기 전에 아래 두 가지가 모두 통과해야 합니다.
+     - 기존 3개(드라마·스릴러·범죄)로 실제 추천 요청이 됩니다.
+     - 38개 전체가 매핑 동기화 검사(매핑 파일과 DB 값 대조, 유형 값 포함. ureka-local `tools/check_mapping_sync.py`)를 통과합니다. 꺼진 선택지는 요청이 거절되어 실제 요청으로 확인할 수 없으므로, 새 선택지의 파일·DB 불일치는 이 검사로만 찾습니다.
+  3. dev에서 먼저 새 선택지를 켜고, 영화·드라마의 새 13개로 실제 추천 요청을 확인합니다. 애니메이션·예능·시사·교양의 21개와 기존 가족(`…0116`)은 유형이 "준비 중"이라 켠 뒤에도 요청이 거절됩니다. 이 22개는 유형을 여는 날까지 동기화 검사로만 확인합니다.
+  4. dev 확인이 끝나면 prod에서 켭니다.
+- content DB에 v2가 없는 환경에서 v2 파일을 쓰면 검색이 거절되어 추천이 503이 됩니다. prod에서 새 선택지를 켠 뒤에는 v1 경로나 v2 이전 이미지로 되돌리지 않습니다(새 선택지를 고른 요청이 실패합니다).
+
+매핑 파일은 `mappingVersion`, `policyVersion`, `embeddingProfile`, `genres`, `eras`, `activeOttProviderIds`를 갖습니다. genres는 사용자 장르 UUID → `{groupOptionId,selectedOptionId,mediaTypes,mustGenreIds,anyGenreIds}`(v2 매핑은 여기에 `contentTypes`가 더해짐), eras는 시대 선택지 UUID → `{from,to}`(실제 날짜 `YYYY-MM-DD`, from <= to, 양끝 포함) 또는 `{"noPreference": true}`입니다. 후자는 "상관없어요"처럼 구간이 없는 선택지로, 날짜 구간을 만들지 않고 시대 가산점을 끕니다(ERD v1.1: 상관없어요는 조건 없음). 구체적인 시대와 함께 고르면 구체적인 시대만 반영합니다. 두 형식을 섞거나 모르는 키·true가 아닌 값(`1` 포함)·없는 날짜가 있으면 앱이 시작할 때 설정 오류로 드러나고(준비 안 됨), 요청에 매핑에 없는 시대가 오면 503입니다. 장르 항목도 시작할 때 전부 검사합니다(장르 키는 요청과 같은 소문자 UUID, 정해진 다섯 필드(v2 매핑은 `contentTypes`까지 여섯)만, 두 ID는 UUID, 매체는 movie·tv 중 중복 없이 하나 이상, 장르 번호는 중복 없는 1 이상 정수이고 anyGenreIds는 하나 이상, 같은 groupOptionId끼리 표기·매체·mustGenreIds가 같고, 같은 selectedOptionId는 anyGenreIds도 같음). activeOttProviderIds는 중복 없는 소문자 UUID 목록이어야 합니다. 선택지·OTT 개수 상한은 요청 하나의 제한이라 파일 전체에는 적용하지 않습니다. 틀리면 그 장르를 고르지 않아도 시작할 때 준비 안 됨입니다(readyz 점검 입력에는 장르가 없어 예전에는 그 장르를 고른 요청에서야 드러났습니다). 시대 선택을 쓰는 사용자(온보딩의 시기 선택)가 있으므로 운영 매핑에는 content의 ERA 선택지 5개가 모두 있어야 합니다. embeddingProfile은 docs의 model/dimension/document_format/query_task/document_task를 그대로 사용합니다. 임의의 production UUID나 재정렬 정책을 생성하지 않습니다. 미확보/불일치 매핑은503으로 실패합니다.
 
 `/readyz`는 mock 모드와 real 모드를 구분합니다. real 모드는 `SEARCH_ENABLED`가 켜져 있고 설정(DB 주소·Gemini 키·내부 토큰·content 주소·매핑 파일·임베딩 모델)이 맞고, 백그라운드 점검(고정 벡터로 v2 검색 함수를 최소 한도로 호출해 버전·정책·프로필·지원 조건 목록을 확인)이 아래 기준을 만족할 때만 200입니다. 매핑 파일은 앱 시작 뒤 한 번 읽어 고정하고 점검과 실제 검색이 같은 내용을 쓰므로, 매핑을 바꾸면 재시작해야 합니다. `/readyz` 요청은 DB를 부르지 않고 점검 결과만 읽습니다.
 

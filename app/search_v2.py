@@ -282,11 +282,29 @@ def valid_date_range(era: object) -> bool:
         return False
 
 
+GROUP_KEYS = frozenset({"group_option_id", "selected_option_ids", "media_types", "must_genre_ids", "any_genre_ids"})
+CONTENT_TYPES = frozenset({"MOVIE", "ANIMATION", "VARIETY", "FACTUAL"})
+# 유형 조건(`content_types`)을 쓰는지가 계약으로 정해진 매핑 버전(정의서 3.4절). 여기 없는 버전은 매핑 파일을 따른다
+CONTENT_TYPES_BY_VERSION = {"genre-map-v1": False, "genre-map-v2": True}
+
+
+def valid_content_types(values: object) -> bool:
+    """유형 조건 값(정의서 3.4절): 네 값 가운데 하나 이상, 중복 없음."""
+    return valid_strings(values, 4) and set(values) <= CONTENT_TYPES
+
+
+def content_types_agree(version: object, present: list[bool]) -> bool:
+    """유형 조건이 있고 없음이 매핑 버전과 맞는지. 한 요청·한 파일 안에서는 모두 있거나 모두 없어야 한다."""
+    expected = CONTENT_TYPES_BY_VERSION.get(version) if isinstance(version, str) else None
+    return len(set(present)) <= 1 and (expected is None or all(x is expected for x in present))
+
+
 def group_valid(group: object) -> bool:
-    """필수 그룹 하나가 v2 입력 계약(정의서 3절)에 맞는지."""
+    """필수 그룹 하나가 v2 입력 계약(정의서 3절)에 맞는지. 유형 조건은 `genre-map-v2`부터 있다(3.4절)."""
     return (
         isinstance(group, dict)
-        and set(group) == {"group_option_id", "selected_option_ids", "media_types", "must_genre_ids", "any_genre_ids"}
+        and set(group) - {"content_types"} == GROUP_KEYS
+        and ("content_types" not in group or valid_content_types(group["content_types"]))
         and valid_uuids([group["group_option_id"]], 1, 1)
         and valid_uuids(group["selected_option_ids"], 100, 1)
         and valid_strings(group["media_types"], 2)
@@ -355,6 +373,8 @@ def validate_body(body: dict) -> None:
         raise violation("GROUPS")
     if not all(group_valid(group) for group in groups):
         raise violation("GROUP_VALUE")
+    if not content_types_agree(version, ["content_types" in group for group in groups]):
+        raise violation("GROUP_CONTENT_TYPES")  # v1 요청에 유형 조건이 있거나 v2 요청에 없으면 DB가 거절한다
 
     if not valid_uuids(body["ott_provider_ids"], 100) or not valid_uuids(body["excluded_content_ids"], 1000):
         raise violation("ID_LISTS")
@@ -394,10 +414,14 @@ GENRE_ENTRY_KEYS = frozenset({"groupOptionId", "selectedOptionId", "mediaTypes",
 
 
 def genre_entry_valid(entry: object) -> bool:
-    """장르 항목 하나의 형식. 묶을 때 하나로 합쳐져 가려지는 중복 번호·중복 매체도 여기서 거른다."""
+    """장르 항목 하나의 형식. 묶을 때 하나로 합쳐져 가려지는 중복 번호·중복 매체도 여기서 거른다.
+
+    `contentTypes`(유형 조건)는 있을 수도 없을 수도 있다. 매핑 버전과 맞는지는 `validate_mapping`이 파일 전체로 본다.
+    """
     return (
         isinstance(entry, dict)
-        and set(entry) == GENRE_ENTRY_KEYS
+        and set(entry) - {"contentTypes"} == GENRE_ENTRY_KEYS
+        and ("contentTypes" not in entry or valid_content_types(entry["contentTypes"]))
         and valid_uuids([entry["groupOptionId"]], 1, 1)
         and valid_uuids([entry["selectedOptionId"]], 1, 1)
         and valid_strings(entry["mediaTypes"], 2)
@@ -428,13 +452,17 @@ def validate_mapping(rules: dict) -> None:
     - 장르 키·활성 OTT ID는 요청이 그대로 비교하는 값이라 요청 스키마와 같은 소문자 표기여야 한다(대문자면 못 고른다).
     - 장르마다 정해진 필드와 형식(`genre_entry_valid`)을 지키고, 그 장르 하나만 고른 요청의 필수 그룹이 v2 입력 계약에
       맞아야 한다. 개수 상한(선택지 100개 등)은 요청 하나의 제한이라 파일 전체에 적용하지 않는다.
-    - 같은 그룹의 선택지끼리 매체·필수 장르가 같아야 함께 고를 수 있고(`build_groups`가 확인), 같은 그룹 ID를 대소문자만
-      다르게 쓰면 한 그룹이 둘로 조립되므로 거절한다. 그룹 안에서 같은 선택지 ID를 대소문자만 다르게 써도 거절하고,
-      같은 선택지 ID를 여러 장르가 쓰면 그룹(`groupOptionId`)과 장르 번호(`anyGenreIds`)가 같아야 한다
+    - 유형 조건(`contentTypes`)은 파일 안에서 모두 있거나 모두 없어야 하고, `genre-map-v1`에는 없고 `genre-map-v2`에는
+      있어야 한다(정의서 3.4절: 어긋나면 검색이 `MAPPING_VERSION_MISMATCH`로 거절된다).
+    - 같은 그룹의 선택지끼리 매체·필수 장르·유형이 같아야 함께 고를 수 있고(`build_groups`가 확인), 같은 그룹 ID를
+      대소문자만 다르게 쓰면 한 그룹이 둘로 조립되므로 거절한다. 그룹 안에서 같은 선택지 ID를 대소문자만 다르게 써도
+      거절하고, 같은 선택지 ID를 여러 장르가 쓰면 그룹(`groupOptionId`)과 장르 번호(`anyGenreIds`)가 같아야 한다
       (DB 스냅샷은 선택지마다 하나다).
     """
     genres = rules["genres"]
     if not canonical(list(genres)) or not all(genre_entry_valid(e) for e in genres.values()):
+        raise violation("MAPPING_GENRE_ENTRY")
+    if not content_types_agree(rules["mappingVersion"], ["contentTypes" in entry for entry in genres.values()]):
         raise violation("MAPPING_GENRE_ENTRY")
     if not all(group_valid(group) for identity in genres for group in build_groups([identity], rules)):
         raise violation("MAPPING_GENRE_ENTRY")
@@ -494,6 +522,15 @@ def build_groups(identities: list[str], rules: dict) -> list[dict]:
             )
             if current["media_types"] != media or current["must_genre_ids"] != required:
                 raise ValueError()  # 같은 그룹의 선택지는 매체·필수 장르가 같아야 합칠 수 있다
+            if "contentTypes" in entry:
+                # 유형 조건(genre-map-v2부터). DB가 순서를 보지 않으므로 같은 그룹인지도 순서 없이 비교한다
+                types = entry["contentTypes"]
+                if not isinstance(types, list) or not all(isinstance(x, str) for x in types):
+                    raise ValueError()
+                if set(current.setdefault("content_types", list(types))) != set(types):
+                    raise ValueError()
+            elif "content_types" in current:
+                raise ValueError()  # 같은 그룹에 유형이 있는 선택지와 없는 선택지가 섞였다
             current["selected_option_ids"] = list(
                 dict.fromkeys([*current["selected_option_ids"], entry["selectedOptionId"]])
             )
