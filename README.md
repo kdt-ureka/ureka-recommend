@@ -102,9 +102,11 @@ chat의 모의 content는 유지하고 추천 요청만 **실제 recommend 컨�
 | 설정 | 의미 |
 |---|---|
 | MOCK_MODE | 기본 true. false(실제 모드)에서는 되묻기·서비스 밖·안내 응답이 동작하고, 추천·장르 추천은 `SEARCH_ENABLED`(기본 꺼짐)가 꺼져 있으면 503 |
-| SEARCH_ENABLED | 기본 false. 실제 모드에서 추천·장르 추천의 검색 연결을 켭니다. 꺼져 있으면 기존처럼 503입니다. 미지원 조건(기준 작품·제목 제외·특정 회차·TV 시간)이 남은 요청은 이 스위치와 상관없이 검색하지 않습니다. 켜면 백그라운드 점검이 시작되어 `/readyz`가 그 결과를 반영합니다. 환경 설정이라 바꾸면 재시작해야 반영됩니다 |
+| SEARCH_ENABLED | 기본 false. 실제 모드에서 추천·장르 추천의 검색 연결을 켭니다. 꺼져 있으면 기존처럼 503입니다. 미지원 조건(특정 회차·TV 시간, 그리고 `REFERENCE_TITLE_SEARCH_ENABLED`로 넘기지 않는 기준 작품·제목 제외)이 남은 요청은 이 스위치와 상관없이 검색하지 않습니다. 켜면 백그라운드 점검이 시작되어 `/readyz`가 그 결과를 반영합니다. 환경 설정이라 바꾸면 재시작해야 반영됩니다 |
 | CONDITION_NOTICE_ENABLED | 기본 false. 실제 모드에서 미지원 조건 안내(`CONDITION_NOTICE`) 응답을 만들지 정합니다. 모든 인스턴스가 `previousConditionNoticeCode`를 받고 chat의 전송과 복원 시험을 확인한 뒤 켭니다(공통 스키마 5.1절). 꺼져 있으면 미지원 조건이 있는 추천은 기존처럼 503입니다 |
 | CONDITION_LIMIT_NOTICE_ENABLED | 기본 false(이슈 #56). `previousChangeNotApplied`가 없는 요청의 상한 초과를 `CONDITION_LIMIT_EXCEEDED` 안내로 끝낼지 정합니다. 꺼져 있으면 그런 요청은 지금처럼 값을 자르지 않고 검색 전 502입니다(5.1절 롤백 1단계). `previousChangeNotApplied`가 있는 요청은 이 스위치와 상관없이 항상 처리합니다(롤백 2단계). 모든 인스턴스가 새 필드를 받고 chat의 전송·복원 시험을 확인한 뒤 켭니다 |
+| REFERENCE_TITLE_SEARCH_ENABLED | 기본 false(이슈 #80). 기준 작품("○○ 같은")과 제목 제외("○○은 빼고")를 검색 함수에 넘깁니다. 꺼져 있거나, 그 환경의 검색 함수가 두 입력을 지원한다고 알려 오지 않았거나(백그라운드 점검이 기억한 지원 조건 목록), 기준 제목이 4개 이상이거나 200자를 넘는 제목이 있으면 지금처럼 미지원 조건 안내로 끝냅니다(제목을 자르거나 한 종류만 넘기지 않습니다). 켜는 순서: chat과 recommend가 두 안내 코드를 받도록 먼저 배포 → 환경마다 DB 반영과 확인 → 이 스위치. 되돌릴 때는 이 스위치를 먼저 끄고, 두 코드를 받는 버전은 유지합니다(공통 스키마 5.1절) |
+| REFERENCE_WEIGHT | 기본 0.5. 섞은 질의 벡터에서 기준 작품 쪽의 비중(0~1). 검색 함수에 기본값이 없어 기준 제목과 항상 함께 보냅니다 |
 | MOCK_CONTENT_IDS | mock 추천 작품 ID 목록(JSON, 소문자 UUID). 기본 지어낸 값 3개 |
 | INTERNAL_SERVICE_TOKEN | 내부 요청 토큰. 미설정/불일치이면 검색 요청401 |
 | GEMINI_API_KEY | Gemini 키(임베딩·해석 공용), SecretStr 처리 |

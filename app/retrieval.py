@@ -12,7 +12,7 @@ from datetime import datetime
 
 from fastapi import FastAPI
 
-from app import conditions
+from app import conditions, readiness
 from app.candidates import SearchSpec
 from app.config import Settings
 from app.errors import SearchError
@@ -20,7 +20,7 @@ from app.genres import MOVIE_IDS, TV_EXTRA_IDS
 from app.interpret import Interpreted
 from app.recommend import recommend
 from app.schemas import Interpretation, RagRequest
-from app.search_v2 import SearchV2Source
+from app.search_v2 import TITLE_CAPABILITIES, SearchV2Source, titles_sendable
 
 GENRE_MIN = 3  # 장르 추천은 유효한 장르를 최소 3개 고른다(정본 "사용자 선택 장르 최소3 규칙")
 SEMANTIC_MAX = 2000
@@ -161,7 +161,23 @@ def genre_interpreted(request: RagRequest, labels: dict[str, dict[str, str]]) ->
 # ---------------------------------------------------------------- 검색 → 선택·이유·보충
 
 
-def build_spec(request: RagRequest, interpreted: Interpreted) -> SearchSpec:
+def title_search_supported(app: FastAPI, settings: Settings, interpretation: dict) -> bool:
+    """이 요청에서 기준 작품·제목 제외를 검색 함수에 넘기는가(공통 스키마 5.1절 "기준 작품과 제목 제외의 전환").
+
+    스위치가 켜져 있고, 이 환경의 검색 함수가 두 입력을 지원한다고 알려 왔고(지금 유효한 준비 점검의 지원 조건 이름),
+    해석의 제목 조건을 자르지 않고 그대로 보낼 수 있을 때만 참이다. 하나라도 아니면 두 조건을 모두 넘기지 않고
+    지금처럼 미지원 조건 안내로 끝낸다. 한 종류만 넘기지 않는다.
+    """
+    if not settings.reference_title_search_enabled:
+        return False
+    if not TITLE_CAPABILITIES <= readiness.search_capabilities(app):
+        return False
+    return titles_sendable(interpretation.get("filters", {}))
+
+
+def build_spec(
+    request: RagRequest, interpreted: Interpreted, *, send_titles: bool = False, reference_weight: float | None = None
+) -> SearchSpec:
     state = interpreted.interpretation
     effective = state["effectiveConditions"]
     if request.requestKind == "GENRE":
@@ -178,6 +194,8 @@ def build_spec(request: RagRequest, interpreted: Interpreted) -> SearchSpec:
         genre_explicit=genre_explicit,
         era_explicit=era_explicit,
         trace=request.requestId,
+        send_titles=send_titles,
+        reference_weight=reference_weight if send_titles else None,
     )
 
 
@@ -188,7 +206,12 @@ async def search_and_recommend(
     interpreted: Interpreted,
     labels: dict[str, dict[str, str]],
     deadline: datetime,
+    *,
+    send_titles: bool = False,
 ) -> dict:
-    """v2 검색으로 후보를 받아 기존 선택·이유·보충에 넘긴다(계약 검증·마감 확인은 pipeline.checked)."""
-    candidates = await SearchV2Source(app, settings).fetch(build_spec(request, interpreted), deadline)
+    """v2 검색으로 후보를 받아 기존 선택·이유·보충에 넘긴다(계약 검증·마감 확인은 pipeline.checked).
+
+    send_titles는 이 요청이 기준 작품·제목 제외를 검색 함수에 넘기는지다(title_search_supported의 결과)."""
+    spec = build_spec(request, interpreted, send_titles=send_titles, reference_weight=settings.reference_weight)
+    candidates = await SearchV2Source(app, settings).fetch(spec, deadline)
     return await recommend(app, settings, request, interpreted, candidates, deadline, labels)

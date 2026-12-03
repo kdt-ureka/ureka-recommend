@@ -66,6 +66,15 @@ FILTER_FIELDS = {
 # v2가 받지 않는 조건. 값이 남아 있으면 검색하지 않는다(조건을 임의로 빼지 않는다).
 # 정상 경로에서는 해석 단계가 먼저 거른다.
 UNSUPPORTED_FIELDS = ("referenceTitles", "excludeTitles", "scopeNote")
+# 기준 작품과 제목 제외(정의서 3.5절). 요청이 넘기기로 했을 때만(SearchSpec.send_titles) filters 밖의
+# 맨 위 입력으로 보낸다.
+TITLE_FIELDS = ("referenceTitles", "excludeTitles")
+TITLE_INPUTS = ("reference_titles", "reference_weight", "exclude_titles")
+TITLE_CAPABILITIES = frozenset({"reference_titles", "exclude_titles"})  # 함수가 지원하면 capabilities.filters에 있다
+REFERENCE_TITLES_MAX = 3
+EXCLUDE_TITLES_MAX = 100
+TITLE_MAX_LENGTH = 200
+WHITESPACE = re.compile(r"\s+")
 INT_RANGES = {  # (하한, 상한). 정의서 3.3절과 V19의 정수 조건 범위
     "runtime_min": (0, 600),
     "runtime_max": (0, 600),
@@ -143,6 +152,8 @@ def build_filters(spec: SearchSpec) -> dict:
     if any(value is None for value in source.values()):
         raise violation("NULL_FILTER")  # 명시한 null은 해제가 아니다
     for name in UNSUPPORTED_FIELDS:
+        if spec.send_titles and name in TITLE_FIELDS:
+            continue  # 맨 위 입력으로 따로 보낸다(build_titles). filters에는 넣지 않는다
         value = source.get(name)
         if value is not None and value != []:
             raise violation("UNSUPPORTED_CONDITION_PRESENT")
@@ -178,6 +189,52 @@ def build_filters(spec: SearchSpec) -> dict:
             continue  # false는 조건을 적용하지 않은 것이다(보내지 않는다)
         filters[snake] = value
     return filters
+
+
+def titles_sendable(filters: dict) -> bool:
+    """해석의 제목 조건을 자르거나 빼지 않고 그대로 보낼 수 있는가(정의서 3.3절의 상한, 3.5절).
+
+    기준 제목이 4개 이상이거나 제목 하나가 200자를 넘으면(띄어쓰기뿐이어도) 보낼 수 없다. 그런 요청은 두 조건을
+    모두 넘기지 않고 미지원 조건 안내로 끝낸다(공통 스키마 5.1절 "보낼 수 없는 제목").
+    """
+    reference, exclude = filters.get("referenceTitles") or [], filters.get("excludeTitles") or []
+    return (
+        len(reference) <= REFERENCE_TITLES_MAX
+        and len(exclude) <= EXCLUDE_TITLES_MAX
+        and all(valid_title(title) for title in (*reference, *exclude))
+    )
+
+
+def valid_title(title: object) -> bool:
+    return isinstance(title, str) and len(title) <= TITLE_MAX_LENGTH and bool(WHITESPACE.sub("", title))
+
+
+def title_key(title: str) -> str:
+    """검색 함수가 돌려준 제목 원문을 요청 제목과 대조하는 꼴: 빈칸(U+0020)만 없앤다.
+
+    검색 함수의 규칙(정의서 3.5절: 띄어쓰기를 없애고 소문자로 맞춘다)보다 좁다. 이 꼴이 같으면 DB가 어떤 로캘로
+    소문자를 만들어도 같은 제목이다. 대소문자(로캘에 따라 영문 I도 다르게 바뀐다)와 다른 공백 문자는 Python과 DB의
+    변환이 다를 수 있어 여기서 판정하지 않는다. 바른 응답을 503으로 거절하지 않기 위해서다. 그런 제목의 제외는
+    함수가 알려 준 ID 대조와 함수의 시험이 맡는다.
+    """
+    return title.replace(" ", "")
+
+
+def build_titles(spec: SearchSpec) -> dict:
+    """기준 작품·제목 제외의 맨 위 입력. 넘기지 않는 요청과 제목 조건이 없는 요청은 아무 키도 더하지 않는다."""
+    if not spec.send_titles:
+        return {}
+    extra: dict = {}
+    # 해석 결과의 제목 목록은 중복이 없다(Filters 모델이 거절한다). 순서는 해석의 순서 그대로 보낸다
+    reference = list(spec.filters.get("referenceTitles") or [])
+    exclude = list(spec.filters.get("excludeTitles") or [])
+    if reference:
+        extra["reference_titles"] = reference
+        # 함수에 기본값이 없어 항상 함께 보낸다. 비율이 없거나 0~1 밖이면 validate_body가 보내기 전에 끝낸다
+        extra["reference_weight"] = spec.reference_weight
+    if exclude:
+        extra["exclude_titles"] = exclude
+    return extra
 
 
 def unique(values: list) -> bool:
@@ -249,7 +306,7 @@ def validate_body(body: dict) -> None:
         "ott_provider_ids", "excluded_content_ids", "preference", "region", "offer_type", "relevance_limit",
         "famous_limit",
     }  # fmt: skip
-    if not isinstance(body, dict) or set(body) != required:
+    if not isinstance(body, dict) or not required <= set(body) or set(body) - required - set(TITLE_INPUTS):
         # 최상위 release_date_ranges(시대를 필수 필터로 쓰는 조건)는 이 어댑터가 지원하지 않는다. 결과의 날짜
         # 근거 검사가 없어서 보내면 정상 후보도 503이 된다. 필요해질 때 근거 검사와 함께 추가한다(이슈 #50 후속)
         raise violation("BODY_KEYS")
@@ -313,6 +370,24 @@ def validate_body(body: dict) -> None:
         or type(pref["era_enabled"]) is not bool
     ):
         raise violation("PREFERENCE_VALUE_SHAPE")
+    # 기준 작품과 제목 제외(정의서 3.5절). 있을 때만 검사하고, 없는 요청은 위의 키 집합 그대로다
+    if ("reference_titles" in body) != ("reference_weight" in body):
+        raise violation("REFERENCE_PAIR")  # 제목과 비율은 함께 넣거나 함께 생략한다
+    if "reference_titles" in body:
+        weight = body["reference_weight"]
+        if (
+            not valid_strings(body["reference_titles"], REFERENCE_TITLES_MAX)
+            or not all(valid_title(title) for title in body["reference_titles"])
+            or type(weight) not in (int, float)
+            or not math.isfinite(weight)
+            or not 0 <= weight <= 1
+        ):
+            raise violation("REFERENCE_VALUE")
+    if "exclude_titles" in body and (
+        not valid_strings(body["exclude_titles"], EXCLUDE_TITLES_MAX)
+        or not all(valid_title(title) for title in body["exclude_titles"])
+    ):
+        raise violation("EXCLUDE_TITLES_VALUE")
 
 
 GENRE_ENTRY_KEYS = frozenset({"groupOptionId", "selectedOptionId", "mediaTypes", "mustGenreIds", "anyGenreIds"})
@@ -517,6 +592,7 @@ def _build_search_spec(spec: SearchSpec, rules: dict) -> dict:
         "offer_type": "flatrate",
         "relevance_limit": RELEVANCE_LIMIT,
         "famous_limit": FAMOUS_LIMIT,
+        **build_titles(spec),
     }
     validate_body(body)  # 조립 경로와 무관하게 최종 spec 전체를 본다. 어긋나면 임베딩·DB 호출 전에 끝난다
     # DB의 기준은 octet_length(p_spec::text)다. jsonb 텍스트와 같은 구분자·비ASCII 표기로 센다(최종 판정은 DB)
@@ -530,7 +606,8 @@ def _build_search_spec(spec: SearchSpec, rules: dict) -> dict:
 
 def expected_applied(body: dict) -> set[str]:
     names = set(body["filters"])
-    for key in ("filter_groups", "ott_provider_ids", "excluded_content_ids"):
+    # exclude_titles는 조건이라 적용 조건에 든다. reference_titles는 질의를 바꾸는 입력이라 들지 않는다(정의서 5절)
+    for key in ("filter_groups", "ott_provider_ids", "excluded_content_ids", "exclude_titles"):
         if body.get(key):
             names.add(key)
     return names
@@ -590,6 +667,8 @@ def check_evidence(key: str, value: object, row: dict, body: dict) -> bool:
         return str_list(value) and bool(value) and set(value) <= set(body["ott_provider_ids"])
     if key == "excluded_content_ids":
         return value is False and row["content_id"] not in body["excluded_content_ids"]
+    if key == "exclude_titles":
+        return value is False  # 통과한 작품은 항상 false다. 실제로 빠졌는지는 title_matches의 ID와 대조한다
     if key == "filter_groups":
         wanted = {g["group_option_id"] for g in body["filter_groups"]}
         return str_list(value) and bool(value) and set(value) <= wanted
@@ -663,10 +742,54 @@ def check_order(rows: list[dict]) -> None:
                 raise violation("TIE_ORDER")
 
 
+def check_title_matches(metadata: dict, body: dict) -> tuple[list[str | None] | None, set[str]]:
+    """`metadata.title_matches`를 요청과 대조한다(정의서 5절). 기준 작품으로 고른 ID 목록과 제목으로 뺀 ID를 돌려준다.
+
+    제목 입력이 있는 요청의 응답에만 있어야 하고, 그 안의 묶음은 요청에 넣은 입력과 같아야 하며, 제목은 요청의
+    순서 그대로다. 기준 작품을 넣지 않은 요청이면 첫 값은 None이다.
+    """
+    wanted = {name for name, key in (("reference", "reference_titles"), ("exclude", "exclude_titles")) if key in body}
+    if not wanted:
+        return None, set()  # check_metadata가 키 집합을 이미 봤다(title_matches가 있으면 거기서 끝난다)
+    matches = metadata["title_matches"]
+    if not isinstance(matches, dict) or set(matches) != wanted:
+        raise violation("TITLE_MATCHES_SHAPE")
+    reference: list[str | None] | None = None
+    if "reference" in wanted:
+        rows = matches["reference"]
+        if not isinstance(rows, list) or len(rows) != len(body["reference_titles"]):
+            raise violation("TITLE_MATCHES_REFERENCE")
+        reference = []
+        for row, title in zip(rows, body["reference_titles"], strict=True):
+            if not isinstance(row, dict) or set(row) != {"title", "content_id"} or row["title"] != title:
+                raise violation("TITLE_MATCHES_REFERENCE")
+            found = row["content_id"]
+            if found is not None and not (isinstance(found, str) and UUID_FORMAT.fullmatch(found)):
+                raise violation("TITLE_MATCHES_REFERENCE")
+            reference.append(found.lower() if found else None)
+    excluded: set[str] = set()
+    if "exclude" in wanted:
+        rows = matches["exclude"]
+        if not isinstance(rows, list) or len(rows) != len(body["exclude_titles"]):
+            raise violation("TITLE_MATCHES_EXCLUDE")
+        for row, title in zip(rows, body["exclude_titles"], strict=True):
+            if (
+                not isinstance(row, dict)
+                or set(row) != {"title", "content_ids"}
+                or row["title"] != title
+                or not valid_uuids(row["content_ids"], 10**6)
+            ):
+                raise violation("TITLE_MATCHES_EXCLUDE")
+            excluded.update(found.lower() for found in row["content_ids"])
+    return reference, excluded
+
+
 def check_metadata(raw: dict, body: dict, applied: set[str]) -> dict:
     metadata = raw["metadata"]
-    if not isinstance(metadata, dict) or set(metadata) != set(METADATA_KEYS):
-        raise violation("METADATA_SHAPE")  # result.schema.json: additionalProperties false
+    keys = set(METADATA_KEYS) | ({"title_matches"} if any(key in body for key in TITLE_INPUTS) else set())
+    if not isinstance(metadata, dict) or set(metadata) != keys:
+        # result.schema.json: additionalProperties false. title_matches는 제목 입력이 있는 요청의 응답에만 있다
+        raise violation("METADATA_SHAPE")
     if (
         metadata["mapping_version"] != body["mapping_version"]
         or metadata["policy_version"] != POLICY_VERSION
@@ -697,6 +820,9 @@ def check_metadata(raw: dict, body: dict, applied: set[str]) -> dict:
         raise violation("APPLIED_FILTERS")  # 요청에 적은 조건과 함수가 적용했다고 한 조건이 같아야 한다(0건도 같다)
     if not applied <= set(capabilities["filters"]):
         raise violation("CAPABILITIES_FILTERS")
+    if any(key in body for key in TITLE_INPUTS) and not TITLE_CAPABILITIES <= set(capabilities["filters"]):
+        # 제목 입력을 처리한 함수는 두 이름을 모두 알린다(5절). reference_titles는 applied_filters에 없어 따로 본다
+        raise violation("CAPABILITIES_TITLES")
     return metadata
 
 
@@ -739,6 +865,19 @@ def _parse_result(raw: object, body: dict) -> CandidateSet:
     excluded = set(body["excluded_content_ids"])
     if any(c.content_id in excluded for slot in candidates.values() for c in slot):
         raise violation("EXCLUDED_RETURNED")
+    reference, title_excluded = check_title_matches(metadata, body)
+    matched = title_excluded | {found for found in reference or [] if found}
+    if any(c.content_id.lower() in matched for slot in candidates.values() for c in slot):
+        raise violation("TITLE_MATCH_RETURNED")  # 기준 작품과 제목으로 뺀 작품은 후보에 나오지 않는다(3.5절)
+    asked = {title_key(title) for key in ("reference_titles", "exclude_titles") for title in body.get(key, [])}
+    if asked and any(title_key(row["title"]) in asked for _, row in rows):
+        # 함수가 알려 준 ID에 없어도, 후보의 제목이 요청한 제목과 같으면 빠졌어야 할 작품이다(일치한 작품 전부를 뺀다).
+        # 여기서 볼 수 있는 것은 후보의 표시 제목뿐이고, DB와 판정이 같다고 보장되는 꼴만 본다(title_key).
+        # 후보 모델이 다듬기 전의 원문(row)을 쓴다. 원제·별칭·대소문자만 다른 작품의 제외는 함수의 시험이 맡는다
+        raise violation("TITLE_MATCH_RETURNED")
+    reference_missing = reference is not None and not any(reference)
+    if reference_missing and (rows or metadata["semantic_pool_size"] != 0):
+        raise violation("REFERENCE_MISSING_NOT_EMPTY")  # 하나도 찾지 못했으면 함수는 검색하지 않는다(3.5절)
     record = {
         "semantic_pool_size": metadata["semantic_pool_size"],
         "applied_filters": sorted(applied),
@@ -755,6 +894,7 @@ def _parse_result(raw: object, body: dict) -> CandidateSet:
             policy_version=metadata["policy_version"],
             embedding_profile=metadata["embedding_profile"],
             search_record=record,
+            reference_missing=reference_missing,
         )
     except (ValidationError, ValueError):
         raise violation("CANDIDATE_SET") from None

@@ -104,6 +104,10 @@ class SearchSpec(StrictModel):
     genre_explicit: bool = False
     era_explicit: bool = False
     trace: str = ""  # 요청 식별자(requestId)
+    # 이 요청에서 기준 작품·제목 제외(filters의 referenceTitles·excludeTitles)를 검색 함수에 넘기는가(이슈 #80).
+    # 거짓이면 두 조건이 남은 요청은 지금처럼 검색하지 않는다. 넘길 때는 섞는 비율도 함께 정한다.
+    send_titles: bool = False
+    reference_weight: float | None = None
 
 
 class CandidateSet(StrictModel):
@@ -116,9 +120,14 @@ class CandidateSet(StrictModel):
     # 검색 함수가 돌려준 보존용 값(score_parts, 문서·임베딩 ID·버전, 적용 조건). 내부 검증·추적용이며
     # HTTP 응답과 프롬프트에는 넣지 않는다(recommend()가 응답 metadata를 명시적으로 조립한다).
     search_record: dict | None = None
+    # 기준 작품을 넣었는데 하나도 찾지 못해 함수가 검색하지 않은 응답이다(정의서 3.5절). 조건에 맞는 작품이 없는
+    # 정상 0건과 다르다: 작품 선택·이유 생성·보충 없이 제목을 확인해 달라는 안내로 끝낸다(공통 스키마 5.1절).
+    reference_missing: bool = False
 
     @model_validator(mode="after")
     def consistent(self) -> "CandidateSet":
+        if self.reference_missing and (self.relevance or self.famous):
+            raise ValueError("reference_missing carries candidates")
         if any(c.slot != "relevance" for c in self.relevance) or any(c.slot != "famous" for c in self.famous):
             raise ValueError("slot does not match list")
         everyone = [c for c in (*self.relevance, *self.famous)]

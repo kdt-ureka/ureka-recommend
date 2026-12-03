@@ -79,10 +79,16 @@ def config_valid(settings: Settings, rules: dict | None = None) -> bool:
     return True
 
 
+# 마지막으로 성공한 점검에서 함수가 알려 준 지원 조건 이름(capabilities.filters). 점검 루프는 프로세스당 하나라
+# 여기 한 곳에 둔다. monitor가 점검 직전에 비우고, 성공한 점검이 채우면 그 앱의 ProbeState.capabilities로 옮긴다.
+SEEN_CAPABILITIES: set[str] = set()
+
+
 async def probe(settings: Settings, rules: dict | None = None) -> str:
     """v2 검색 함수를 최소 한도로 한 번 호출해 지원 여부를 확인한다. OK·TRANSIENT·FATAL 중 하나를 돌려준다.
 
-    rules는 실제 검색이 쓰는 매핑 스냅샷이다(monitor가 넘긴다). 없으면 파일을 읽는다. 실패 사유는 코드만 기록한다."""
+    rules는 실제 검색이 쓰는 매핑 스냅샷이다(monitor가 넘긴다). 없으면 파일을 읽는다. 실패 사유는 코드만 기록한다.
+    성공하면 함수가 알려 준 지원 조건 이름을 SEEN_CAPABILITIES에 채운다."""
     try:
         if not config_valid(settings, rules):
             logger.warning("Search readiness probe skipped: CONFIG_INVALID")
@@ -99,6 +105,8 @@ async def probe(settings: Settings, rules: dict | None = None) -> str:
         if not REQUIRED_CAPABILITIES <= set(raw["metadata"]["capabilities"]["filters"]):
             logger.warning("Search readiness probe failed: CAPABILITIES_MISSING")
             return FATAL
+        SEEN_CAPABILITIES.clear()
+        SEEN_CAPABILITIES.update(raw["metadata"]["capabilities"]["filters"])
         return OK
     except SearchError as exc:
         kind = TRANSIENT if exc.transient else FATAL
@@ -112,11 +120,15 @@ async def probe(settings: Settings, rules: dict | None = None) -> str:
 
 @dataclass
 class ProbeState:
-    """마지막 성공 시각과, 그 뒤의 일시적 실패 연속 횟수, 계약·설정·권한 위반을 확인했는지."""
+    """마지막 성공 시각과, 그 뒤의 일시적 실패 연속 횟수, 계약·설정·권한 위반을 확인했는지.
+
+    capabilities는 마지막으로 성공한 점검에서 함수가 알려 준 지원 조건 이름이다. 점검 결과와 한 객체에 두어
+    같은 수명·실패 판정을 받는다(search_capabilities)."""
 
     last_success: float | None = None
     transient_failures: int = 0
     fatal: bool = False
+    capabilities: frozenset[str] = frozenset()
 
 
 def retry_delay(consecutive_failures: int) -> float:
@@ -146,9 +158,14 @@ async def monitor(app: FastAPI, settings: Settings) -> None:
             except SearchError:
                 pass
         rules = getattr(app.state, "mapping_rules", None)
+        SEEN_CAPABILITIES.clear()  # 이번 점검이 채운 값만 옮긴다(이전 점검의 값이 남아 있지 않게)
         result = FATAL if rules is None else await probe(settings, rules)
         if result == OK:
             state.last_success, state.transient_failures, state.fatal, failures = time.monotonic(), 0, False, 0
+            # 이 환경의 검색 함수가 지원하는 조건 이름. 기준 작품·제목 제외를 넘길 수 있는지 요청마다 여기서 본다
+            # (retrieval.title_search_supported → search_capabilities). 실패한 점검은 값을 바꾸지 않지만,
+            # 점검 상태가 유효하지 않으면(위반·만료·연속 실패) 읽는 쪽이 쓰지 않는다.
+            state.capabilities = frozenset(SEEN_CAPABILITIES)
         else:
             failures += 1
             if result == TRANSIENT:
@@ -168,6 +185,11 @@ def ready(app: FastAPI, settings: Settings) -> bool:
     """
     if not settings.search_enabled or not local_valid(settings):  # 파일·DB를 읽지 않는다
         return False
+    return probe_valid(app)
+
+
+def probe_valid(app: FastAPI) -> bool:
+    """점검 결과가 지금 믿을 수 있는가: 성공한 적이 있고, 위반이 없고, 연속 일시 실패가 허용 안이고, 최근이다."""
     state = getattr(app.state, "search_probe", None)
     return bool(
         isinstance(state, ProbeState)
@@ -176,3 +198,14 @@ def ready(app: FastAPI, settings: Settings) -> bool:
         and state.transient_failures <= TRANSIENT_FAILURES_ALLOWED
         and time.monotonic() - state.last_success <= MAX_AGE_SECONDS
     )
+
+
+def search_capabilities(app: FastAPI) -> frozenset[str]:
+    """이 환경의 검색 함수가 지원한다고 확인된 조건 이름. 점검 결과가 유효할 때만 돌려준다.
+
+    /readyz가 준비되지 않았다고 답하는 상태(위반 확인, 마지막 성공이 오래됨, 일시 실패가 이어짐, 재시작 뒤 첫 성공 전)
+    에서는 빈 집합이다. 지원 여부를 확인하지 못한 환경에 새 입력을 보내지 않기 위해서다(공통 스키마 5.1절).
+    """
+    if not probe_valid(app):
+        return frozenset()
+    return app.state.search_probe.capabilities
