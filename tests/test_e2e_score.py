@@ -636,3 +636,42 @@ def test_limit_on_blocked_recommendations_counts_errors_too(data):
     assert done["summary"]["추천을 막은 비율"] == 0.0 and done["summary"]["오류 비율"] == 1.0
     entry = next(item for item in done["limits"] if item["지표"].startswith("추천을 받지 못한"))
     assert (entry["값"], entry["판정"]) == (1.0, "미달")
+
+
+def set_fixed(data, name, fixed):
+    path = data / "out" / name / "summary.json"
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(summary | {"fixed": fixed}, ensure_ascii=False), encoding="utf-8")
+
+
+def test_compare_lists_the_conditions_that_differ_between_the_two_runs(data, capsys):
+    """끈 실행과 켠 실행을 견준 것인지 비교 보고서만 보고 알 수 있어야 한다. 판정에는 쓰지 않는다."""
+    write_run(data, name="base")
+    write_run(data, name="new")
+    common = {"serverSeconds": 15, "promptVersions": {"interpret": "i1"}, "commit": "a" * 40}
+    set_fixed(data, "base", common | {"settings": {"switch": False, "limit": 20}, "search": {"mapping": "m1"}})
+    changed = {"settings": {"switch": True, "limit": 20, "added": 1}, "search": {"mapping": "m2"}, "commit": "b" * 40}
+    set_fixed(data, "new", common | changed)
+    assert start(data, "--against", "base", run="new") == 0
+    done = result(data, file="compare.json")
+    assert done["fixedDiff"] == [
+        {"name": "settings.added", "new": 1, "base": None},
+        {"name": "settings.switch", "new": True, "base": False},
+        {"name": "search.mapping", "new": "m2", "base": "m1"},
+    ]  # 커밋은 견주지 않는다(코드가 다른 두 실행은 늘 다르다)
+    assert "settings.switch" in capsys.readouterr().out and done["verdict"]["판정"]
+
+
+def test_compare_reports_no_difference_for_runs_under_the_same_conditions(data):
+    write_run(data, name="base")
+    write_run(data, name="new")
+    assert start(data, "--against", "base", run="new") == 0
+    assert result(data, file="compare.json")["fixedDiff"] == []
+
+
+def test_fixed_diff_reads_summaries_that_lack_the_conditions():
+    assert score.fixed_diff(None, None) == [] and score.fixed_diff({"settings": {"a": 1}}, {"settings": {"a": 1}}) == []
+    assert score.fixed_diff({"settings": {"a": 1}}, None) == [{"name": "settings", "new": {"a": 1}, "base": None}]
+    assert score.fixed_diff({"serverSeconds": 15}, {"serverSeconds": 20}) == [
+        {"name": "serverSeconds", "new": 15, "base": 20}
+    ]

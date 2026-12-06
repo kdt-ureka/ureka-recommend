@@ -7,11 +7,14 @@
 해석·임베딩·생성은 Gemini를 부르므로 유료다. `--approve calls<N>`으로 승인한 전송 횟수에 닿으면 보내기 전에 멈추고,
 `--dry-run`은 아무것도 보내지 않고 준비물만 확인한다. Gemini 밖의 주소로는 아무것도 보내지 않는다.
 설정은 환경 변수나 .env를 읽지 않고 이 파일에 고정한 값을 쓴다(키와 DB 주소만 환경 변수에서 받는다).
+`--reference-title`을 주면 유사 작품 검색(기준 작품·제목 제외)을 켠 조건으로 돈다. 이때는 서버처럼 준비 점검을
+띄워 둔다.
 사용법과 준비물은 eval/README.md.
 """
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -26,7 +29,7 @@ import psycopg
 from fastapi import FastAPI
 from pydantic import ValidationError
 
-from app import pipeline
+from app import pipeline, readiness
 from app import search_v2 as search_module
 from app.candidates import SearchSpec
 from app.config import Settings
@@ -35,7 +38,14 @@ from app.generate import BACKFILL_VERSION, GEN_VERSION
 from app.interpret import PROMPT_VERSION
 from app.mapping import load_rules
 from app.schemas import RagRequest
-from app.search_v2 import CONTRACT_VERSION, POLICY_VERSION, build_search_spec, parse_result, validate_body
+from app.search_v2 import (
+    CONTRACT_VERSION,
+    POLICY_VERSION,
+    TITLE_CAPABILITIES,
+    build_search_spec,
+    parse_result,
+    validate_body,
+)
 from eval.search_eval import (
     OTT_CODES,
     RUN_NAME,
@@ -56,6 +66,7 @@ DSN_ENV = "PG_DSN"  # 서비스 코드가 검색 함수를 부를 때 쓰는 주
 GEMINI_HOST = "generativelanguage.googleapis.com"
 OTHER_FILE = "other_questions.csv"
 SERVER_SECONDS = 15  # 서버가 요청 하나에 쓰는 상한(app/main.py)
+READY_WAIT_SECONDS = 20  # 준비 점검 루프의 첫 성공을 기다리는 상한(첫 점검은 0~5초 안에 시작한다)
 PROBE_SECONDS = 10  # 시작 전 검색 함수 확인의 시간 상한
 STAGES = 4  # 요청 하나가 Gemini를 부를 수 있는 단계 수: 해석, 임베딩, 생성, 보충
 RETRYABLE = frozenset({429, 500, 502, 503, 504})  # 서비스가 다시 보내는 응답
@@ -68,7 +79,8 @@ SECRET = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 LABEL_KINDS = {"GENRE": "genres", "SITUATION": "situations", "MOOD": "moods", "ERA": "eras"}
 ROOT = Path(__file__).resolve().parents[1]
-# 서버와 같게 고정하는 스위치(결정 L-065). 서버의 값은 기록 기준이며, 바뀌면 여기를 고친다
+# 서버와 같게 고정하는 스위치(결정 L-065). 서버의 값은 기록 기준이며, 바뀌면 여기를 고친다.
+# reference_title_search_enabled만 실행 옵션(--reference-title)으로 켤 수 있다. 다른 값은 옵션으로 바꾸지 않는다
 SWITCHES = {
     "mock_mode": False,
     "search_enabled": True,
@@ -260,11 +272,13 @@ class FixedSettings(Settings):
         return (init_settings,)
 
 
-def fixed_settings(key: str, dsn: str) -> Settings:
-    """서비스 설정. 환경 변수와 .env를 따르지 않고 여기 고정한 값만 쓴다."""
+def fixed_settings(key: str, dsn: str, reference_title: bool = False) -> Settings:
+    """서비스 설정. 환경 변수와 .env를 따르지 않고 여기 고정한 값만 쓴다.
+
+    reference_title은 실행 옵션으로 받은 유사 작품 검색 스위치다. 주지 않으면 고정값(꺼짐) 그대로다."""
     defaults = {name: Settings.model_fields[name].default for name in DEFAULTS}
     return FixedSettings(
-        **SWITCHES,
+        **(SWITCHES | {"reference_title_search_enabled": reference_title}),
         **defaults,
         gemini_api_key=key,
         pg_dsn=dsn,
@@ -337,6 +351,38 @@ async def probe(settings: Settings, rules: dict) -> None:
     validate_body(body)
     deadline = datetime.now(UTC) + timedelta(seconds=PROBE_SECONDS)
     parse_result(await search_module.search_v2(settings, [1.0] + [0.0] * 1023, body, deadline), body)
+
+
+def titles_ready(app: FastAPI) -> bool:
+    """서비스가 지금 기준 작품·제목 제외를 검색 함수에 넘길 수 있다고 보는가(유효한 준비 점검의 지원 조건)."""
+    return TITLE_CAPABILITIES <= readiness.search_capabilities(app)
+
+
+async def supports_titles(settings: Settings, rules: dict) -> bool:
+    """이 DB의 검색 함수가 기준 작품·제목 제외 입력을 지원한다고 알리는가. 서비스의 준비 점검을 한 번 돌린다(무료)."""
+    readiness.SEEN_CAPABILITIES.clear()
+    return await readiness.probe(settings, rules) == readiness.OK and TITLE_CAPABILITIES <= readiness.SEEN_CAPABILITIES
+
+
+async def with_readiness(app: FastAPI, settings: Settings, work: Callable[[], object]) -> str:
+    """서버처럼 준비 점검 루프(readiness.monitor)를 띄워 둔 채로 work를 돌린다.
+
+    서비스는 유효한 점검 결과가 있을 때만 기준 작품·제목 제외를 검색 함수에 넘기고, 결과는 마지막 성공에서 일정 시간이
+    지나면 무효가 된다. 실행이 그보다 길어서 시작할 때 한 번 점검해서는 모자란다. 루프의 첫 성공을 기다렸다가 시작하고,
+    기다려도 확인되지 않으면 아무것도 보내지 않고 멈춘 이유를 돌려준다.
+    """
+    task = asyncio.create_task(readiness.monitor(app, settings))
+    try:
+        limit = time.monotonic() + READY_WAIT_SECONDS
+        while not titles_ready(app):
+            if task.done() or time.monotonic() > limit:
+                return "준비 점검이 기준 작품·제목 제외 지원을 확인하지 못했다"
+            await asyncio.sleep(0.02)
+        return await work()
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
 
 
 def labels_from(db: Database) -> dict[str, dict[str, str]]:
@@ -452,7 +498,8 @@ def describe(settings: Settings, rules: dict) -> dict:
     """요약에 남길 고정 조건. 비밀값은 넣지 않는다."""
     prompts = sorted((ROOT / "app" / "prompts").glob("*.txt"))
     return {
-        "settings": SWITCHES | {name: getattr(settings, name) for name in DEFAULTS},
+        # 실제로 쓴 값을 적는다. 옵션으로 켠 스위치도 여기에 남는다
+        "settings": {name: getattr(settings, name) for name in (*SWITCHES, *DEFAULTS)},
         "serverSeconds": SERVER_SECONDS,
         "promptVersions": {"interpret": PROMPT_VERSION, "generate": GEN_VERSION, "backfill": BACKFILL_VERSION},
         "promptFiles": {path.name: digest(path) for path in prompts},
@@ -472,14 +519,18 @@ async def run_all(
     watch: SearchWatch,
     lookup: Callable[[list[str]], dict[str, str]],
     write: Callable[[dict], None],
+    titles: bool = False,
 ) -> str:
     """문항을 차례로 돌리고 하나 끝날 때마다 저장한다. 멈춘 이유를 돌려준다(끝까지 갔으면 빈 문자열).
 
     전송 감시가 멈춘 문항(상한, 허용하지 않은 주소, 모델의 거절)은 결과에 쓰지 않는다(반쯤 돈 결과를 남기지 않는다).
     추천된 작품의 작품 키를 찾지 못하면 그 문항은 도구 오류다(응답은 남긴다). 정상적으로 0편인 것과 다르다.
+    titles가 참이면(유사 작품 검색을 켠 실행) 문항 앞뒤로 준비 점검이 유효했는지를 titleSearchReady로 남긴다.
+    유효하지 않았던 문항은 서비스가 유사 작품 요청을 안내로 끝냈을 수 있다. 결과는 고치지 않고 표시만 한다.
     """
     for item in items:
         before, failures = dict(guard.sent), watch.failures
+        ready = titles and titles_ready(app)
         body = build_request(run, item["qid"], item["question"], item["otts"], datetime.now(UTC))
         try:
             row = await run_one(app, settings, body)
@@ -511,6 +562,7 @@ async def run_all(
                     "sends": {kind: guard.sent[kind] - before[kind] for kind in guard.sent},
                     "dbFailure": watch.failures > failures,  # 검색 DB 쪽 실패. 평가 환경의 문제다
                 }
+                | ({"titleSearchReady": ready and titles_ready(app)} if titles else {})
             )
         )
     return ""
@@ -527,6 +579,11 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
         "--approve", help="승인한 전송 횟수 상한(해석·임베딩·생성·보충과 재시도를 모두 센다). 예: calls400"
     )
     parser.add_argument("--dry-run", action="store_true", help="아무것도 보내지 않고 준비물과 건수만 확인한다")
+    parser.add_argument(
+        "--reference-title",
+        action="store_true",
+        help="유사 작품 검색(기준 작품·제목 제외)을 켠 조건으로 돈다. 검색 함수가 두 입력을 지원하는 DB가 필요하다",
+    )
     a = parser.parse_args(argv)
 
     if not RUN_NAME.fullmatch(a.run):
@@ -581,7 +638,9 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
     statement = "select code, ott_provider_id::text from catalog.ott_providers where is_active"
     providers = dict(reading("OTT", lambda: db.rows(statement)))
     labels = reading("화면 선택지", lambda: labels_from(db))
-    settings = fixed_settings(os.environ.get(KEY_ENV, "") if not a.dry_run else "", os.environ.get(DSN_ENV, ""))
+    settings = fixed_settings(
+        os.environ.get(KEY_ENV, "") if not a.dry_run else "", os.environ.get(DSN_ENV, ""), a.reference_title
+    )
     guard = Guard(cap) if transport is None else Guard(cap, lambda: transport)
     try:
         app = prepare(settings, labels, guard)
@@ -611,6 +670,12 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
             raise SystemExit(f"검색 DB 확인에 실패해 시작하지 않는다: {exc.status} {exc.code}") from None
         except Exception as exc:
             raise SystemExit(f"검색 DB 확인에 실패해 시작하지 않는다: {type(exc).__name__}") from None
+        # 켰는데 이 DB의 검색 함수가 두 입력을 받지 못하면 유사 작품 문항이 모두 안내로 끝난다. 보내기 전에 멈춘다
+        if a.reference_title and not asyncio.run(supports_titles(settings, app.state.mapping_rules)):
+            raise SystemExit(
+                "--reference-title을 줬지만 이 DB의 검색 함수가 기준 작품·제목 제외 입력을 지원한다고 알리지 않아 "
+                "시작하지 않는다(검색 함수가 최신인 DB인지 확인한다)"
+            )
 
     statement = "select count(*) from catalog.contents where is_searchable"
     searchable = int(reading("작품 수", lambda: db.rows(statement))[0][0])
@@ -640,15 +705,20 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
                 handle.flush()
 
-            with watch:
-                stopped = asyncio.run(
-                    run_all(items, a.run, app, settings, guard, watch, lambda ids: keys_of(db, ids), write)
+            def work():
+                return run_all(
+                    items, a.run, app, settings, guard, watch, lambda ids: keys_of(db, ids), write, a.reference_title
                 )
+
+            with watch:
+                stopped = asyncio.run(with_readiness(app, settings, work) if a.reference_title else work())
         rows = [json.loads(line) for line in (out / "results.jsonl").read_text(encoding="utf-8").splitlines()]
         outcomes = {name: sum(row["outcome"] == name for row in rows) for name in ("OK", "service_error", "tool_error")}
         # 서비스 코드의 예외(500)와 검색 DB 쪽 실패는 따로 센다. 앞의 것은 평가에 쓰는 결과이고 뒤의 것은 환경 문제다
         outcomes["internalError"] = sum(row["status"] == 500 for row in rows)
         outcomes["dbFailure"] = sum(row["dbFailure"] for row in rows)
+        if a.reference_title:  # 준비 점검이 유효하지 않은 채로 돈 문항. 검색 DB 쪽 실패처럼 평가 환경의 문제다
+            outcomes["titleSearchNotReady"] = sum(not row["titleSearchReady"] for row in rows)
         summary |= {
             "sent": guard.sent,
             "done": len(rows),
@@ -660,7 +730,8 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
             "finished": not stopped
             and len(rows) == len(items)
             and not outcomes["tool_error"]
-            and not outcomes["dbFailure"],
+            and not outcomes["dbFailure"]
+            and not outcomes.get("titleSearchNotReady", 0),
         }
     summary["finishedAt"] = datetime.now(UTC).isoformat()
     (out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

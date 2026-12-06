@@ -12,6 +12,7 @@ import pytest
 from app.errors import SearchError
 from tests.test_interpret import gemini_reply, model_output
 from tests.test_recommend import gen, pick
+from tests.test_reference_titles import FOUND, with_titles
 from tests.test_search_v2 import make_result, uid
 
 if not (Path(__file__).resolve().parents[1] / "eval" / "e2e_run.py").is_file():
@@ -948,3 +949,133 @@ def test_embedding_answers_the_service_cannot_read_are_recorded_for_each_questio
     rows, summary = rows_of(data), summary_of(data)
     assert [(row["status"], row["sends"]["embed"]) for row in rows[:4]] == [(502, 1)] * 4
     assert summary["done"] == 5 and summary["stopped"] == "" and summary["finished"] is True
+
+
+# ---------------------------------------------------------------- 유사 작품 검색을 켠 실행(--reference-title)
+
+TITLED = [model_output(reference_titles=["인셉션"]), picks(), model_output(), picks(), OUT_OF_SCOPE]
+
+
+class Probe:
+    """서비스의 준비 점검(app.readiness)이 부르는 가짜 검색 함수. 응답마다 지원 조건 이름을 정할 수 있다.
+
+    `answers`는 호출 순서대로 쓸 값이다(True: 제목 입력 지원, False: 미지원, 예외: 그 예외).
+    다 쓰면 마지막 값을 되풀이한다.
+    """
+
+    def __init__(self, monkeypatch, *answers):
+        self.answers, self.calls = list(answers) or [True], 0
+        monkeypatch.setattr("app.readiness.search_v2", self.search)
+        monkeypatch.setattr("app.readiness.FIRST_PROBE_SPREAD_SECONDS", 0)
+
+    async def search(self, settings, vector, spec, deadline):
+        answer = self.answers[min(self.calls, len(self.answers) - 1)]
+        self.calls += 1
+        if isinstance(answer, Exception):
+            raise answer
+        result = make_result(spec, 0, 0, 0.0)
+        names = result["metadata"]["capabilities"]["filters"]
+        result["metadata"]["capabilities"]["filters"] = sorted({*names, *(e2e.TITLE_CAPABILITIES if answer else ())})
+        return result
+
+
+def titled(monkeypatch, replies, delay=0.0):
+    """기준 작품을 받은 검색에는 찾은 작품을 함께 돌려주는 가짜 환경. delay는 검색 한 번이 걸리는 시간이다."""
+    world = World(monkeypatch, replies)
+    plain = world.search
+
+    async def search(settings, vector, spec, deadline):
+        result = await plain(settings, vector, spec, deadline)
+        if spec["relevance_limit"] != 1:
+            await asyncio.sleep(delay)
+        if "reference_titles" in spec:
+            return with_titles(spec, result, [FOUND] * len(spec["reference_titles"]))
+        return result
+
+    monkeypatch.setattr("app.search_v2.search_v2", search)
+    return world
+
+
+def test_reference_title_switch_is_off_unless_the_option_is_given(data, monkeypatch):
+    assert e2e.fixed_settings(KEY, DSN).reference_title_search_enabled is False
+    assert e2e.fixed_settings(KEY, DSN, True).reference_title_search_enabled is True
+    world = World(monkeypatch, [])
+    world.transport = httpx.MockTransport(never)
+    assert start(data, world, "--dry-run") == 0
+    plain = summary_of(data)["fixed"]["settings"]
+    assert plain == e2e.SWITCHES | {name: e2e.Settings.model_fields[name].default for name in e2e.DEFAULTS}
+    assert list(plain) == [*e2e.SWITCHES, *e2e.DEFAULTS]  # 옵션이 없으면 기록의 항목과 순서까지 전과 같다
+    again = ["--data", str(data), "--run", "e2e-2", "--dry-run", "--reference-title"]
+    assert e2e.main(again, database=FakeDatabase()) == 0
+    on = json.loads((data / "out" / "e2e-2" / "summary.json").read_text(encoding="utf-8"))["fixed"]["settings"]
+    assert on == plain | {"reference_title_search_enabled": True}
+
+
+def test_without_the_option_a_reference_title_request_never_reaches_search(data, monkeypatch):
+    """옵션이 없으면 지금과 같다: 준비 점검을 돌리지 않고, 기준 작품 요청은 검색 전에 끝나며, 새 기록 칸이 없다."""
+    probe = Probe(monkeypatch)
+    world = titled(monkeypatch, [TITLED[0], *TITLED[2:]])
+    assert start(data, world, "--approve", "calls20") == 0
+    rows, summary = rows_of(data), summary_of(data)
+    assert rows[0]["outcome"] == "service_error" and rows[0]["picks"] == [] and len(world.searches) == 1
+    assert probe.calls == 0 and all("titleSearchReady" not in row for row in rows)
+    assert "titleSearchNotReady" not in summary["outcomes"] and summary["finished"] is True
+
+
+def test_reference_title_run_sends_the_title_to_search_like_the_server(data, monkeypatch):
+    probe = Probe(monkeypatch)
+    world = titled(monkeypatch, TITLED)
+    assert start(data, world, "--approve", "calls20", "--reference-title") == 0
+    rows, summary = rows_of(data), summary_of(data)
+    assert world.searches[0]["reference_titles"] == ["인셉션"] and "reference_titles" not in world.searches[1]
+    assert [(row["outcome"], row["titleSearchReady"]) for row in rows] == [("OK", True)] * 3
+    assert rows[0]["picks"] == ["movie:101", "movie:102", "movie:121"]
+    assert summary["fixed"]["settings"]["reference_title_search_enabled"] is True
+    assert summary["outcomes"]["titleSearchNotReady"] == 0 and summary["finished"] is True and probe.calls >= 2
+
+
+def test_reference_title_option_stops_before_any_request_when_the_database_does_not_support_it(data, monkeypatch):
+    """켰는데 검색 함수가 두 입력을 받지 못하면 유사 작품 문항이 모두 안내로 끝난다. 보내기 전에 멈춘다."""
+    for answer in (False, SearchError(503, "COMMON_SERVICE_UNAVAILABLE"), RuntimeError("접속 정보가 든 오류 문구")):
+        Probe(monkeypatch, answer)
+        world = titled(monkeypatch, [])
+        world.transport = httpx.MockTransport(never)
+        with pytest.raises(SystemExit, match="지원한다고 알리지 않아") as stopped:
+            start(data, world, "--approve", "calls20", "--reference-title")
+        assert "접속 정보" not in str(stopped.value) and not (data / "out" / "e2e-1").exists()
+
+
+def test_readiness_is_refreshed_so_a_run_longer_than_its_lifetime_keeps_title_search(data, monkeypatch):
+    """점검 결과는 마지막 성공에서 일정 시간이 지나면 무효다. 한 번만 점검하면 긴 실행의 뒤쪽 문항이 달라진다."""
+    monkeypatch.setattr("app.readiness.MAX_AGE_SECONDS", 0.15)
+    monkeypatch.setattr("app.readiness.SUCCESS_INTERVAL_SECONDS", 0.02)
+    probe = Probe(monkeypatch)
+    world = titled(monkeypatch, [TITLED[2], TITLED[3], *TITLED[:2], OUT_OF_SCOPE], delay=0.3)  # 둘째 문항이 기준 작품
+    assert start(data, world, "--approve", "calls20", "--reference-title") == 0
+    rows = rows_of(data)
+    assert world.searches[1]["reference_titles"] == ["인셉션"] and all(row["titleSearchReady"] for row in rows)
+    assert probe.calls > 3  # 시작 전 확인 1회 + 실행 중 여러 번
+
+
+def test_question_run_while_readiness_is_not_valid_is_marked_and_the_run_is_unfinished(data, monkeypatch):
+    """실행 중 점검이 실패하면 서비스는 서버처럼 유사 작품 요청을 검색에 넘기지 않는다. 고치지 않고 표시만 한다."""
+    monkeypatch.setattr("app.readiness.SUCCESS_INTERVAL_SECONDS", 0.1)  # 첫 문항의 검색(0.2초) 도중에 다음 점검이 온다
+    Probe(monkeypatch, True, True, RuntimeError("끊김"))  # 시작 전 확인, 루프의 첫 점검, 그 뒤로는 실패
+    world = titled(monkeypatch, [TITLED[2], TITLED[3], TITLED[0], OUT_OF_SCOPE], delay=0.2)
+    assert start(data, world, "--approve", "calls20", "--reference-title") == 1
+    rows, summary = rows_of(data), summary_of(data)
+    assert [row["titleSearchReady"] for row in rows] == [False, False, False]
+    assert rows[1]["outcome"] == "service_error" and len(world.searches) == 1  # 둘째 문항은 검색에 가지 못했다
+    assert summary["outcomes"]["titleSearchNotReady"] == 3 and summary["finished"] is False and summary["stopped"] == ""
+
+
+def test_run_does_not_start_when_the_readiness_loop_never_confirms_title_support(data, monkeypatch):
+    monkeypatch.setattr(e2e, "READY_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr("app.readiness.FAILURE_INITIAL_INTERVAL_SECONDS", 0.01)
+    Probe(monkeypatch, True, RuntimeError("끊김"))  # 시작 전 확인은 통과했지만 루프의 점검은 계속 실패한다
+    world = titled(monkeypatch, [])
+    world.transport = httpx.MockTransport(never)
+    assert start(data, world, "--approve", "calls20", "--reference-title") == 1
+    summary = summary_of(data)
+    assert "준비 점검" in summary["stopped"] and summary["done"] == 0 and summary["finished"] is False
+    assert summary["sent"] == {"generate": 0, "embed": 0}

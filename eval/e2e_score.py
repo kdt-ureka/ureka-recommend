@@ -334,6 +334,30 @@ def count_by(rows: list[dict], name: str) -> dict[str, int]:
     return dict(sorted(counts.items()))
 
 
+FIXED_COMPARED = ("settings", "serverSeconds", "promptVersions", "search")  # 실행 조건. 커밋·파일 해시는 견주지 않는다
+
+
+def fixed_diff(new: object, base: object) -> list[dict]:
+    """두 실행의 고정 조건에서 값이 다른 항목. 한쪽 요약에 없는 항목은 null로 적는다.
+
+    끈 실행과 켠 실행을 견준 것인지, 프롬프트 버전이나 매핑이 달랐는지를 비교 보고서만 보고 알 수 있게 한다.
+    판정에는 쓰지 않는다. 무엇이 달랐는지 적기만 한다.
+    """
+    new, base = (new if isinstance(new, dict) else {}), (base if isinstance(base, dict) else {})
+    found = []
+    for part in FIXED_COMPARED:
+        left, right = new.get(part), base.get(part)
+        if isinstance(left, dict) and isinstance(right, dict):
+            found += [
+                {"name": f"{part}.{key}", "new": left.get(key), "base": right.get(key)}
+                for key in sorted(set(left) | set(right))
+                if left.get(key) != right.get(key)
+            ]
+        elif left != right:
+            found.append({"name": part, "new": left, "base": right})
+    return found
+
+
 def against_limits(block: dict) -> list[dict]:
     """기준서 3-1의 기준값과 비교한다. 값이 없으면 판정 없음이다.
 
@@ -587,6 +611,8 @@ def main(argv: list[str] | None = None, *, database: Database | None = None) -> 
             # 새 실행의 입력 해시(score.json의 inputs.run과 같은 값). 두 파일이 같은 실행을 비교했는지 대조한다
             "newInputs": run["sha"],
             "scope": {"new": run["scope"], "base": base["scope"]},
+            # 두 실행의 고정 조건(스위치, 프롬프트 버전, 매핑 등)에서 다른 항목. 없으면 빈 목록이다
+            "fixedDiff": fixed_diff(run["fixed"], base["fixed"]),
             "unjudgedPairs": {"new": summary["미판정 쌍"], "base": other_side["summary"]["미판정 쌍"]},
             "P@3": sign_test(new_p3, base_p3),
             "P@3(영화 질문만, 참고)": sign_test(
@@ -603,6 +629,7 @@ def main(argv: list[str] | None = None, *, database: Database | None = None) -> 
         shown["비교 판정"] = compare["verdict"]["판정"]
         (out / "compare.json").write_text(json.dumps(compare, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         shown["비교한 문항"] = compare["P@3"]["문항"]
+        shown["조건이 다른 항목"] = [item["name"] for item in compare["fixedDiff"]]
     (out / "score.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     # 점수는 화면에 찍지 않는다. 파일에만 남긴다
     print(json.dumps(shown | {"기준선으로 쓸 수 있음": baseline}, ensure_ascii=False))
