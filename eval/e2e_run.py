@@ -29,7 +29,7 @@ import psycopg
 from fastapi import FastAPI
 from pydantic import ValidationError
 
-from app import pipeline, readiness, retrieval
+from app import condition_notice, pipeline, readiness, retrieval
 from app import search_v2 as search_module
 from app.candidates import SearchSpec
 from app.config import Settings
@@ -316,9 +316,12 @@ class SearchWatch:
 
     def __init__(self):
         self.failures = 0
+        self.titled = 0  # 기준 작품·제목 제외가 실린 검색 요청 수
         self.original = search_module.search_v2
 
     async def __call__(self, settings, vector, spec, deadline):
+        if "reference_titles" in spec or "exclude_titles" in spec:
+            self.titled += 1
         try:
             return await self.original(settings, vector, spec, deadline)
         except SearchError as exc:
@@ -396,9 +399,14 @@ class ProbeWatch:
 class TitleWatch:
     """서비스가 "이 요청의 기준 작품·제목 제외를 검색 함수에 넘기는가"를 판정한 순간을 기록한다.
 
-    제목 조건이 있는 요청에서만 남긴다: 넘겼는지(sent), 그 순간 준비 점검의 지원 조건이 유효했는지(ready), 제목이
-    보낼 수 있는 범위였는지(sendable). 넘기지 않은 까닭이 환경(점검이 유효하지 않음)인지 서비스의 규칙(제목이 너무
-    많거나 김)인지 여기서 갈린다. 판정 자체는 서비스 코드가 하고 이 감시는 값을 바꾸지 않는다.
+    제목 조건이 있는 요청에서만 남긴다. 판정 자체는 서비스 코드가 하고 이 감시는 값을 바꾸지 않는다.
+
+    - ready: 그 순간 준비 점검의 지원 조건이 유효했는가
+    - sendable: 제목이 보낼 수 있는 범위였는가(서비스 규칙: 기준 제목 4개 이상, 200자 넘는 제목은 넘기지 않는다)
+    - blockedByProbe: **준비 점검 때문에 이 요청의 처리 결과가 달라졌는가.** 점검이 유효했다면 내렸을 판정으로 서비스의
+      미지원 조건 판정(condition_notice.first_code)을 다시 해 보고, 실제 판정의 결과와 다를 때만 참이다. 특정 회차처럼
+      제목보다 먼저 걸리는 조건이 있는 요청은 점검과 상관없이 검색 전에 끝나므로 거짓이다(공통 스키마 5.1절의 우선순위)
+    - sent(문항 기록에서 채운다): 제목이 실제로 검색 요청에 실렸는가
     """
 
     def __init__(self):
@@ -406,11 +414,18 @@ class TitleWatch:
         self.original = retrieval.title_search_supported
 
     def __call__(self, app, settings, interpretation):
-        sent = self.original(app, settings, interpretation)
+        decided = self.original(app, settings, interpretation)
         filters = interpretation.get("filters", {})
         if filters.get("referenceTitles") or filters.get("excludeTitles"):
-            self.last = {"sent": sent, "ready": titles_ready(app), "sendable": titles_sendable(filters)}
-        return sent
+            sendable = titles_sendable(filters)
+            if_ready = settings.reference_title_search_enabled and sendable  # 점검이 유효했다면 내렸을 판정
+            actual = condition_notice.first_code(interpretation, titles_supported=decided)
+            self.last = {
+                "ready": titles_ready(app),
+                "sendable": sendable,
+                "blockedByProbe": actual != condition_notice.first_code(interpretation, titles_supported=if_ready),
+            }
+        return decided
 
     def __enter__(self) -> "TitleWatch":
         retrieval.title_search_supported = self
@@ -590,7 +605,7 @@ async def run_all(
     결과는 고치지 않고 기록만 한다.
     """
     for item in items:
-        before, failures = dict(guard.sent), watch.failures
+        before, failures, titled = dict(guard.sent), watch.failures, watch.titled
         valid_before = loop and readiness.probe_valid(app)
         if title_watch:
             title_watch.last = None
@@ -626,7 +641,11 @@ async def run_all(
                     "dbFailure": watch.failures > failures,  # 검색 DB 쪽 실패. 평가 환경의 문제다
                 }
                 | ({"probeValid": {"before": valid_before, "after": readiness.probe_valid(app)}} if loop else {})
-                | ({"titleSearch": title_watch.last} if title_watch else {})
+                | (
+                    {"titleSearch": title_watch.last and {"sent": watch.titled > titled} | title_watch.last}
+                    if title_watch
+                    else {}
+                )
             )
         )
     return ""
@@ -800,9 +819,10 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
                 "sent": sum(item["sent"] for item in asked),
                 "unsendable": sum(not item["sendable"] for item in asked),  # 서비스 규칙: 제목이 너무 많거나 길다
             }
-            # 보낼 수 있는 제목인데 판정 순간에 준비 점검이 유효하지 않아 넘기지 못한 문항. 검색 DB 쪽 실패처럼 평가
-            # 환경의 문제다. 제목 조건이 없는 문항과 제목을 넘긴 문항은 점검이 그 뒤에 끊겨도 여기에 들지 않는다
-            outcomes["titleSearchNotReady"] = sum(item["sendable"] and not item["ready"] for item in asked)
+            # 준비 점검이 유효하지 않아 처리 결과가 달라진 문항. 검색 DB 쪽 실패처럼 평가 환경의 문제다.
+            # 제목 조건이 없는 문항, 제목을 넘긴 뒤 점검이 끊긴 문항, 제목보다 먼저 걸리는 조건(특정 회차)으로 끝난
+            # 문항은 들지 않는다
+            outcomes["titleSearchNotReady"] = sum(item["blockedByProbe"] for item in asked)
         summary |= {
             "sent": guard.sent,
             "done": len(rows),

@@ -955,7 +955,7 @@ def test_embedding_answers_the_service_cannot_read_are_recorded_for_each_questio
 # (--readiness, --reference-title)
 
 TITLE_Q = model_output(reference_titles=["인셉션"])
-SENT = {"sent": True, "ready": True, "sendable": True}
+SENT = {"sent": True, "ready": True, "sendable": True, "blockedByProbe": False}
 
 
 class Probe:
@@ -1122,7 +1122,7 @@ def test_title_not_sent_because_the_probe_was_invalid_makes_the_run_unfinished(d
     holder.append(titled(monkeypatch, [model_output(), picks(), TITLE_Q, OUT_OF_SCOPE], hold))  # 둘째 문항이 기준 작품
     assert start(data, holder[0], "--approve", "calls20", "--reference-title") == 1
     rows, summary = rows_of(data), summary_of(data)
-    assert rows[1]["titleSearch"] == {"sent": False, "ready": False, "sendable": True}
+    assert rows[1]["titleSearch"] == {"sent": False, "ready": False, "sendable": True, "blockedByProbe": True}
     assert rows[1]["outcome"] == "service_error" and len(holder[0].searches) == 1  # 둘째 문항은 검색에 가지 못했다
     assert summary["titleSearch"] == {"asked": 1, "sent": 0, "unsendable": 0}
     assert summary["outcomes"]["titleSearchNotReady"] == 1 and summary["finished"] is False and summary["stopped"] == ""
@@ -1135,9 +1135,53 @@ def test_titles_the_service_cannot_send_are_a_service_result_not_an_environment_
     world = titled(monkeypatch, [many, model_output(), picks(), OUT_OF_SCOPE])
     assert start(data, world, "--approve", "calls20", "--reference-title") == 0
     rows, summary = rows_of(data), summary_of(data)
-    assert rows[0]["titleSearch"] == {"sent": False, "ready": True, "sendable": False}
+    assert rows[0]["titleSearch"] == {"sent": False, "ready": True, "sendable": False, "blockedByProbe": False}
     assert summary["titleSearch"] == {"asked": 1, "sent": 0, "unsendable": 1}
     assert summary["outcomes"]["titleSearchNotReady"] == 0 and summary["finished"] is True
+
+
+EPISODE_Q = model_output(reference_titles=["인셉션"], scope_note="episode")
+TV_TIME_Q = model_output(reference_titles=["인셉션"], filters={"media": "tv", "runtime_max": 60})
+
+
+@pytest.mark.parametrize("probe_fails", [False, True])
+def test_title_request_that_ends_on_an_earlier_condition_never_spoils_the_run(data, monkeypatch, probe_fails):
+    """특정 회차는 기준 작품보다 먼저 걸린다(공통 스키마 5.1절). 그런 요청은 준비 점검과 상관없이 검색 전에 끝나므로,
+    점검이 유효했든 아니든 같은 결과이고 실행을 무효로 만들지 않는다(F-086-001 반영분 재검토)."""
+    holder = []
+    probe = Probe(monkeypatch, fails_after_first_search(holder) if probe_fails else lambda number: True)
+
+    async def hold(world):
+        if probe_fails:
+            await until(lambda: probe.failures >= 1)
+
+    holder.append(titled(monkeypatch, [model_output(), picks(), EPISODE_Q, OUT_OF_SCOPE], hold))  # 둘째 문항
+    assert start(data, holder[0], "--approve", "calls20", "--reference-title") == 0
+    rows, summary = rows_of(data), summary_of(data)
+    assert rows[1]["titleSearch"] == {
+        "sent": False,
+        "ready": not probe_fails,
+        "sendable": True,
+        "blockedByProbe": False,
+    }
+    assert rows[1]["outcome"] == "service_error" and len(holder[0].searches) == 1  # 어느 쪽이든 검색에 가지 않는다
+    assert summary["titleSearch"] == {"asked": 1, "sent": 0, "unsendable": 0}
+    assert summary["outcomes"]["titleSearchNotReady"] == 0 and summary["finished"] is True
+
+
+def test_probe_that_changes_which_condition_ends_the_request_is_counted(data, monkeypatch):
+    """기준 작품 + TV 시간 조건: 점검이 유효하면 TV 시간 조건으로, 아니면 기준 작품으로 끝난다. 결과가 달라진 것이다."""
+    holder = []
+    probe = Probe(monkeypatch, fails_after_first_search(holder))
+
+    async def hold(world):
+        await until(lambda: probe.failures >= 1)
+
+    holder.append(titled(monkeypatch, [model_output(), picks(), TV_TIME_Q, OUT_OF_SCOPE], hold))
+    assert start(data, holder[0], "--approve", "calls20", "--reference-title") == 1
+    rows, summary = rows_of(data), summary_of(data)
+    assert rows[1]["titleSearch"]["blockedByProbe"] is True and rows[1]["titleSearch"]["sent"] is False
+    assert summary["outcomes"]["titleSearchNotReady"] == 1 and summary["finished"] is False
 
 
 def test_loop_keeps_title_search_valid_past_the_lifetime_of_one_probe(data, monkeypatch):

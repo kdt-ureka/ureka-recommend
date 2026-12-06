@@ -449,13 +449,18 @@ python -m eval.e2e_run --data ~/ureka_data/eval_v4 --run e2e-ref-on --reference-
 | 요약 `fixed` | `settings.reference_title_search_enabled`(실제 값), `readinessLoop` |
 | 요약 `readinessProbes` | 루프가 돌린 점검의 결과별 횟수(`ok`·`transient`·`fatal`). 시간 초과가 많으면 함께 봅니다 |
 | 문항 `probeValid` | 그 문항 앞뒤로 점검 결과가 유효했는지(`before`·`after`). 진단용이고 판정에는 쓰지 않습니다 |
-| 문항 `titleSearch` | 켠 실행에서 **제목 조건이 있던 문항에만** 남습니다. 서비스가 전달 여부를 판정한 순간의 값입니다: 넘겼는지(`sent`), 그 순간 점검의 지원 조건이 유효했는지(`ready`), 제목이 보낼 수 있는 범위였는지(`sendable`). 제목 조건이 없으면 `null` |
+| 문항 `titleSearch` | 켠 실행에서 **제목 조건이 있던 문항에만** 남습니다. 제목이 실제로 검색 요청에 실렸는지(`sent`), 서비스가 전달 여부를 판정한 순간 점검의 지원 조건이 유효했는지(`ready`), 제목이 보낼 수 있는 범위였는지(`sendable`), **점검 때문에 이 요청의 처리 결과가 달라졌는지**(`blockedByProbe`). 제목 조건이 없으면 `null` |
 | 요약 `titleSearch` | 제목 조건이 있던 문항 수(`asked`), 넘긴 수(`sent`), 서비스 규칙으로 넘기지 않은 수(`unsendable`: 기준 제목 4개 이상, 200자 넘는 제목) |
-| 요약 `outcomes.titleSearchNotReady` | 보낼 수 있는 제목인데 판정 순간에 점검이 유효하지 않아 넘기지 못한 문항 수. **0이 아니면 `finished`가 거짓입니다**(검색 DB 쪽 실패와 같은 환경 문제) |
+| 요약 `outcomes.titleSearchNotReady` | `blockedByProbe`가 참인 문항 수. **0이 아니면 `finished`가 거짓입니다**(검색 DB 쪽 실패와 같은 환경 문제) |
 
 - 점검이 끊겨도 도구는 결과를 고치거나 다시 보내지 않습니다. 서비스가 서버와 같게 동작한 결과를 그대로 남깁니다.
 - 제목을 넘겨 정상 응답한 문항과 제목 조건이 없는 문항은, 그 뒤에 점검이 끊겼더라도 유효한 결과입니다. 서비스 규칙으로
   넘기지 않은 문항(`unsendable`)도 서버와 같은 결과라 유효합니다.
+- **`blockedByProbe`는 서비스의 미지원 조건 판정으로 정합니다.** 점검이 유효했다면 내렸을 판정으로 그 판정을 다시 해 보고,
+  실제 결과와 다를 때만 참입니다. 특정 회차처럼 제목보다 먼저 걸리는 조건이 있는 요청은 점검과 상관없이 검색 전에
+  끝나므로 거짓입니다(공통 스키마 5.1절의 우선순위). 기준 작품과 TV 시간 조건이 함께 있는 요청은 점검에 따라 끝나는
+  조건이 달라지므로 참입니다.
+- `sent`가 거짓이고 `blockedByProbe`와 `unsendable`도 아닌 문항은 다른 조건(특정 회차, TV 시간 조건)으로 끝난 것입니다.
 
 ### 결과
 
