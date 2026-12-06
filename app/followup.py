@@ -123,7 +123,7 @@ _AMOUNT = (
 # "1~2시간", "60~120분 사이", "1시간에서 2시간 분량": 범위로 쓴 길이. 형태가 제한이므로 뒤따르는 말이 없어도 읽는다
 _RANGE = (
     r"(?<![\d.])(?P<a>\d+)\s*(?P<au>시간|분)?\s*(?:~|∼|-|에서)\s*(?P<b>\d+)\s*(?P<bu>시간|분)(?!기)"
-    rf"(?:\s*(?:사이|{ANY_WORDS}))?"
+    rf"(?:\s*(?P<rw>사이|{ANY_WORDS}))?"
 )
 # 범위를 먼저 읽는다. 지우지 않기로 한 범위("1시간에서 2시간짜리")의 일부를 낱개 표현으로 다시 읽지 않기 위해서다
 RUNTIME_EXPRESSION = re.compile(
@@ -618,9 +618,15 @@ def strip_runtime(semantic: str, gone_min: set[int], gone_max: set[int], left: d
 
     - "75분 이내"처럼 방향이 있는 말은 같은 방향의 없어진 값일 때만 지운다(최대 75분을 풀었으면 "75분 이내").
     - "2시간짜리"처럼 방향이 없는 말은 어느 쪽이든 없어진 값이고, 남은 경계(`left`)에 같은 값이 없을 때 지운다.
-    - "1~2시간"처럼 범위로 쓴 길이는 **이전 조건을 적은 범위**일 때만 손댄다: 작은 값이 이전 최소이고 큰 값이 이전
-      최대다. 한쪽만 조건과 같은 범위("10~30분 사이를 오가는", 이전 조건은 최대 30분뿐)나 값이 다른 범위("1~3시간
-      분량의")는 조건이 아니라 내용일 수 있으므로 그대로 둔다(같은 표현만 지운다, 공통 스키마 5.1절).
+    - "1~2시간"처럼 범위로 쓴 길이는 **이전 조건을 적은 범위**일 때만 손댄다. 숫자와 함께 뒤따르는 말을 본다.
+      · 사건의 시간을 말하는 범위("60~120분 사이에 벌어지는", "10~30분 사이를 오가는": '사이' 뒤에 '의'가 아닌
+        조사)는 숫자가 조건과 같아도 내용이다. 손대지 않는다.
+      · 작품의 길이를 말하는 범위("60~120분짜리", "1~2시간 분량의": 짜리·분량·길이·안팎·내외·정도)는 작은 값이
+        이전 최소이고 큰 값이 이전 최대이면 조건을 적은 것이다. 이전에 그 방향의 경계가 없었으면 그쪽은 따지지
+        않는다(이전 조건이 최대 120분뿐이어도 "60~120분짜리"는 그 조건을 적은 범위다). 이전 경계와 값이 다른
+        쪽이 있으면("1~3시간 분량의", 이전 최대 120분) 조건이 아니다.
+      · 뜻이 갈리는 범위("60~120분 사이의", 뒤따르는 말이 없는 범위)는 작은 값이 이전 최소이고 큰 값이 이전
+        최대일 때만 조건을 적은 것으로 본다(같은 표현만 지운다, 공통 스키마 5.1절).
       이전 조건을 적은 범위에서 한쪽이라도 없어졌으면, 각 값은 **같은 방향의** 남은 경계와 같을 때만 남는다.
       작은 값만 남으면 "60분 이상", 큰 값만 남으면 "120분 이내"로 바꾸고, 둘 다 남지 않으면 범위를 지운다.
       남은 경계와 값이 다른 쪽(최종 수정이 바꾼 경계 포함)이나 반대 방향의 경계와 값만 같은 쪽은 남기지 않는다.
@@ -639,8 +645,16 @@ def strip_runtime(semantic: str, gone_min: set[int], gone_max: set[int], left: d
             high = int(match["b"]) * unit[match["bu"]]
             if low not in gone_min and high not in gone_max:
                 return match.group(0)  # 이번 문장이 없앤 값이 아니다
-            if low not in was["min"] or high not in was["max"]:
-                return match.group(0)  # 이전 조건(최소와 최대 둘 다)을 적은 범위가 아니다
+            word, tail = match["rw"], match["tail"]
+            if word == "사이" and tail not in ("", "의"):
+                return match.group(0)  # 사건의 시간("사이에 벌어지는", "사이를 오가는")
+            # 작품의 길이를 말한 범위는 이전에 경계가 없던 쪽을 따지지 않는다. 뜻이 갈리는 범위는 양쪽 다 본다
+            loose = word is not None and word != "사이"
+            written = all(
+                value in was[side] or (loose and not was[side]) for side, value in (("min", low), ("max", high))
+            )
+            if not written:
+                return match.group(0)  # 이전 조건을 적은 범위가 아니다
             low_stays, high_stays = low == left.get("min"), high == left.get("max")
             if low_stays and not high_stays:
                 return f" {match['a']}{low_unit} 이상{match['tail']} "

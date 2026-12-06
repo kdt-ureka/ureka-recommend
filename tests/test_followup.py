@@ -1216,6 +1216,16 @@ def test_a_range_of_the_previous_bounds_keeps_only_what_is_still_in_effect():
 
 
 RANGE = "60~120분 사이의 가족 이야기"
+# (이전 문장, 범위가 어떤 말인가, 범위 자리에 남는 표현 뒤의 조사)
+RANGE_SENTENCES = {
+    "뜻이 갈림": ("{} 가족 이야기", "60~120분 사이의", "의"),
+    "뒤따르는 말 없음": ("{} 가족 이야기", "60~120분", ""),
+    "길이·짜리": ("{} 가족 이야기", "60~120분짜리", ""),
+    "길이·분량": ("{} 가족 이야기", "60~120분 분량의", "의"),
+    "길이·시간 단위": ("{} 가족 이야기", "1~2시간 길이의", "의"),
+    "사건·사이에": ("사건이 {} 벌어지는 가족 이야기", "60~120분 사이에", None),
+    "사건·사이를": ("{} 오가는 가족 이야기", "60~120분 사이를", None),
+}
 RANGE_MARKS = {
     "최소 해제": dict(detail_intent="release", release=[drop("runtime_min")]),
     "최대 해제": dict(detail_intent="release", release=[drop("runtime_max")]),
@@ -1227,7 +1237,13 @@ RANGE_MARKS = {
     "최소 해제·최대 90": dict(detail_intent="release", release=[drop("runtime_min")], set=[put("runtime_max", "90")]),
     "최대 해제·최소 30": dict(detail_intent="release", release=[drop("runtime_max")], set=[put("runtime_min", "30")]),
 }
-RANGE_BEFORE = [{}, {"runtimeMin": 60}, {"runtimeMax": 120}, {"runtimeMin": 60, "runtimeMax": 120}]
+RANGE_BEFORE = [
+    {},
+    {"runtimeMin": 60},
+    {"runtimeMax": 120},
+    {"runtimeMin": 60, "runtimeMax": 120},
+    {"runtimeMin": 60, "runtimeMax": 150},  # 한쪽 값이 범위와 다르다
+]
 RANGE_OUTSIDE = [
     {},
     {"finalOverrides": {"maxRuntimeMinutes": 90}},
@@ -1238,48 +1254,82 @@ RANGE_OUTSIDE = [
 ]
 
 
+@pytest.mark.parametrize("kind", list(RANGE_SENTENCES))
 @pytest.mark.parametrize("name", list(RANGE_MARKS))
-@pytest.mark.parametrize("before", RANGE_BEFORE)
-def test_time_expressions_left_in_the_search_sentence_agree_with_the_final_bounds(name, before):
+def test_time_expressions_left_in_the_search_sentence_agree_with_the_final_bounds(kind, name):
     """범위 표현이 있는 이전 문장에 시간 변경·해제·화면 값·최종 수정을 섞은 모든 조합에서 지키는 성질.
 
-    1. 이전 조건(최소와 최대)을 그대로 적은 범위는, 이번 문장이 없앤 값을 남기지 않는다.
-    2. 새로 생긴 단독 표현("N분 이상"·"N분 이내")은 최종 조건의 같은 방향 경계와 값이 같다.
-    3. 이전 조건을 적은 범위가 아니면 범위 표현을 건드리지 않는다.
+    1. 사건의 시간을 말하는 범위는 언제나 그대로다.
+    2. 이전 조건을 적은 범위(길이를 말한 범위는 이전에 없던 쪽을 따지지 않고, 뜻이 갈리는 범위는 양쪽 다 같아야
+       한다)에서 이번 문장이 한쪽이라도 없앴으면, 지금도 같은 방향의 경계인 값만 단독 표현으로 남는다.
+    3. 그 밖에는 범위 표현을 건드리지 않는다. 새로 생긴 표현은 최종 조건과 값·방향이 같다.
     """
+    template, written_as, particle = RANGE_SENTENCES[kind]
+    before_sentence = template.format(written_as)
+    low_text, high_text = ("1시간", "2시간") if "시간" in written_as else ("60분", "120분")
+    for before in RANGE_BEFORE:
+        for outside in RANGE_OUTSIDE:
+            for echoed in (True, False):
+                filters = {"media": "movie", **before}
+                payload = follow(filters=filters, **outside)
+                payload["previousInterpretation"] = previous(before_sentence, **filters)
+                output = wire(**RANGE_MARKS[name], semantic_query=before_sentence if echoed else "")
+                result = read(payload, output)
+                case = (kind, name, before, outside, echoed)
+                state = result.interpretation
+                sentence = state["semanticQuery"]
+                assert retrieval.build_spec(RagRequest.model_validate(payload), result).query == sentence, case
+                assert not result.mark_errors, case
+                low, high = state["filters"].get("runtimeMin"), state["filters"].get("runtimeMax")
+                screen = outside.get("conditions", {})
+                was_min = {before.get("runtimeMin"), screen.get("minRuntimeMinutes")} - {None}
+                was_max = {before.get("runtimeMax"), screen.get("maxRuntimeMinutes")} - {None}
+                released = result.changes.get("released", {})
+                gone_min = (
+                    ("runtime_min" in released or "runtime_min" in result.explicit) and 60 in was_min and low != 60
+                )
+                gone_max = (
+                    ("runtime_max" in released or "runtime_max" in result.explicit) and 120 in was_max and high != 120
+                )
+                if kind.startswith("길이"):
+                    written = (60 in was_min or not was_min) and (120 in was_max or not was_max)
+                else:
+                    written = 60 in was_min and 120 in was_max
+                if particle is None or not written or not (gone_min or gone_max):
+                    assert sentence == before_sentence, case
+                elif low == 60 and high != 120:
+                    assert sentence == template.format(f"{low_text} 이상{particle}"), case
+                elif high == 120 and low != 60:
+                    assert sentence == template.format(f"{high_text} 이내{particle}"), case
+                else:
+                    assert sentence == "가족 이야기", case
+
+
+@pytest.mark.parametrize(
+    ("before", "sentence", "marks", "final", "expected"),
+    [
+        # 작품의 길이를 말한 범위: 이전 조건이 최대뿐이어도 그 조건을 적은 것이다
+        ({"runtimeMax": 120}, "60~120분짜리 가족 이야기", [drop("runtime_max")], {}, "가족 이야기"),
+        ({"runtimeMax": 120}, "60~120분 분량의 가족 이야기", [drop("runtime_max")], {}, "가족 이야기"),
+        # 사건의 시간을 말한 범위: 숫자가 두 경계와 같아도 내용이다
+        (
+            {"runtimeMin": 60, "runtimeMax": 120},
+            "사건이 60~120분 사이에 벌어지는 가족 이야기",
+            [drop("runtime_min")],
+            {"maxRuntimeMinutes": 90},
+            "사건이 60~120분 사이에 벌어지는 가족 이야기",
+        ),
+        # 뜻이 갈리는 범위: 이전 조건이 최대뿐이면 그대로 둔다
+        ({"runtimeMax": 120}, "60~120분 사이의 가족 이야기", [drop("runtime_max")], {}, "60~120분 사이의 가족 이야기"),
+    ],
+)
+def test_a_range_is_read_by_the_words_around_it(before, sentence, marks, final, expected):
     filters = {"media": "movie", **before}
-    for outside in RANGE_OUTSIDE:
-        for echoed in (True, False):
-            payload = follow(filters=filters, **outside) | {}
-            payload["previousInterpretation"] = previous(RANGE, **filters)
-            output = wire(**RANGE_MARKS[name], semantic_query=RANGE if echoed else "")
-            result = read(payload, output)
-            case = (name, before, outside, echoed)
-            state = result.interpretation
-            sentence = state["semanticQuery"]
-            assert retrieval.build_spec(RagRequest.model_validate(payload), result).query == sentence, case
-            if result.mark_errors:
-                assert sentence == RANGE, case  # 보류한 요청은 이전 문장 그대로
-                continue
-            low, high = state["filters"].get("runtimeMin"), state["filters"].get("runtimeMax")
-            screen = outside.get("conditions", {})
-            was_min = {before.get("runtimeMin"), screen.get("minRuntimeMinutes")} - {None}
-            was_max = {before.get("runtimeMax"), screen.get("maxRuntimeMinutes")} - {None}
-            written = 60 in was_min and 120 in was_max  # 이전 조건을 적은 범위인가
-            if "60~120분" in sentence:
-                if written:
-                    released = result.changes.get("released", {})
-                    touched_min = "runtime_min" in released or "runtime_min" in result.explicit
-                    touched_max = "runtime_max" in released or "runtime_max" in result.explicit
-                    assert not (touched_min and low != 60) and not (touched_max and high != 120), case
-            else:
-                assert written, case  # 조건을 적은 범위가 아니면 지우지 않는다
-            if "이상" in sentence:
-                assert sentence == "60분 이상의 가족 이야기" and low == 60, case
-            if "이내" in sentence:
-                assert sentence == "120분 이내의 가족 이야기" and high == 120, case
-            if "60~120분" not in sentence and "이상" not in sentence and "이내" not in sentence:
-                assert sentence == "가족 이야기", case
+    payload = follow(filters=filters, finalOverrides=final) | {"previousInterpretation": previous(sentence, **filters)}
+    for said_again in (sentence, ""):
+        result = read(payload, wire(detail_intent="release", release=marks, semantic_query=said_again))
+        assert result.interpretation["semanticQuery"] == expected
+        assert retrieval.build_spec(RagRequest.model_validate(payload), result).query == expected
 
 
 def test_a_changed_runtime_bound_drops_only_its_side_of_a_range_expression():
