@@ -613,19 +613,23 @@ def _minutes(match: re.Match) -> int:
     return hours * 60 + (30 if match["half"] else 0) + int(match["hm"] or 0)
 
 
-def strip_runtime(semantic: str, gone_min: set[int], gone_max: set[int], left: dict) -> str:
+def strip_runtime(semantic: str, gone_min: set[int], gone_max: set[int], left: dict, before: dict | None = None) -> str:
     """검색 문장에서 없어진 시간 경계의 제한 표현만 지운다.
 
     - "75분 이내"처럼 방향이 있는 말은 같은 방향의 없어진 값일 때만 지운다(최대 75분을 풀었으면 "75분 이내").
     - "2시간짜리"처럼 방향이 없는 말은 어느 쪽이든 없어진 값이고, 남은 경계(`left`)에 같은 값이 없을 때 지운다.
-    - "1~2시간"처럼 범위로 쓴 길이는 양쪽 값이 모두 없어졌으면 지운다. 한쪽 값만 없어지고 다른 쪽이 **같은 방향의**
-      남은 경계와 같은 값이면 없어진 쪽만 지우고 남은 쪽을 단독 표현으로 바꾼다("60~120분 사이의"에서 최대가
-      없어지고 최소 60분이 남았으면 "60분 이상의"). 범위의 작은 값은 남은 최소와, 큰 값은 남은 최대와만 견준다.
-      그렇지 않으면(남은 쪽이 조건의 값이 아니거나 반대 방향의 경계와 값만 같으면) 그대로 둔다. 문장에 없던
-      방향의 표현을 새로 만들지 않는다.
-    `left`는 남은 경계다: {"min": 값 또는 None, "max": 값 또는 None}.
-    제한을 뜻하는 말이 없는 시간("75분 뒤 문이 열리는")과 다른 값의 표현은 그대로 둔다.
+    - "1~2시간"처럼 범위로 쓴 길이는 **이전 조건을 적은 범위**일 때만 손댄다: 작은 값이 이전 최소이고 큰 값이 이전
+      최대다. 한쪽만 조건과 같은 범위("10~30분 사이를 오가는", 이전 조건은 최대 30분뿐)나 값이 다른 범위("1~3시간
+      분량의")는 조건이 아니라 내용일 수 있으므로 그대로 둔다(같은 표현만 지운다, 공통 스키마 5.1절).
+      이전 조건을 적은 범위에서 한쪽이라도 없어졌으면, 각 값은 **같은 방향의** 남은 경계와 같을 때만 남는다.
+      작은 값만 남으면 "60분 이상", 큰 값만 남으면 "120분 이내"로 바꾸고, 둘 다 남지 않으면 범위를 지운다.
+      남은 경계와 값이 다른 쪽(최종 수정이 바꾼 경계 포함)이나 반대 방향의 경계와 값만 같은 쪽은 남기지 않는다.
+      문장에 없던 값이나 방향의 표현을 새로 만들지 않는다.
+    `left`는 남은 경계({"min": 값 또는 None, "max": 값 또는 None}), `before`는 이 요청 전에 있던 값({"min": 집합,
+    "max": 집합})이다.
     """
+
+    was = before or {"min": gone_min, "max": gone_max}
 
     def drop(match: re.Match) -> str:
         if match["range"]:
@@ -633,14 +637,16 @@ def strip_runtime(semantic: str, gone_min: set[int], gone_max: set[int], left: d
             low_unit = match["au"] or match["bu"]
             low = int(match["a"]) * unit[low_unit]
             high = int(match["b"]) * unit[match["bu"]]
-            low_gone, high_gone = low in gone_min, high in gone_max
-            if low_gone and high_gone:
-                return " "
-            if high_gone and not low_gone and low == left.get("min"):
+            if low not in gone_min and high not in gone_max:
+                return match.group(0)  # 이번 문장이 없앤 값이 아니다
+            if low not in was["min"] or high not in was["max"]:
+                return match.group(0)  # 이전 조건(최소와 최대 둘 다)을 적은 범위가 아니다
+            low_stays, high_stays = low == left.get("min"), high == left.get("max")
+            if low_stays and not high_stays:
                 return f" {match['a']}{low_unit} 이상{match['tail']} "
-            if low_gone and not high_gone and high == left.get("max"):
+            if high_stays and not low_stays:
                 return f" {match['b']}{match['bu']} 이내{match['tail']} "
-            return match.group(0)
+            return " "
         value = _minutes(match)
         if match["max"]:
             gone = value in gone_max
@@ -681,11 +687,12 @@ def gone_expressions(
     filters = previous.filters.model_dump(exclude_unset=True)
     lower = previous.effectiveConditions.model_dump(exclude_unset=True)
     left = {side: effective.get(public) for (_, public), side in zip(RUNTIME_PAIRS, ("min", "max"), strict=True)}
-    gone = {"min": set(), "max": set(), "left": left}
+    gone = {"min": set(), "max": set(), "left": left, "before": {"min": set(), "max": set()}}
     for (camel, public), snake, side in zip(RUNTIME_PAIRS, revise.RUNTIME_FIELDS, ("min", "max"), strict=True):
+        before = {filters.get(camel), lower.get(public), screen.get(public)} - {None}
+        gone["before"][side] = before
         if snake not in released and snake not in revised.explicit:
             continue  # 이번 문장이 건드리지 않은 경계
-        before = {filters.get(camel), lower.get(public), screen.get(public)} - {None}
         gone[side] = before - {effective.get(public)}
     return names, remaining, gone
 
@@ -712,7 +719,7 @@ def _semantic(
         if "scopeNote" in revised.changes.get("released", {}):
             sentence = base.strip_episode(sentence)
         if runtime["min"] or runtime["max"]:
-            sentence = strip_runtime(sentence, runtime["min"], runtime["max"], runtime["left"])
+            sentence = strip_runtime(sentence, runtime["min"], runtime["max"], runtime["left"], runtime["before"])
         return sentence
 
     semantic = tidy(said)
@@ -783,7 +790,7 @@ def interpreted(
         semantic = previous.semanticQuery or (base.DEFAULT_SEMANTIC if intent in ("recommend", "refine") else "")
     else:
         # 문장 정리는 최종 병합 뒤에 한다. 병합 전에 정하면 최종 수정이 남긴 값의 표현까지 지운다
-        nothing = ([], [], {"min": set(), "max": set(), "left": {}})
+        nothing = ([], [], {"min": set(), "max": set(), "left": {}, "before": {"min": set(), "max": set()}})
         gone = nothing if restart else gone_expressions(request, marks, revised, effective, labels)
         semantic = _semantic(said, revised, previous, restart, intent, gone)
     state = {

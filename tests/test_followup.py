@@ -1197,6 +1197,91 @@ def test_a_range_expression_never_turns_into_a_bound_of_the_opposite_direction(b
     assert retrieval.build_spec(RagRequest.model_validate(payload), result).query == sentence
 
 
+def test_a_range_of_the_previous_bounds_keeps_only_what_is_still_in_effect():
+    # 이전 조건(60~120분)을 적은 범위에서 최소를 풀고 최종 수정이 최대를 90분으로 바꾸면, 범위의 두 값 모두 지금
+    # 조건이 아니다. 검색 문장에 옛 범위가 남지 않고, 문장에 없던 90분을 새로 쓰지도 않는다
+    filters = {"media": "movie", "runtimeMin": 60, "runtimeMax": 120}
+    sentence = "60~120분 사이의 가족 이야기"
+    payload = follow(filters=filters, finalOverrides={"maxRuntimeMinutes": 90})
+    payload["previousInterpretation"] = previous(sentence, **filters)
+    for said_again in (sentence, ""):
+        output = wire(detail_intent="release", release=[drop("runtime_min")], semantic_query=said_again)
+        result = read(payload, output)
+        state = result.interpretation
+        assert {key: value for key, value in state["filters"].items() if key.startswith("runtime")} == {
+            "runtimeMax": 90
+        }
+        assert state["semanticQuery"] == "가족 이야기"
+        assert retrieval.build_spec(RagRequest.model_validate(payload), result).query == "가족 이야기"
+
+
+RANGE = "60~120분 사이의 가족 이야기"
+RANGE_MARKS = {
+    "최소 해제": dict(detail_intent="release", release=[drop("runtime_min")]),
+    "최대 해제": dict(detail_intent="release", release=[drop("runtime_max")]),
+    "둘 다 해제": dict(detail_intent="release", release=[drop("runtime")]),
+    "최소 30": dict(detail_intent="change", set=[put("runtime_min", "30")]),
+    "최소 120": dict(detail_intent="change", set=[put("runtime_min", "120")]),
+    "최대 90": dict(detail_intent="change", set=[put("runtime_max", "90")]),
+    "최대 60": dict(detail_intent="change", set=[put("runtime_max", "60")]),
+    "최소 해제·최대 90": dict(detail_intent="release", release=[drop("runtime_min")], set=[put("runtime_max", "90")]),
+    "최대 해제·최소 30": dict(detail_intent="release", release=[drop("runtime_max")], set=[put("runtime_min", "30")]),
+}
+RANGE_BEFORE = [{}, {"runtimeMin": 60}, {"runtimeMax": 120}, {"runtimeMin": 60, "runtimeMax": 120}]
+RANGE_OUTSIDE = [
+    {},
+    {"finalOverrides": {"maxRuntimeMinutes": 90}},
+    {"finalOverrides": {"minRuntimeMinutes": 30}},
+    {"finalOverrides": {"minRuntimeMinutes": 60, "maxRuntimeMinutes": 120}},
+    {"conditions": {"maxRuntimeMinutes": 100}},
+    {"conditions": {"minRuntimeMinutes": 60}},
+]
+
+
+@pytest.mark.parametrize("name", list(RANGE_MARKS))
+@pytest.mark.parametrize("before", RANGE_BEFORE)
+def test_time_expressions_left_in_the_search_sentence_agree_with_the_final_bounds(name, before):
+    """범위 표현이 있는 이전 문장에 시간 변경·해제·화면 값·최종 수정을 섞은 모든 조합에서 지키는 성질.
+
+    1. 이전 조건(최소와 최대)을 그대로 적은 범위는, 이번 문장이 없앤 값을 남기지 않는다.
+    2. 새로 생긴 단독 표현("N분 이상"·"N분 이내")은 최종 조건의 같은 방향 경계와 값이 같다.
+    3. 이전 조건을 적은 범위가 아니면 범위 표현을 건드리지 않는다.
+    """
+    filters = {"media": "movie", **before}
+    for outside in RANGE_OUTSIDE:
+        for echoed in (True, False):
+            payload = follow(filters=filters, **outside) | {}
+            payload["previousInterpretation"] = previous(RANGE, **filters)
+            output = wire(**RANGE_MARKS[name], semantic_query=RANGE if echoed else "")
+            result = read(payload, output)
+            case = (name, before, outside, echoed)
+            state = result.interpretation
+            sentence = state["semanticQuery"]
+            assert retrieval.build_spec(RagRequest.model_validate(payload), result).query == sentence, case
+            if result.mark_errors:
+                assert sentence == RANGE, case  # 보류한 요청은 이전 문장 그대로
+                continue
+            low, high = state["filters"].get("runtimeMin"), state["filters"].get("runtimeMax")
+            screen = outside.get("conditions", {})
+            was_min = {before.get("runtimeMin"), screen.get("minRuntimeMinutes")} - {None}
+            was_max = {before.get("runtimeMax"), screen.get("maxRuntimeMinutes")} - {None}
+            written = 60 in was_min and 120 in was_max  # 이전 조건을 적은 범위인가
+            if "60~120분" in sentence:
+                if written:
+                    released = result.changes.get("released", {})
+                    touched_min = "runtime_min" in released or "runtime_min" in result.explicit
+                    touched_max = "runtime_max" in released or "runtime_max" in result.explicit
+                    assert not (touched_min and low != 60) and not (touched_max and high != 120), case
+            else:
+                assert written, case  # 조건을 적은 범위가 아니면 지우지 않는다
+            if "이상" in sentence:
+                assert sentence == "60분 이상의 가족 이야기" and low == 60, case
+            if "이내" in sentence:
+                assert sentence == "120분 이내의 가족 이야기" and high == 120, case
+            if "60~120분" not in sentence and "이상" not in sentence and "이내" not in sentence:
+                assert sentence == "가족 이야기", case
+
+
 def test_a_changed_runtime_bound_drops_only_its_side_of_a_range_expression():
     # 상한을 120분에서 90분으로 바꾸면 범위의 120분만 사라지고 남은 하한 60분은 단독 표현으로 남는다
     filters = {"media": "movie", "runtimeMin": 60, "runtimeMax": 120}
