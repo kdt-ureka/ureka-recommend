@@ -30,6 +30,7 @@ from app import interpret as base
 from app.config import Settings
 from app.errors import SearchError
 from app.genai import generate_json
+from app.mapping import load_rules
 from app.schemas import Interpretation, RagRequest
 
 PROMPT_VERSION = "interp-change-v1"
@@ -473,6 +474,26 @@ def carry_filters(previous_filters: dict, cleaned: dict, revised: revise.Revised
     return out
 
 
+def final_genre_numbers(request: RagRequest, rules: object) -> frozenset[int]:
+    """최종 수정이 확정한 장르 선택지가 검색의 필수 그룹에 넣는 장르 번호(매핑의 `mustGenreIds`·`anyGenreIds`).
+
+    매핑이 없거나 그 선택지가 매핑에 없으면 비어 있다. 여기서는 끝내지 않는다: 매핑의 결함은 검색 단계가
+    계약 위반으로 끝내고, 해석 단계는 그 전과 같은 결과를 낸다.
+    """
+    chosen = request.finalOverrides.model_dump(exclude_unset=True).get("genreIds") or []
+    entries = rules.get("genres") if isinstance(rules, dict) else None
+    if not chosen or not isinstance(entries, dict):
+        return frozenset()
+    numbers: set[int] = set()
+    for genre_id in chosen:
+        entry = entries.get(genre_id)
+        for key in ("mustGenreIds", "anyGenreIds"):
+            values = entry.get(key) if isinstance(entry, dict) else None
+            if isinstance(values, list):
+                numbers |= {value for value in values if isinstance(value, int) and not isinstance(value, bool)}
+    return frozenset(numbers)
+
+
 def combine(
     request: RagRequest,
     filters: dict,
@@ -481,8 +502,11 @@ def combine(
     marks: revise.Marks | None,
     restart: bool,
     labels: dict,
+    confirmed: frozenset[int] = frozenset(),
 ) -> tuple[dict, dict, dict, list[dict]]:
     """(filters, effectiveConditions, conditionSources, ignoredConditions)
+
+    `confirmed`는 최종 수정이 확정한 장르가 실제 검색에서 쓰는 장르 번호다(`final_genre_numbers`).
 
     `marks`가 None이면 이번 변경을 보류한 요청이다: 현재 문장 층이 비고, 값과 출처에 표시가 하나도 적용되지 않는다.
     화면 선택과 최종 수정은 보류와 무관하게 계약 순서대로 합친다.
@@ -547,13 +571,10 @@ def combine(
     names_of = ("PREVIOUS_INTERPRETATION", "SCREEN_SELECTION", "CURRENT_TEXT", "FINAL_OVERRIDE")
     effective, sources = conditions.merge(list(zip(layers, names_of, strict=True)))
     # 최종 수정이 확정한 장르는 문장이나 이전 해석의 제외보다 우선한다(공통 스키마 2절). 제외에 두면 검색에 그 장르의
-    # "필수"와 "제외"가 함께 가 결과가 없고, 저장된 해석으로 다음 요청에도 이어진다. 다른 제외 값은 그대로 둔다
-    confirmed = [labels.get("genres", {}).get(genre_id) for genre_id in final.get("genreIds") or []]
-    confirmed = [name for name in confirmed if name]
+    # "필수"와 "제외"가 함께 가 결과가 없고, 저장된 해석으로 다음 요청에도 이어진다. 다른 제외 값은 그대로 둔다.
+    # 번호는 검색이 쓰는 매핑에서 읽는다. 화면 선택지 이름은 공통 장르 이름이 아닐 수 있다("SF·판타지")
     if confirmed and filters.get("genresNone"):
-        numbers = {*genres.any_ids(confirmed), *genres.any_ids(confirmed, tv=True)}
-        numbers |= {*genres.all_ids(confirmed), *genres.all_ids(confirmed, tv=True)}
-        rest = [number for number in filters["genresNone"] if number not in numbers]
+        rest = [number for number in filters["genresNone"] if number not in confirmed]
         if rest:
             filters["genresNone"] = rest
         else:
@@ -592,14 +613,17 @@ def _minutes(match: re.Match) -> int:
     return hours * 60 + (30 if match["half"] else 0) + int(match["hm"] or 0)
 
 
-def strip_runtime(semantic: str, gone_min: set[int], gone_max: set[int], left: set[int]) -> str:
+def strip_runtime(semantic: str, gone_min: set[int], gone_max: set[int], left: dict) -> str:
     """검색 문장에서 없어진 시간 경계의 제한 표현만 지운다.
 
     - "75분 이내"처럼 방향이 있는 말은 같은 방향의 없어진 값일 때만 지운다(최대 75분을 풀었으면 "75분 이내").
     - "2시간짜리"처럼 방향이 없는 말은 어느 쪽이든 없어진 값이고, 남은 경계(`left`)에 같은 값이 없을 때 지운다.
-    - "1~2시간"처럼 범위로 쓴 길이는 양쪽 값이 모두 없어졌으면 지운다. 한쪽 값만 없어지고 다른 쪽이 남은 경계
-      (`left`)의 값이면 없어진 쪽만 지우고 남은 쪽을 단독 표현으로 바꾼다("60~120분 사이의" → "60분 이상의").
-      남은 쪽이 조건의 값이 아니면 조건을 적은 범위가 아닐 수 있으므로 그대로 둔다.
+    - "1~2시간"처럼 범위로 쓴 길이는 양쪽 값이 모두 없어졌으면 지운다. 한쪽 값만 없어지고 다른 쪽이 **같은 방향의**
+      남은 경계와 같은 값이면 없어진 쪽만 지우고 남은 쪽을 단독 표현으로 바꾼다("60~120분 사이의"에서 최대가
+      없어지고 최소 60분이 남았으면 "60분 이상의"). 범위의 작은 값은 남은 최소와, 큰 값은 남은 최대와만 견준다.
+      그렇지 않으면(남은 쪽이 조건의 값이 아니거나 반대 방향의 경계와 값만 같으면) 그대로 둔다. 문장에 없던
+      방향의 표현을 새로 만들지 않는다.
+    `left`는 남은 경계다: {"min": 값 또는 None, "max": 값 또는 None}.
     제한을 뜻하는 말이 없는 시간("75분 뒤 문이 열리는")과 다른 값의 표현은 그대로 둔다.
     """
 
@@ -612,9 +636,9 @@ def strip_runtime(semantic: str, gone_min: set[int], gone_max: set[int], left: s
             low_gone, high_gone = low in gone_min, high in gone_max
             if low_gone and high_gone:
                 return " "
-            if high_gone and low in left:
+            if high_gone and not low_gone and low == left.get("min"):
                 return f" {match['a']}{low_unit} 이상{match['tail']} "
-            if low_gone and high in left:
+            if low_gone and not high_gone and high == left.get("max"):
                 return f" {match['b']}{match['bu']} 이내{match['tail']} "
             return match.group(0)
         value = _minutes(match)
@@ -623,7 +647,7 @@ def strip_runtime(semantic: str, gone_min: set[int], gone_max: set[int], left: s
         elif match["min"]:
             gone = value in gone_min
         else:
-            gone = value in (gone_min | gone_max) and value not in left
+            gone = value in (gone_min | gone_max) and value not in (left.get("min"), left.get("max"))
         return " " if gone else match.group(0)
 
     return " ".join(RUNTIME_EXPRESSION.sub(drop, semantic).split())
@@ -656,7 +680,8 @@ def gone_expressions(
     screen = request.conditions.model_dump(exclude_unset=True)
     filters = previous.filters.model_dump(exclude_unset=True)
     lower = previous.effectiveConditions.model_dump(exclude_unset=True)
-    gone = {"min": set(), "max": set(), "left": {effective.get(public) for _, public in RUNTIME_PAIRS} - {None}}
+    left = {side: effective.get(public) for (_, public), side in zip(RUNTIME_PAIRS, ("min", "max"), strict=True)}
+    gone = {"min": set(), "max": set(), "left": left}
     for (camel, public), snake, side in zip(RUNTIME_PAIRS, revise.RUNTIME_FIELDS, ("min", "max"), strict=True):
         if snake not in released and snake not in revised.explicit:
             continue  # 이번 문장이 건드리지 않은 경계
@@ -698,7 +723,9 @@ def _semantic(
     return semantic
 
 
-def interpreted(request: RagRequest, raw: dict, metrics: dict | None, track: dict, labels: dict) -> base.Interpreted:
+def interpreted(
+    request: RagRequest, raw: dict, metrics: dict | None, track: dict, labels: dict, rules: dict | None = None
+) -> base.Interpreted:
     previous = request.previousInterpretation
     assert previous is not None
     # 형식 오류는 여기서 먼저 502. 근거 없는 해제를 버린 뒤 세부 의도 이름을 남은 표시에 맞춘다
@@ -737,8 +764,9 @@ def interpreted(request: RagRequest, raw: dict, metrics: dict | None, track: dic
         filters = {key: value for key, value in cleaned.items() if key not in runtime}
     else:
         filters = kept if unchanged else carry_filters(kept, cleaned, revised, marks)
+    confirmed = final_genre_numbers(request, rules)
     filters, effective, sources, ignored = combine(
-        request, filters, cleaned, revised, None if held else marks, restart, labels
+        request, filters, cleaned, revised, None if held else marks, restart, labels, confirmed
     )
     if not held:
         # 값 전체를 바꾸는 표시는 이름으로 보면 같아도 이름 없는 이전 번호를 버린다(`carry_filters`). 그 번호가
@@ -755,7 +783,7 @@ def interpreted(request: RagRequest, raw: dict, metrics: dict | None, track: dic
         semantic = previous.semanticQuery or (base.DEFAULT_SEMANTIC if intent in ("recommend", "refine") else "")
     else:
         # 문장 정리는 최종 병합 뒤에 한다. 병합 전에 정하면 최종 수정이 남긴 값의 표현까지 지운다
-        nothing = ([], [], {"min": set(), "max": set(), "left": set()})
+        nothing = ([], [], {"min": set(), "max": set(), "left": {}})
         gone = nothing if restart else gone_expressions(request, marks, revised, effective, labels)
         semantic = _semantic(said, revised, previous, restart, intent, gone)
     state = {
@@ -799,6 +827,22 @@ def _validate(state: dict) -> None:
         raise SearchError(502, "AI_UPSTREAM_ERROR") from None
 
 
+def mapping_rules(app: FastAPI, settings: Settings, request: RagRequest) -> dict | None:
+    """검색이 쓰는 매핑(준비 점검이 고정한 스냅샷이 먼저). 최종 수정에 장르가 있는 요청에서만 읽는다.
+
+    읽지 못하면 None이다. 해석 단계는 매핑 때문에 새로 실패하지 않는다(검색 단계가 판정한다).
+    """
+    if not request.finalOverrides.model_dump(exclude_unset=True).get("genreIds"):
+        return None
+    pinned = getattr(app.state, "mapping_rules", None)
+    if pinned is not None:
+        return pinned
+    try:
+        return load_rules(settings)
+    except SearchError:
+        return None
+
+
 async def interpret(
     app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime
 ) -> base.Interpreted:
@@ -814,7 +858,7 @@ async def interpret(
     )
     track = {"intent": None}  # 상한을 잰 시점의 최종 intent
     try:
-        return interpreted(request, raw, metrics, track, labels)
+        return interpreted(request, raw, metrics, track, labels, mapping_rules(app, settings, request))
     except base.LimitExceeded:
         if base._limit_notice_allowed(settings, request, track["intent"]):
             notice = base._change_notice(request, metrics, condition_notice.LIMIT_EXCEEDED)

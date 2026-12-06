@@ -112,10 +112,10 @@ def notice(response, code):
     return data
 
 
-def read(payload, output, labels=None):
+def read(payload, output, labels=None, rules=None):
     """HTTP 없이 해석 결과만 본다(검색으로 가는 요청의 최종 조건을 확인할 때)."""
     request = RagRequest.model_validate(payload)
-    return followup.interpreted(request, said(output, payload), None, {"intent": None}, labels or {})
+    return followup.interpreted(request, said(output, payload), None, {"intent": None}, labels or {}, rules)
 
 
 def system_of(fakes, index=0):
@@ -1174,6 +1174,29 @@ def test_releasing_one_runtime_bound_leaves_the_other_as_a_single_expression(sen
     assert retrieval.build_spec(RagRequest.model_validate(payload), result).query == expected
 
 
+@pytest.mark.parametrize(
+    ("before", "mark", "after"),
+    [
+        # 범위의 작은 값(60)이 새 최대와 값만 같다: "60분 이상"을 만들면 실제 조건(최대 60분)과 반대다
+        ({"runtimeMax": 120}, put("runtime_max", "60"), {"runtimeMax": 60}),
+        # 범위의 큰 값(120)이 새 최소와 값만 같다: "120분 이내"를 만들면 실제 조건(최소 120분)과 반대다
+        ({"runtimeMin": 60}, put("runtime_min", "120"), {"runtimeMin": 120}),
+    ],
+)
+@pytest.mark.parametrize("echoed", [True, False])
+def test_a_range_expression_never_turns_into_a_bound_of_the_opposite_direction(before, mark, after, echoed):
+    sentence = "60~120분 사이의 가족 이야기"
+    filters = {"media": "movie", **before}
+    payload = follow(filters=filters) | {"previousInterpretation": previous(sentence, **filters)}
+    output = wire(detail_intent="change", set=[mark], semantic_query=sentence if echoed else "")
+    result = read(payload, output)
+    state = result.interpretation
+    assert {key: value for key, value in state["filters"].items() if key.startswith("runtime")} == after
+    assert "이상" not in state["semanticQuery"] and "이내" not in state["semanticQuery"]
+    assert state["semanticQuery"] == sentence
+    assert retrieval.build_spec(RagRequest.model_validate(payload), result).query == sentence
+
+
 def test_a_changed_runtime_bound_drops_only_its_side_of_a_range_expression():
     # 상한을 120분에서 90분으로 바꾸면 범위의 120분만 사라지고 남은 하한 60분은 단독 표현으로 남는다
     filters = {"media": "movie", "runtimeMin": 60, "runtimeMax": 120}
@@ -1788,12 +1811,12 @@ def test_a_sentence_exclusion_keeps_other_selected_genres_and_the_final_override
     assert "released" not in result.changes
 
 
-def search_body(payload, result):
-    """실제 v2 검색 본문(합성 매핑: 화면 장르 하나가 같은 이름의 장르 번호 하나로 간다)."""
-    from app.search_v2 import build_search_spec
+def mapping(**numbers):
+    """합성 매핑. 기본은 화면 장르 하나가 같은 이름의 장르 번호 하나로 간다(코미디 35 · 드라마 18 · 로맨스 10749)."""
     from tests.test_search_v2 import RULES
 
-    numbers = {GENRES[0]: 35, GENRES[1]: 18, GENRES[2]: 10749}
+    chosen = {GENRES[0]: [35], GENRES[1]: [18], GENRES[2]: [10749]}
+    chosen |= {GENRES[int(key[1:])]: any_ids for key, any_ids in numbers.items()}
     rules = copy.deepcopy(RULES)
     rules["genres"] = {
         identity: {
@@ -1801,11 +1824,18 @@ def search_body(payload, result):
             "selectedOptionId": identity,
             "mediaTypes": ["movie", "tv"],
             "mustGenreIds": [],
-            "anyGenreIds": [number],
+            "anyGenreIds": any_ids,
         }
-        for identity, number in numbers.items()
+        for identity, any_ids in chosen.items()
     }
-    return build_search_spec(retrieval.build_spec(RagRequest.model_validate(payload), result), rules)
+    return rules
+
+
+def search_body(payload, result, rules=None):
+    """실제 v2 검색 본문."""
+    from app.search_v2 import build_search_spec
+
+    return build_search_spec(retrieval.build_spec(RagRequest.model_validate(payload), result), rules or mapping())
 
 
 def required_and_excluded(search):
@@ -1825,7 +1855,7 @@ def test_a_genre_the_final_override_confirms_is_not_also_excluded_in_the_search(
     # 최종 수정이 가장 높은 우선순위다(공통 스키마 2절). 같은 장르가 필수와 제외에 함께 가면 결과가 없다
     before = {} if marks else {"genresNone": [35, 10749]}
     payload = carried(filters=before, finalOverrides={"genreIds": [GENRES[0]]})
-    result = read(payload, wire(detail_intent=detail, set=marks), GENRE_LABELS)
+    result = read(payload, wire(detail_intent=detail, set=marks), GENRE_LABELS, mapping())
     state = result.interpretation
     assert state["effectiveConditions"]["genreIds"] == [GENRES[0]]
     assert state["conditionSources"]["effectiveConditions.genreIds"] == "FINAL_OVERRIDE"
@@ -1838,10 +1868,65 @@ def test_a_genre_the_final_override_confirms_is_not_also_excluded_in_the_search(
 
 def test_a_final_override_that_confirms_another_genre_keeps_the_sentence_exclusion():
     payload = carried(finalOverrides={"genreIds": [GENRES[1]]})
-    result = read(payload, wire(detail_intent="change", set=[add("genres_none", "코미디")]), GENRE_LABELS)
+    result = read(payload, wire(detail_intent="change", set=[add("genres_none", "코미디")]), GENRE_LABELS, mapping())
     assert result.interpretation["filters"]["genresNone"] == [35]
     required, excluded = required_and_excluded(search_body(payload, result))
     assert required == {18} and excluded == {35}
+
+
+# 공통 장르 이름이 아닌 선택지
+COMPOSITE = {"genres": {GENRES[0]: "SF·판타지", GENRES[1]: "드라마", GENRES[2]: "로맨스"}}
+
+
+@pytest.mark.parametrize(
+    ("names", "rest"),
+    [
+        (["SF", "판타지"], []),  # 선택지가 필수 그룹에 넣는 번호와 겹치는 제외는 모두 빠진다
+        (["SF", "공포"], [27]),  # 겹치지 않는 제외는 남는다
+        (["공포"], [27]),  # 관계없는 제외만 있어도 끝까지 간다
+    ],
+)
+def test_a_composite_option_the_final_override_confirms_is_read_from_the_mapping(names, rest):
+    # 번호는 검색이 쓰는 매핑에서 읽는다. 선택지 이름("SF·판타지")을 공통 장르 이름으로 다시 풀지 않는다
+    rules = mapping(g0=[14, 878, 10765])
+    payload = carried(finalOverrides={"genreIds": [GENRES[0]]})
+    output = wire(detail_intent="change", set=[add("genres_none", name) for name in names])
+    result = read(payload, output, COMPOSITE, rules)
+    assert result.mark_errors == [] and result.interpretation["filters"].get("genresNone", []) == rest
+    required, excluded = required_and_excluded(search_body(payload, result, rules))
+    assert required == {14, 878, 10765} and excluded == set(rest)
+
+
+UNUSABLE = [None, {}, {"genres": []}, {"genres": {GENRES[0]: None}}, {"genres": {GENRES[0]: {}}}]
+
+
+@pytest.mark.parametrize("rules", UNUSABLE)
+def test_without_a_usable_mapping_the_interpretation_ends_as_before(rules):
+    # 매핑이 없거나 그 선택지가 없으면 해석 단계는 끝내지 않고 제외를 그대로 둔다(매핑의 결함은 검색 단계가 판정한다)
+    payload = carried(finalOverrides={"genreIds": [GENRES[0]]})
+    result = read(payload, wire(detail_intent="change", set=[add("genres_none", "SF")]), COMPOSITE, rules)
+    assert result.mark_errors == [] and result.interpretation["filters"]["genresNone"] == [878, 10765]
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_the_request_path_reads_the_mapping_the_search_uses(real, pinned):  # noqa: F811
+    # HTTP 요청에서도 같다: 준비 점검이 고정한 매핑이 있으면 그 번호로 제외를 정리하고, 없어도 500으로 끝나지 않는다
+    from app.main import app
+
+    payload = follow(filters={"media": "movie"}, finalOverrides={"genreIds": [GENRES[0]]})
+    output = wire(detail_intent="change", set=[add("genres_none", "코미디"), put("reference_titles", "새벽의 항구")])
+    if pinned:
+        app.state.mapping_rules = mapping()
+    try:
+        _, response = go(real, output, payload)
+    finally:
+        if pinned:
+            del app.state.mapping_rules
+    assert response.status_code == 200, response.text
+    state = response.json()["interpretation"]
+    assert response.json()["messageCode"] == "REFERENCE_TITLE_UNSUPPORTED"
+    assert state["effectiveConditions"]["genreIds"] == [GENRES[0]]
+    assert state["filters"].get("genresNone", []) == ([] if pinned else [35])
 
 
 @pytest.mark.parametrize("where", ["previous", "screen"])
