@@ -127,7 +127,7 @@ _RANGE = (
 # 범위를 먼저 읽는다. 지우지 않기로 한 범위("1시간에서 2시간짜리")의 일부를 낱개 표현으로 다시 읽지 않기 위해서다
 RUNTIME_EXPRESSION = re.compile(
     rf"(?:(?P<range>{_RANGE})|{_AMOUNT}\s*(?:(?P<max>{MAX_WORDS})|(?P<min>{MIN_WORDS})|(?P<any>{ANY_WORDS})))"
-    rf"(?:으로|[{base.PARTICLES}]*)"
+    rf"(?P<tail>으로|[{base.PARTICLES}]*)"
 )
 HOUR_WORDS = {"한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5}
 
@@ -546,6 +546,18 @@ def combine(
             ]
     names_of = ("PREVIOUS_INTERPRETATION", "SCREEN_SELECTION", "CURRENT_TEXT", "FINAL_OVERRIDE")
     effective, sources = conditions.merge(list(zip(layers, names_of, strict=True)))
+    # 최종 수정이 확정한 장르는 문장이나 이전 해석의 제외보다 우선한다(공통 스키마 2절). 제외에 두면 검색에 그 장르의
+    # "필수"와 "제외"가 함께 가 결과가 없고, 저장된 해석으로 다음 요청에도 이어진다. 다른 제외 값은 그대로 둔다
+    confirmed = [labels.get("genres", {}).get(genre_id) for genre_id in final.get("genreIds") or []]
+    confirmed = [name for name in confirmed if name]
+    if confirmed and filters.get("genresNone"):
+        numbers = {*genres.any_ids(confirmed), *genres.any_ids(confirmed, tv=True)}
+        numbers |= {*genres.all_ids(confirmed), *genres.all_ids(confirmed, tv=True)}
+        rest = [number for number in filters["genresNone"] if number not in numbers]
+        if rest:
+            filters["genresNone"] = rest
+        else:
+            filters.pop("genresNone")
     for key, value in filters.items():
         snake = CAMEL_TO_SNAKE.get(key, key)
         inherited = not restart and snake not in explicit and previous_filters.get(key) == value
@@ -585,16 +597,26 @@ def strip_runtime(semantic: str, gone_min: set[int], gone_max: set[int], left: s
 
     - "75분 이내"처럼 방향이 있는 말은 같은 방향의 없어진 값일 때만 지운다(최대 75분을 풀었으면 "75분 이내").
     - "2시간짜리"처럼 방향이 없는 말은 어느 쪽이든 없어진 값이고, 남은 경계(`left`)에 같은 값이 없을 때 지운다.
-    - "1~2시간"처럼 범위로 쓴 길이는 양쪽 값이 모두 없어졌을 때 지운다.
+    - "1~2시간"처럼 범위로 쓴 길이는 양쪽 값이 모두 없어졌으면 지운다. 한쪽 값만 없어지고 다른 쪽이 남은 경계
+      (`left`)의 값이면 없어진 쪽만 지우고 남은 쪽을 단독 표현으로 바꾼다("60~120분 사이의" → "60분 이상의").
+      남은 쪽이 조건의 값이 아니면 조건을 적은 범위가 아닐 수 있으므로 그대로 둔다.
     제한을 뜻하는 말이 없는 시간("75분 뒤 문이 열리는")과 다른 값의 표현은 그대로 둔다.
     """
 
     def drop(match: re.Match) -> str:
         if match["range"]:
             unit = {"시간": 60, "분": 1}
-            low = int(match["a"]) * unit[match["au"] or match["bu"]]
+            low_unit = match["au"] or match["bu"]
+            low = int(match["a"]) * unit[low_unit]
             high = int(match["b"]) * unit[match["bu"]]
-            return " " if low in gone_min and high in gone_max else match.group(0)
+            low_gone, high_gone = low in gone_min, high in gone_max
+            if low_gone and high_gone:
+                return " "
+            if high_gone and low in left:
+                return f" {match['a']}{low_unit} 이상{match['tail']} "
+            if low_gone and high in left:
+                return f" {match['b']}{match['bu']} 이내{match['tail']} "
+            return match.group(0)
         value = _minutes(match)
         if match["max"]:
             gone = value in gone_max

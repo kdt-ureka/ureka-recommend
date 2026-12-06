@@ -14,6 +14,7 @@
 | 근거 구절 | 해제마다 적은 근거 구절이 사용자 문장에 없으면 그 해제만 버린다 |
 """
 
+import copy
 import inspect
 
 import pytest
@@ -1145,9 +1146,43 @@ def test_releasing_both_runtime_bounds_removes_a_range_expression(real, sentence
     result = read(payload, output)
     assert result.interpretation["semanticQuery"] == expected
     assert retrieval.build_spec(RagRequest.model_validate(payload), result).query == expected
-    # 한쪽만 풀면 범위 표현은 그대로 둔다(남은 경계가 그 표현에 들어 있다)
-    one = wire(detail_intent="release", release=[drop("runtime_max")], semantic_query=sentence)
-    assert read(payload, one).interpretation["semanticQuery"] == sentence
+
+
+@pytest.mark.parametrize(
+    ("sentence", "side", "expected"),
+    [
+        # 풀린 쪽의 값만 지우고 남은 경계는 단독 표현으로 둔다(공통 스키마 5.1절 "같은 표현만")
+        ("60~120분 사이의 가족 이야기", "runtime_max", "60분 이상의 가족 이야기"),
+        ("60~120분 사이의 가족 이야기", "runtime_min", "120분 이내의 가족 이야기"),
+        ("1~2시간 분량의 가족 이야기", "runtime_max", "1시간 이상의 가족 이야기"),
+        ("1시간에서 2시간짜리 가족 이야기", "runtime_min", "2시간 이내 가족 이야기"),
+        # 조건과 값이 다른 범위는 줄거리일 수 있으므로 그대로 둔다
+        ("1~3시간 분량의 1~2분기 가족 이야기", "runtime_max", "1~3시간 분량의 1~2분기 가족 이야기"),
+        ("30~120분 사이의 가족 이야기", "runtime_max", "30~120분 사이의 가족 이야기"),
+    ],
+)
+@pytest.mark.parametrize("echoed", [True, False])
+def test_releasing_one_runtime_bound_leaves_the_other_as_a_single_expression(sentence, side, expected, echoed):
+    # 모델이 이전 범위를 다시 썼을 때와 문장을 비워 이전 문장을 쓸 때 모두, 검색 인자까지 확인한다
+    filters = {"media": "movie", "runtimeMin": 60, "runtimeMax": 120}
+    payload = follow(filters=filters) | {"previousInterpretation": previous(sentence, **filters)}
+    output = wire(detail_intent="release", release=[drop(side)], semantic_query=sentence if echoed else "")
+    result = read(payload, output)
+    kept = "runtimeMin" if side == "runtime_max" else "runtimeMax"
+    assert {key for key in result.interpretation["filters"] if key.startswith("runtime")} == {kept}
+    assert result.interpretation["semanticQuery"] == expected
+    assert retrieval.build_spec(RagRequest.model_validate(payload), result).query == expected
+
+
+def test_a_changed_runtime_bound_drops_only_its_side_of_a_range_expression():
+    # 상한을 120분에서 90분으로 바꾸면 범위의 120분만 사라지고 남은 하한 60분은 단독 표현으로 남는다
+    filters = {"media": "movie", "runtimeMin": 60, "runtimeMax": 120}
+    sentence = "60~120분 사이의 가족 이야기"
+    payload = follow(filters=filters) | {"previousInterpretation": previous(sentence, **filters)}
+    output = wire(detail_intent="change", set=[put("runtime_max", "90")], semantic_query=sentence)
+    state = read(payload, output).interpretation
+    assert state["filters"]["runtimeMin"] == 60 and state["filters"]["runtimeMax"] == 90
+    assert state["semanticQuery"] == "60분 이상의 가족 이야기"
 
 
 def split_runtime(sentence="120분 이내의 가족 이야기", **changes):
@@ -1751,6 +1786,62 @@ def test_a_sentence_exclusion_keeps_other_selected_genres_and_the_final_override
     result = read(carried(), held, GENRE_LABELS)  # 보류한 요청에서는 적용하지 않는다
     assert result.mark_errors and result.interpretation["effectiveConditions"]["genreIds"] == [GENRES[0], GENRES[1]]
     assert "released" not in result.changes
+
+
+def search_body(payload, result):
+    """실제 v2 검색 본문(합성 매핑: 화면 장르 하나가 같은 이름의 장르 번호 하나로 간다)."""
+    from app.search_v2 import build_search_spec
+    from tests.test_search_v2 import RULES
+
+    numbers = {GENRES[0]: 35, GENRES[1]: 18, GENRES[2]: 10749}
+    rules = copy.deepcopy(RULES)
+    rules["genres"] = {
+        identity: {
+            "groupOptionId": identity,
+            "selectedOptionId": identity,
+            "mediaTypes": ["movie", "tv"],
+            "mustGenreIds": [],
+            "anyGenreIds": [number],
+        }
+        for identity, number in numbers.items()
+    }
+    return build_search_spec(retrieval.build_spec(RagRequest.model_validate(payload), result), rules)
+
+
+def required_and_excluded(search):
+    required = {n for group in search["filter_groups"] for n in [*group["must_genre_ids"], *group["any_genre_ids"]]}
+    return required, set(search["filters"].get("genres_none", []))
+
+
+@pytest.mark.parametrize(
+    ("detail", "marks"),
+    [
+        ("change", [add("genres_none", "코미디")]),  # 이번 문장이 뺀 장르
+        ("change", [add("genres_none", "코미디"), add("genres_none", "로맨스")]),  # 충돌하지 않는 제외는 남는다
+        ("same_again", []),  # 이전부터 제외였던 장르
+    ],
+)
+def test_a_genre_the_final_override_confirms_is_not_also_excluded_in_the_search(detail, marks):
+    # 최종 수정이 가장 높은 우선순위다(공통 스키마 2절). 같은 장르가 필수와 제외에 함께 가면 결과가 없다
+    before = {} if marks else {"genresNone": [35, 10749]}
+    payload = carried(filters=before, finalOverrides={"genreIds": [GENRES[0]]})
+    result = read(payload, wire(detail_intent=detail, set=marks), GENRE_LABELS)
+    state = result.interpretation
+    assert state["effectiveConditions"]["genreIds"] == [GENRES[0]]
+    assert state["conditionSources"]["effectiveConditions.genreIds"] == "FINAL_OVERRIDE"
+    rest = [10749] if len(marks) != 1 else []
+    assert state["filters"].get("genresNone", []) == rest
+    assert ("filters.genresNone" in state["conditionSources"]) == bool(rest)
+    required, excluded = required_and_excluded(search_body(payload, result))
+    assert required == {35} and excluded == set(rest)
+
+
+def test_a_final_override_that_confirms_another_genre_keeps_the_sentence_exclusion():
+    payload = carried(finalOverrides={"genreIds": [GENRES[1]]})
+    result = read(payload, wire(detail_intent="change", set=[add("genres_none", "코미디")]), GENRE_LABELS)
+    assert result.interpretation["filters"]["genresNone"] == [35]
+    required, excluded = required_and_excluded(search_body(payload, result))
+    assert required == {18} and excluded == {35}
 
 
 @pytest.mark.parametrize("where", ["previous", "screen"])
