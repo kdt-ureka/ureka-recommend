@@ -648,17 +648,28 @@ def test_compare_lists_the_conditions_that_differ_between_the_two_runs(data, cap
     """끈 실행과 켠 실행을 견준 것인지 비교 보고서만 보고 알 수 있어야 한다. 판정에는 쓰지 않는다."""
     write_run(data, name="base")
     write_run(data, name="new")
-    common = {"serverSeconds": 15, "promptVersions": {"interpret": "i1"}, "commit": "a" * 40}
-    set_fixed(data, "base", common | {"settings": {"switch": False, "limit": 20}, "search": {"mapping": "m1"}})
+    common = {"serverSeconds": 15, "promptVersions": {"interpret": "i1"}, "readinessLoop": True}
+    files = {"promptFiles": {"interp.txt": "h1", "gen.txt": "g1"}, "mappingFile": "m-hash-1"}
+    base = {"settings": {"switch": False, "limit": 20}, "search": {"mapping": "m1"}, "commit": "a" * 40, "script": "s1"}
+    set_fixed(data, "base", common | files | base)
     changed = {"settings": {"switch": True, "limit": 20, "added": 1}, "search": {"mapping": "m2"}, "commit": "b" * 40}
-    set_fixed(data, "new", common | changed)
+    # 버전 이름은 같고 파일 내용만 다른 경우도 드러나야 한다(F-086-003)
+    files = {"promptFiles": {"interp.txt": "h2", "gen.txt": "g1"}, "mappingFile": "m-hash-2"}
+    set_fixed(data, "new", common | files | changed | {"script": "s2"})
     assert start(data, "--against", "base", run="new") == 0
     done = result(data, file="compare.json")
     assert done["fixedDiff"] == [
         {"name": "settings.added", "new": 1, "base": None},
         {"name": "settings.switch", "new": True, "base": False},
+        {"name": "promptFiles.interp.txt", "new": "h2", "base": "h1"},
         {"name": "search.mapping", "new": "m2", "base": "m1"},
-    ]  # 커밋은 견주지 않는다(코드가 다른 두 실행은 늘 다르다)
+        {"name": "mappingFile", "new": "m-hash-2", "base": "m-hash-1"},
+    ]
+    # 커밋과 도구 파일은 차이 목록에 넣지 않고 양쪽 값을 따로 남긴다(코드가 다른 두 실행은 늘 다르다)
+    assert done["provenance"] == {
+        "new": {"commit": "b" * 40, "script": "s2"},
+        "base": {"commit": "a" * 40, "script": "s1"},
+    }
     assert "settings.switch" in capsys.readouterr().out and done["verdict"]["판정"]
 
 

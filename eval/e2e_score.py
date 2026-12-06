@@ -334,7 +334,17 @@ def count_by(rows: list[dict], name: str) -> dict[str, int]:
     return dict(sorted(counts.items()))
 
 
-FIXED_COMPARED = ("settings", "serverSeconds", "promptVersions", "search")  # 실행 조건. 커밋·파일 해시는 견주지 않는다
+# 견주는 실행 조건. 버전 이름이 같아도 내용이 다를 수 있어 프롬프트·매핑 파일의 해시도 본다.
+# 커밋과 도구 파일의 해시는 견주지 않는다(코드가 다른 두 실행은 늘 다르다. provenance에 양쪽 값을 따로 남긴다)
+FIXED_COMPARED = (
+    "settings",
+    "serverSeconds",
+    "readinessLoop",
+    "promptVersions",
+    "promptFiles",
+    "search",
+    "mappingFile",
+)
 
 
 def fixed_diff(new: object, base: object) -> list[dict]:
@@ -613,6 +623,10 @@ def main(argv: list[str] | None = None, *, database: Database | None = None) -> 
             "scope": {"new": run["scope"], "base": base["scope"]},
             # 두 실행의 고정 조건(스위치, 프롬프트 버전, 매핑 등)에서 다른 항목. 없으면 빈 목록이다
             "fixedDiff": fixed_diff(run["fixed"], base["fixed"]),
+            "provenance": {
+                side: {name: (fixed or {}).get(name) for name in ("commit", "script")}
+                for side, fixed in (("new", run["fixed"]), ("base", base["fixed"]))
+            },
             "unjudgedPairs": {"new": summary["미판정 쌍"], "base": other_side["summary"]["미판정 쌍"]},
             "P@3": sign_test(new_p3, base_p3),
             "P@3(영화 질문만, 참고)": sign_test(
