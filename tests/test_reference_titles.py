@@ -775,6 +775,58 @@ def test_that_condition_releases_the_announced_reference_and_searches(world):
     assert "reference_titles" not in fake.db_calls[0]
 
 
+# 아래 다섯은 위 다섯과 같은 상황을 변경 표시 경로(app/followup.py, FOLLOWUP_MARKS_ENABLED)로 확인한다
+
+
+def marks(**changes):
+    return {
+        "intent": "refine", "detail_intent": "same_again", "set": [], "release": [],
+        "semantic_query": "잔잔한 영화", "clarify_question": "", **changes,
+    }  # fmt: skip
+
+
+def released(field, quote):
+    return marks(detail_intent="release", release=[{"field": field, "value": [], "quote": quote}])
+
+
+@pytest.mark.usefixtures("followup_marks")
+def test_followup_marks_notice_made_while_on_is_handled_after_switching_off(world):
+    data = notice_only(world, marks(detail_intent="agree_unclear"), next_request(TV_RUNTIME), enabled=False)
+    assert data["messageCode"] == REFERENCE and data["interpretation"]["filters"] == REFERENCE_AND_TV
+
+
+@pytest.mark.usefixtures("followup_marks")
+def test_followup_marks_releasing_the_time_after_switching_off_leaves_the_reference_notice(world):
+    output = released("runtime_max", "시간 제한은 빼줘")
+    data = notice_only(world, output, next_request(TV_RUNTIME, "시간 제한은 빼줘"), enabled=False)
+    assert data["messageCode"] == REFERENCE and "runtimeMax" not in data["interpretation"]["filters"]
+    assert data["interpretation"]["filters"]["referenceTitles"] == ["인셉션"]
+
+
+@pytest.mark.usefixtures("followup_marks")
+def test_followup_marks_notice_made_while_off_is_handled_after_switching_on(world):
+    data = notice_only(world, marks(detail_intent="agree_unclear"), next_request(REFERENCE))
+    assert data["messageCode"] == TV_RUNTIME
+
+
+@pytest.mark.usefixtures("followup_marks")
+def test_followup_marks_reference_notice_made_while_off_is_searched_after_switching_on(world):
+    only_reference = {"referenceTitles": ["인셉션"], "media": "movie"}
+    fake, client = world([marks(detail_intent="agree_unclear"), search_picks()], db_result=found)
+    data = valid(post(client, next_request(REFERENCE, filters=only_reference)))
+    assert data["responseType"] == "RECOMMEND" and len(data["recommendations"]) == 3
+    assert fake.db_calls[0]["reference_titles"] == ["인셉션"]
+
+
+@pytest.mark.usefixtures("followup_marks")
+def test_followup_marks_that_condition_releases_the_announced_reference_and_searches(world):
+    only_reference = {"referenceTitles": ["인셉션"], "media": "movie"}
+    fake, client = world([released("@unspecified", "그 조건은 빼줘"), search_picks()], db_result=found)
+    data = valid(post(client, next_request(REFERENCE, "그 조건은 빼줘", only_reference)))
+    assert data["responseType"] == "RECOMMEND" and "referenceTitles" not in data["interpretation"]["filters"]
+    assert "reference_titles" not in fake.db_calls[0]
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_a_code_that_is_neither_is_rejected_whatever_the_switch(world, enabled):
     _, client = world([kept_everything()], enabled=enabled)

@@ -44,6 +44,11 @@ class Settings(BaseSettings):
     # 200자 초과) 지금처럼 미지원 조건 안내로 끝낸다. 켜는 순서: chat과 recommend가 두 안내 코드를 받도록 먼저
     # 배포 → 환경마다 DB 반영과 확인 → 이 스위치. 되돌릴 때는 이 스위치를 먼저 끈다.
     reference_title_search_enabled: bool = False
+    # 후속 요청(이전 해석이 추천·조건 변경인 CHAT 요청)의 해석을 "바뀐 것만 표시" 프롬프트(interp-change-v1)로
+    # 한다(이슈 #53, app/followup.py). 꺼 두고 병합한다. 꺼져 있으면 후속 요청도 지금 해석(interp-v3.2.1)이 맡는다.
+    # 첫 요청과 직전 변경이 적용되지 않은 요청(previousChangeNotApplied)은 이 스위치와 상관없이 지금 해석이다.
+    # 켜면 후속 요청의 해석 입력 토큰이 늘어난다(평가에서 약 2.7배). 되돌릴 때는 이 스위치만 끈다.
+    followup_marks_enabled: bool = False
     # 섞은 질의 벡터에서 기준 작품 쪽의 비중(검색 함수 v2 정의서 3.5절). 함수에는 기본값이 없어 항상 보낸다.
     reference_weight: float = Field(default=0.5, ge=0, le=1)
     # Gemini 호출 기록(단계·프롬프트 버전·모델·토큰·지연·시도·오류 코드)을 Langfuse에 보낸다(이슈 #61).

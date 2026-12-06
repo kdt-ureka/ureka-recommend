@@ -106,6 +106,7 @@ chat의 모의 content는 유지하고 추천 요청만 **실제 recommend 컨�
 | CONDITION_NOTICE_ENABLED | 기본 false. 실제 모드에서 미지원 조건 안내(`CONDITION_NOTICE`) 응답을 만들지 정합니다. 모든 인스턴스가 `previousConditionNoticeCode`를 받고 chat의 전송과 복원 시험을 확인한 뒤 켭니다(공통 스키마 5.1절). 꺼져 있으면 미지원 조건이 있는 추천은 기존처럼 503입니다 |
 | CONDITION_LIMIT_NOTICE_ENABLED | 기본 false(이슈 #56). `previousChangeNotApplied`가 없는 요청의 상한 초과를 `CONDITION_LIMIT_EXCEEDED` 안내로 끝낼지 정합니다. 꺼져 있으면 그런 요청은 지금처럼 값을 자르지 않고 검색 전 502입니다(5.1절 롤백 1단계). `previousChangeNotApplied`가 있는 요청은 이 스위치와 상관없이 항상 처리합니다(롤백 2단계). 모든 인스턴스가 새 필드를 받고 chat의 전송·복원 시험을 확인한 뒤 켭니다 |
 | REFERENCE_TITLE_SEARCH_ENABLED | 기본 false(이슈 #80). 기준 작품("○○ 같은")과 제목 제외("○○은 빼고")를 검색 함수에 넘깁니다. 꺼져 있거나, 그 환경의 검색 함수가 두 입력을 지원한다고 알려 오지 않았거나(백그라운드 점검이 기억한 지원 조건 목록), 기준 제목이 4개 이상이거나 200자를 넘는 제목이 있으면 지금처럼 미지원 조건 안내로 끝냅니다(제목을 자르거나 한 종류만 넘기지 않습니다). 켜는 순서: chat과 recommend가 두 안내 코드를 받도록 먼저 배포 → 환경마다 DB 반영과 확인 → 이 스위치. 되돌릴 때는 이 스위치를 먼저 끄고, 두 코드를 받는 버전은 유지합니다(공통 스키마 5.1절) |
+| FOLLOWUP_MARKS_ENABLED | 기본 false(이슈 #53). 후속 요청(이전 해석이 추천·조건 변경인 채팅 요청)의 해석을 "바뀐 것만 표시" 프롬프트(`interp-change-v1`)로 합니다. 모델은 이번 문장이 바꾼 조건만 표시하고 코드가 이전 조건에 적용합니다. 꺼져 있으면 후속 요청도 지금 해석(`interp-v3.2.1`)이 맡습니다. 첫 요청과 `previousChangeNotApplied`가 있는 요청은 이 스위치와 상관없이 지금 해석입니다. 켜면 후속 요청의 해석 입력 토큰이 늘어납니다(평가에서 약 2.7배). 되돌릴 때는 이 스위치만 끕니다 |
 | REFERENCE_WEIGHT | 기본 0.5. 섞은 질의 벡터에서 기준 작품 쪽의 비중(0~1). 검색 함수에 기본값이 없어 기준 제목과 항상 함께 보냅니다 |
 | MOCK_CONTENT_IDS | mock 추천 작품 ID 목록(JSON, 소문자 UUID). 기본 지어낸 값 3개 |
 | INTERNAL_SERVICE_TOKEN | 내부 요청 토큰. 미설정/불일치이면 검색 요청401 |

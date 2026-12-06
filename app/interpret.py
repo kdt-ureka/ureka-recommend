@@ -96,6 +96,13 @@ class Interpreted:
     # 이번 변경을 적용하지 않고 끝내는 안내(CONDITION_LIMIT_EXCEEDED·CONDITION_TARGET_UNSPECIFIED).
     # 이때 interpretation은 요청의 previousInterpretation 그대로다(5.1절)
     change_code: str | None = None
+    prompt_version: str = PROMPT_VERSION  # 이 해석에 쓴 프롬프트(응답의 promptVersions.interpret)
+    # 아래는 후속 요청의 변경 표시 경로(app/followup.py)만 채운다. 응답에는 싣지 않고 가산점 명시 판정 등에 쓴다.
+    detail_intent: str | None = None  # 모델이 표시한 세부 의도(코드가 표시에 맞춘 뒤 값)
+    changes: dict | None = None  # 이번 문장이 바꾼 것(released·added·changed·held)
+    mark_errors: list[str] | None = None  # 표시 오류로 변경을 보류한 사유
+    explicit: frozenset[str] | None = None  # 이번 문장이 말한 조건의 표시 필드 이름
+    outer_intent: str | None = None  # 이번 문장의 최종 intent(이전 해석을 그대로 돌려준 응답에서도 정확하다)
 
 
 def screen_text(selected: dict, labels: dict[str, dict[str, str]]) -> str:
@@ -1089,6 +1096,11 @@ def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict
 async def interpret(
     app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime
 ) -> Interpreted:
+    from app import followup  # 변경 표시 경로. 이 모듈이 interpret를 가져다 쓰므로 여기서 가져온다
+
+    if followup.applies(request, settings):
+        # 후속·일반, 후속·직전 미지원 안내: 모델은 바뀐 것만 표시하고 코드가 이전 조건에 적용한다
+        return await followup.interpret(app, settings, request, labels, deadline)
     raw, metrics = await generate_json(
         app,
         settings,

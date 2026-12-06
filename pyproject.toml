@@ -10,6 +10,7 @@ dependencies = [
   "pydantic-settings>=2.6,<3",
   "psycopg[binary]>=3.2,<4",
   "httpx>=0.27,<1",
+  "pyyaml>=6,<7",  # 후속 요청 프롬프트의 예시 원본(app/prompts/*.examples.yaml)
 ]
 
 [project.optional-dependencies]

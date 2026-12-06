@@ -1,0 +1,802 @@
+"""후속 요청의 변경 표시 경로: 모델은 이번 문장이 바꾼 것만 표시하고, 코드가 이전 조건에 적용한다(이슈 #53).
+
+스위치 `FOLLOWUP_MARKS_ENABLED`(기본 꺼짐)가 켜져 있을 때만 쓴다. 계약(공통 스키마 5.1절)과 응답 모양은
+그대로다. 어느 요청이 이 경로를 타는지는 모델이 아니라 스위치와 요청의 칸으로 정한다(`applies`).
+
+| 요청 | 경로 |
+|---|---|
+| 첫 요청, 이전 해석이 추천이 아닌 요청, 화면 장르 요청 | `interpret.py`의 지금 해석 그대로 |
+| 직전 변경이 적용되지 않은 요청(`previousChangeNotApplied`) | 지금 해석 그대로(5.1절 임시 동작) |
+| 후속·일반, 후속·직전 미지원 안내 | **여기** |
+
+이 모듈은 사용자 문장을 해석하지 않는다. 모델이 낸 표시(`set`·`release`·`detail_intent`)와 요청의 칸만 본다.
+문장은 한 군데에서만 쓴다: 모델이 해제마다 적은 근거 구절(`quote`)이 문장에 글자 그대로 있는지 대조한다
+(`quoted`). 없으면 그 해제만 버리고 이전 값을 지킨다. 말에 없는 조건을 모델이 스스로 푸는 일을 막는다.
+표시가 서로 어긋나면 이번 변경 전체를 보류하고 이전 조건을 지킨다(`revise.apply`).
+"""
+
+import copy
+import functools
+import json
+import re
+import unicodedata
+from datetime import datetime
+from pathlib import Path
+
+from fastapi import FastAPI
+
+from app import condition_notice, conditions, genres, prompt_examples, revise
+from app import interpret as base
+from app.config import Settings
+from app.errors import SearchError
+from app.genai import generate_json
+from app.schemas import Interpretation, RagRequest
+
+PROMPT_VERSION = "interp-change-v1"
+# 모델이 해제 대상으로 고를 수 있는 묶음 이름. 시간(`runtime`)은 뺀다: 실제 모델이 최대 시간만 풀어 달라는 말에 시간
+# 전체를 풀어 최소 시간이 함께 빠졌다. 최소·최대를 따로 고르게 하면 말한 경계만 풀린다(둘 다 풀려면 둘 다 적는다).
+# 코드 안에서는 묶음을 그대로 쓴다(직전 TV 시간 안내의 대상 없는 해제는 두 경계를 푼다)
+WIRE_GROUPS = tuple(name for name in revise.GROUPS if name != "runtime")
+# 프롬프트 파일에는 규칙만 있다. 예시는 원본(yaml)에서 요청 상황에 맞는 것만 골라 규칙 뒤에 붙인다
+PROMPT = (Path(__file__).parent / "prompts" / f"{PROMPT_VERSION}.txt").read_text(encoding="utf-8")
+RULES = PROMPT.replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
+EXAMPLES = prompt_examples.load(PROMPT_VERSION)
+
+# 값은 항상 문자열 배열이다(단일 값은 원소 하나). Gemini 응답 스키마가 공용체 값을 받지 못해서다.
+# 정수·불리언은 revise.parse_wire가 필드 종류에 따라 바꾼다.
+_STRINGS = {"type": "ARRAY", "items": {"type": "STRING"}}
+RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "intent": {"type": "STRING", "enum": list(base.INTENTS)},
+        "detail_intent": {"type": "STRING", "enum": list(revise.DETAIL_INTENTS)},
+        "set": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "field": {"type": "STRING", "enum": list(revise.ALL_FIELDS)},
+                    "op": {"type": "STRING", "enum": list(revise.OPS)},
+                    "value": _STRINGS,
+                },
+                "required": ["field", "op", "value"],
+            },
+        },
+        "release": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "field": {
+                        "type": "STRING",
+                        "enum": [*revise.ALL_FIELDS, *revise.RELEASE_ONLY_FIELDS, *WIRE_GROUPS, revise.WIRE_REF],
+                    },
+                    "value": _STRINGS,
+                    "quote": {"type": "STRING"},
+                },
+                "required": ["field", "value", "quote"],
+            },
+        },
+        "semantic_query": {"type": "STRING"},
+        "clarify_question": {"type": "STRING"},
+    },
+}
+RESPONSE_SCHEMA["required"] = list(RESPONSE_SCHEMA["properties"])
+
+RUNTIME_PAIRS = (("runtimeMin", "minRuntimeMinutes"), ("runtimeMax", "maxRuntimeMinutes"))
+# 응답 필터 이름(camelCase) → 표시 필드 이름(snake_case)
+CAMEL_TO_SNAKE = {
+    "media": "media",
+    "genresAny": "genres_any",
+    "genresAll": "genres_all",
+    "genresNone": "genres_none",
+    "kidsSafe": "kids_safe",
+    "ratingMax": "rating_max",
+    "countries": "country",
+    "languages": "lang",
+    "people": "people",
+    "referenceTitles": "reference_titles",
+    "excludeTitles": "exclude_titles",
+    "scopeNote": "scope_note",
+    **{camel: snake for snake, camel in base.CAMEL.items()},
+}
+NON_SEARCH_DETAILS = ("out_of_scope", "title_search", "clarify")
+KEEPS_PREVIOUS = ("same_again", "agree_unclear")  # 조건을 바꾸지 않는 세부 의도
+# 풀면 검색 문장에서도 지우는 표현: 작품·인물 이름과 장르 이름(변경 표시의 칸 이름)
+RELEASED_WORDS = ("referenceTitles", "excludeTitles", "people", "genres_any", "genres_all", "genres_none")
+REMAINING_WORDS = ("reference_titles", "exclude_titles", "people", "genres_any", "genres_all", "genres_none")
+GENRE_KEYS = (("genresAny", "genres_any"), ("genresAll", "genres_all"), ("genresNone", "genres_none"))
+SLOT_TO_SNAKE = {slot: snake for snake, slot in revise.SLOT.items()}
+SELECTED = "selected_genres"  # 화면에서 고른 장르(공개 조건 genreIds)를 푸는 표시 필드
+# 검색 문장(모델이 쓴 문장이나 이전 문장)에 남은 시간 **제한** 표현. 사용자 문장에는 쓰지 않는다.
+# 제한을 뜻하는 말이 붙은 것만 읽는다("75분 이내", "2시간짜리"). 말이 붙지 않은 시간("75분 뒤 문이 열리는")은 줄거리다.
+# 낱말의 일부("불안한 시간 여행"의 '한 시간', "175분"의 '75분', "3분기")도 시간 표현으로 읽지 않는다
+MAX_WORDS = r"이내|이하|미만|안쪽|넘지\s*않는|안에\s*끝나는"
+MIN_WORDS = r"이상|넘는"
+ANY_WORDS = r"안팎|내외|정도|짜리|분량|길이"
+_AMOUNT = (
+    r"(?:(?:(?<![\d.~\-])(?P<h>\d+)|(?<![가-힣])(?P<hw>한|두|세|네|다섯))\s*시간"
+    r"(?:\s*(?:(?P<half>반)|(?P<hm>\d+)\s*분))?"
+    r"|(?<![\d.~\-])(?P<m>\d+)\s*분)"
+)
+# "1~2시간", "60~120분 사이", "1시간에서 2시간 분량": 범위로 쓴 길이. 형태가 제한이므로 뒤따르는 말이 없어도 읽는다
+_RANGE = (
+    r"(?<![\d.])(?P<a>\d+)\s*(?P<au>시간|분)?\s*(?:~|∼|-|에서)\s*(?P<b>\d+)\s*(?P<bu>시간|분)(?!기)"
+    rf"(?:\s*(?:사이|{ANY_WORDS}))?"
+)
+# 범위를 먼저 읽는다. 지우지 않기로 한 범위("1시간에서 2시간짜리")의 일부를 낱개 표현으로 다시 읽지 않기 위해서다
+RUNTIME_EXPRESSION = re.compile(
+    rf"(?:(?P<range>{_RANGE})|{_AMOUNT}\s*(?:(?P<max>{MAX_WORDS})|(?P<min>{MIN_WORDS})|(?P<any>{ANY_WORDS})))"
+    rf"(?:으로|[{base.PARTICLES}]*)"
+)
+HOUR_WORDS = {"한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5}
+
+
+def applies(request: RagRequest, settings: Settings) -> bool:
+    """이 요청을 변경 표시 경로(후속·일반, 후속·직전 미지원 안내)로 해석하는가. 스위치와 요청의 칸만 본다."""
+    previous = request.previousInterpretation
+    return (
+        settings.followup_marks_enabled
+        and request.requestKind == "CHAT"
+        and previous is not None
+        and previous.intent in ("recommend", "refine")
+        and not request.previousChangeNotApplied
+    )
+
+
+def user_input(request: RagRequest, labels: dict[str, dict[str, str]]) -> str:
+    selected = {
+        **request.conditions.model_dump(exclude_unset=True),
+        **request.finalOverrides.model_dump(exclude_unset=True),
+    }
+    lines = [f"<사용자 요청>{request.query}</사용자 요청>"]
+    screen = base.screen_text(selected, labels)
+    if screen:
+        lines.append(f"<선택 조건>{screen}</선택 조건>")
+    assert request.previousInterpretation is not None  # applies가 확인한다
+    lines.append(f"<이전 조건>{previous_text(request.previousInterpretation)}</이전 조건>")
+    carried = carried_genre_names(request, labels)
+    if carried:
+        # 이전 공개 조건에만 있는 장르는 <이전 조건>의 필터에도 <선택 조건>에도 없다. 보여 주지 않으면 모델이
+        # "없는 것은 풀지 않는다"는 규칙에 따라 그 장르의 해제를 표시하지 못한다
+        lines.append(f"<이전 선택 조건>장르: {', '.join(carried)}</이전 선택 조건>")
+    lines.append(f"<직전 안내>{request.previousConditionNoticeCode or '없음'}</직전 안내>")
+    return "\n".join(lines)
+
+
+def situations(request: RagRequest, labels: dict[str, dict[str, str]]) -> frozenset[str]:
+    """예시를 고르는 데 쓰는 요청 상황. 요청의 칸만 보고 사용자 문장은 보지 않는다."""
+    found = set()
+    if request.previousConditionNoticeCode:
+        found.add("notice")
+    if shown_genres(request, labels):
+        found.add("selected")
+    return frozenset(found)
+
+
+def shown_genres(request: RagRequest, labels: dict[str, dict[str, str]]) -> list[str]:
+    """모델 입력(<선택 조건> · <이전 선택 조건>)에 실제로 보이는 화면 장르의 이름.
+
+    `user_input`과 같은 값으로 정한다: 이번 화면 선택에 최종 수정을 덮은 값이 먼저이고, 둘 다 장르를 말하지
+    않았을 때만 이전 공개 조건의 장르가 보인다. 예시는 모델이 보는 입력에 맞춰 고른다.
+    """
+    chosen = {
+        **request.conditions.model_dump(exclude_unset=True),
+        **request.finalOverrides.model_dump(exclude_unset=True),
+    }
+    names = [labels.get("genres", {}).get(genre_id) for genre_id in chosen.get("genreIds") or []]
+    return [name for name in names if name] or carried_genre_names(request, labels)
+
+
+@functools.cache
+def system(found: frozenset[str] = frozenset(prompt_examples.SITUATIONS)) -> str:
+    """모델에 보내는 지시문: 규칙 + 이 상황의 예시. 상황을 주지 않으면 예시를 모두 붙인 글이다."""
+    return RULES + "\n" + prompt_examples.render(prompt_examples.pick(EXAMPLES, found))
+
+
+def carried_genre_names(request: RagRequest, labels: dict[str, dict[str, str]]) -> list[str]:
+    """이전 공개 조건의 장르 가운데 이번 요청에서도 효력이 있는 것의 이름.
+
+    이번 요청이 화면에서 장르를 다시 고르거나 최종 수정으로 정하면 그 값이 이전 값을 덮으므로(계약의 우선순위)
+    보여 주지 않는다.
+    """
+    previous = request.previousInterpretation
+    assert previous is not None
+    chosen = {
+        **request.conditions.model_dump(exclude_unset=True),
+        **request.finalOverrides.model_dump(exclude_unset=True),
+    }
+    if "genreIds" in chosen:
+        return []
+    ids = previous.effectiveConditions.model_dump(exclude_unset=True).get("genreIds") or []
+    names = [labels.get("genres", {}).get(genre_id) for genre_id in ids]
+    return list(dict.fromkeys(name for name in names if name))
+
+
+def previous_runtime(previous: Interpretation) -> dict:
+    """이전 요청에서 효력이 있던 시간 경계(표시 필드 이름 → 분). 공개 조건의 값이 먼저고, 없으면 필터의 값이다.
+
+    모델 입력(`<이전 조건>`), 표시의 대상 판정(`lower_view`), 층 병합(`combine`)이 모두 이 값을 읽는다. 셋이 다른
+    값을 읽으면 모델이 본 값을 풀라고 한 표시가 "없는 대상"으로 버려진다.
+    """
+    filters = previous.filters.model_dump(exclude_unset=True)
+    effective = previous.effectiveConditions.model_dump(exclude_unset=True)
+    out = {}
+    for (camel, public), snake in zip(RUNTIME_PAIRS, revise.RUNTIME_FIELDS, strict=True):
+        value = effective.get(public) if effective.get(public) is not None else filters.get(camel)
+        if value is not None:
+            out[snake] = value
+    return out
+
+
+def previous_text(previous: Interpretation) -> str:
+    """`<이전 조건>` 입력. 지금 해석과 같은 형식이고, 시간 경계만 효력이 있던 값(`previous_runtime`)으로 맞춘다."""
+    state = json.loads(base.previous_text(previous))
+    runtime = previous_runtime(previous)
+    for snake in revise.RUNTIME_FIELDS:
+        state["filters"][snake] = runtime.get(snake)
+    return json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+
+
+def selected_ids(request: RagRequest) -> list[int]:
+    """이번 문장이 풀 수 있는 '화면에서 고른 장르': 이번 화면 선택이 있으면 그것, 없으면 이전 공개 조건의 장르."""
+    previous = request.previousInterpretation
+    assert previous is not None
+    screen = request.conditions.model_dump(exclude_unset=True)
+    lower = previous.effectiveConditions.model_dump(exclude_unset=True)
+    return list(dict.fromkeys(screen["genreIds"] if "genreIds" in screen else lower.get("genreIds") or []))
+
+
+def selected_names(request: RagRequest, labels: dict) -> list[str]:
+    names = [labels.get("genres", {}).get(genre_id) for genre_id in selected_ids(request)]
+    return list(dict.fromkeys(name for name in names if name))
+
+
+def previous_flat(previous: Interpretation) -> dict:
+    """이전 해석을 표시 필드 이름의 평탄 조건(장르는 이름)으로. `<이전 조건>` 입력과 같은 변환을 쓴다."""
+    state = json.loads(previous_text(previous))
+    flat = dict(state["filters"])
+    for key in ("reference_titles", "exclude_titles", "people"):
+        flat[key] = state.get(key, [])
+    flat["scope_note"] = state.get("scope_note", "")
+    return revise.flatten_previous(flat)
+
+
+def _letters(text: str) -> str:
+    """대조용 글자열: 유니코드 정규화, 소문자, 공백·문장 부호 제거. 뜻은 보지 않는다."""
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(ch for ch in text if ch.isalnum())
+
+
+QUOTE_MIN = 2  # 한 글자("만", "도")는 어느 문장에나 있어 근거가 되지 못한다
+
+
+def quoted(marks: revise.Marks, query: str) -> revise.Marks:
+    """근거 구절이 사용자 문장에 없는 해제를 버린다. 구절이 있는지만 보고 뜻은 판단하지 않는다.
+
+    모델이 문장에 없는 조건을 스스로 푸는 일이 있다(장르와 연대만 바꾸자는 말에 국가 해제를 표시). 버린 해제의
+    조건은 이전 값이 그대로 남는다. 같은 문장의 다른 표시(set, 근거가 있는 해제)는 그대로 적용한다. 근거를 받지
+    않는 형식(`quote`가 None)은 대조하지 않는다.
+
+    새로 시작(new·restart)에 지시어 해제가 함께 온 표시는 근거와 무관하게 그대로 둔다. 뜻이 하나로 정해지지 않는
+    표시라 `revise.check_marks`가 보류해야 하는데, 지시어를 여기서 버리면 어긋남이 사라져 이전 조건과 안내를 버리는
+    재시작이 적용된다.
+    """
+    sentence = _letters(query)
+    fresh = marks.detail_intent in ("new", "restart")
+    kept = []
+    for release in marks.releases:
+        if release.quote is not None and not (fresh and release.field is None):
+            quote = _letters(release.quote)
+            if len(quote) < QUOTE_MIN or quote not in sentence:
+                continue
+        kept.append(release)
+    if len(kept) == len(marks.releases):
+        return marks
+    checked = copy.copy(marks)
+    checked.releases = kept
+    return checked
+
+
+def settle(marks: revise.Marks) -> revise.Marks:
+    """세부 의도 이름과 표시가 어긋났지만 표시의 뜻이 하나로 정해지는 경우, 이름을 표시에 맞춘다.
+
+    조건을 바꾸는 것은 `set`·`release`이고 세부 의도는 그 요약이다. 요약만 틀린 표시를 통째로 보류하면 분명한
+    변경이 적용되지 않는다(옛 평가의 "풀고 다시 추천해 줘": 해제 표시가 있는데 이름이 '같은 조건 다시'라 보류).
+    뜻이 하나로 정해지지 않는 어긋남(새 추천인데 해제가 있음, 동의인데 새 조건만 있음 등)은 건드리지 않고
+    `revise.check_marks`가 보류한다.
+    """
+    detail = marks.detail_intent
+    if detail == "same_again" and marks.releases:
+        detail = "release"  # 조건을 풀면서 다시 보여 달라는 말
+    elif detail == "release" and not marks.releases and marks.sets:
+        detail = "change"  # 푸는 표시 없이 새 값만 있다
+    elif detail == "change" and not marks.sets and marks.releases:
+        detail = "release"
+    elif detail == "change" and not marks.sets and not marks.releases and not marks.semantic_query:
+        detail = "same_again"  # 바꾼 것이 없다
+    if detail == marks.detail_intent:
+        return marks
+    settled = copy.copy(marks)
+    settled.detail_intent = detail
+    if marks.intent in ("recommend", "refine"):
+        settled.intent = revise.OUTER[detail][0]
+    return settled
+
+
+def _raw_from_flat(flat: dict, intent: str, semantic: str, question: str) -> dict:
+    """평탄 조건을 `interpret.clean`이 받는 형식으로(값의 정리·허용 목록 검사는 `clean`이 한다)."""
+    filters = {
+        "media": flat.get("media") or "",
+        **{name: list(flat.get(name) or []) for name in ("genres_any", "genres_all", "genres_none", "country", "lang")},
+        **{name: flat.get(name) for name in base.INT_FIELDS},
+        "kids_safe": flat.get("kids_safe") is True,
+        "rating_max": flat.get("rating_max"),
+    }
+    return {
+        "intent": intent,
+        "filters": filters,
+        "semantic_query": semantic,
+        "reference_titles": list(flat.get("reference_titles") or []),
+        "exclude_titles": list(flat.get("exclude_titles") or []),
+        "people": list(flat.get("people") or []),
+        "clarify_question": question,
+        "scope_note": flat.get("scope_note") or "",
+    }
+
+
+def lower_view(request: RagRequest, previous: Interpretation, labels: dict, screen_runtime: bool = True) -> dict:
+    """이번 문장이 바꾸기 전에 효력이 있는 조건(표시 필드 이름). 표시의 대상과 값의 변화를 이 보기로 판정한다.
+
+    - 시간 경계: 이번 화면에서 골랐으면 그 값, 아니면 이전 요청에서 효력이 있던 값(`previous_runtime`). 현재 문장은
+      화면 선택보다 우선하므로(계약의 우선순위) "시간 조건은 풀어 줘"는 화면에서 고른 시간도 푼다. 값을 집어 푸는
+      표시("90분 제한은 풀어 줘")는 지금 효력이 있는 값일 때만 대상이 있다.
+    - 화면에서 고른 장르(`selected_genres`): 이번 화면 선택이 있으면 그것, 없으면 이전 공개 조건의 장르.
+
+    `screen_runtime=False`는 화면의 시간을 얹지 않은 이전 조건만의 보기다(`apply_marks`가 재명시 판정에 쓴다).
+    """
+    view = previous_flat(previous)
+    screen = request.conditions.model_dump(exclude_unset=True)
+    for (_, public), snake in zip(RUNTIME_PAIRS, revise.RUNTIME_FIELDS, strict=True):
+        if screen_runtime and screen.get(public) is not None:
+            view[snake] = screen[public]
+    selected = selected_names(request, labels)
+    if selected:
+        view[SELECTED] = selected
+    return view
+
+
+def apply_marks(request: RagRequest, marks: revise.Marks, labels: dict) -> tuple[revise.Marks, revise.Revised]:
+    """표시를 지금 효력이 있는 조건에 적용한다.
+
+    '같은 조건 다시'(same_again)는 이전 조건을 기준으로 한 말이다. 이전 값(75분)을 다시 말했는데 이번 화면에서 다른
+    값(90분)을 골랐으면, 효력 있는 값과 달라 "같은 조건이라면서 값을 바꾼 표시"로 보류된다. 이전 조건만 놓고 보면
+    바뀐 것이 없는 재명시일 때는 뜻이 하나다(문장의 값이 화면 값을 이긴다). 세부 의도를 값 변경(change)으로 읽는다.
+    """
+    previous = request.previousInterpretation
+    assert previous is not None
+    code = request.previousConditionNoticeCode
+    revised = revise.apply(lower_view(request, previous, labels), marks, notice_code=code)
+    if revised.mark_errors and marks.detail_intent == "same_again":
+        alone = revise.apply(lower_view(request, previous, labels, screen_runtime=False), marks, notice_code=code)
+        if not alone.mark_errors and alone.outcome == "no_change":
+            marks = copy.copy(marks)
+            marks.detail_intent = "change"
+            revised = revise.apply(lower_view(request, previous, labels), marks, notice_code=code)
+    return marks, revised
+
+
+def touched_fields(revised: revise.Revised) -> set[str]:
+    """이번 문장이 실제로 바꾼 표시 필드 이름(풀었거나 더했거나 값을 바꾼 것)."""
+    names = {name for part in ("released", "added", "changed") for name in revised.changes.get(part, {})}
+    return {SLOT_TO_SNAKE.get(name, name) for name in names}
+
+
+def whole_releases(marks: revise.Marks) -> set[str]:
+    """값을 고르지 않고 필드나 묶음을 통째로 풀라고 표시한 필드 이름."""
+    return {
+        name for r in marks.releases if r.field and r.value is None for name in revise.GROUPS.get(r.field, (r.field,))
+    }
+
+
+def selected_release(marks: revise.Marks, released: dict) -> tuple[set[str], bool]:
+    """(화면에서 고른 장르 가운데 풀 이름, 통째로 푸는가).
+
+    문장으로 정한 장르 필터와 화면에서 고른 장르에 같은 이름이 있을 수 있으므로, 표시가 가리킨 쪽만 푼다.
+    - `selected_genres` 해제: 화면에서 고른 장르에서 실제로 풀린 이름(`released`).
+    - 장르 조건 전체(`genres`) 해제: 화면에서 고른 장르도 통째로.
+    - 장르 필터(`genres_any`·`genres_all`·`genres_none`)의 해제는 화면에서 고른 장르와 무관하다. 지목한 필터에
+      그 이름이 없으면 없는 대상이고, 같은 이름이 화면에서 고른 장르에 있어도 건드리지 않는다.
+    """
+    # 새로 시작에서는 `genres` 해제가 버려질 이전 문장의 장르를 가리킨다(실제 모델의 표시). 화면 장르는 두고,
+    # 화면 장르를 풀려면 `selected_genres`를 쓴다
+    whole = marks.detail_intent not in ("new", "restart") and any(
+        r.field == "genres" and r.value is None for r in marks.releases
+    )
+    return set(released.get(SELECTED, [])), whole
+
+
+def excluded_names(marks: revise.Marks, revised: revise.Revised) -> set[str]:
+    """이번 문장이 결과에서 빼라고 새로 정했고 표시를 적용한 뒤에도 제외로 남은 장르 이름.
+
+    한 응답이 제외에 더한 값을 뒤이은 표시가 다시 바꾸면 그 값은 최종 제외가 아니다. 이전부터 제외였던 이름을
+    다시 적은 것도 이번 문장의 제외가 아니다(적지 않은 것과 결과가 같다). 화면에서 고른 같은 장르를 밀어내는 것은
+    새로 정한 제외뿐이고, 이전 제외와 겹치는 화면 장르를 풀려면 `selected_genres` 해제를 쓴다.
+    """
+    return set(revised.excluded)
+
+
+def _unnamed_ids(ids: list[int]) -> list[int]:
+    """공통 장르 이름으로 되돌릴 수 없는 장르 번호(이름으로 다시 만들면 사라지는 값)."""
+    names = base.genre_names(ids)
+    known = {*genres.any_ids(names), *genres.all_ids(names, tv=False), *genres.all_ids(names, tv=True)}
+    return [genre_id for genre_id in ids if genre_id not in known]
+
+
+def carry_filters(previous_filters: dict, cleaned: dict, revised: revise.Revised, marks: revise.Marks) -> dict:
+    """이전 필터에 이번 변경만 반영한 필터(시간 경계 제외, 시간은 `combine`이 층으로 정한다).
+
+    이번 문장이 표시하지 않은 필드는 이전 값을 **그대로** 이어받는다. 이름으로 바꿨다가 되돌리면 사라지는 값
+    (0, 이름 없는 장르 번호, 값 정리가 버리는 값)이 표시 없이 빠지지 않게 하기 위해서다.
+
+    표시한 필드는 두 단계로 정한다. ① 이전 값 가운데 무엇을 버릴지: 통째로 풀었거나 값을 통째로 바꾸면(replace)
+    전부, 아니면 이름을 집어 푼 것만. ② 그 위에 적용 결과(`cleaned`: 해제 뒤 set까지 반영된 값)를 얹는다. 이전 값이
+    이름 없는 장르 번호라 변경 기록에 "바꿈"으로 잡히지 않아도, replace 표시가 있으면 전부 버린다.
+    장르는 번호가 작품 종류에 따라 달라지므로('모두 포함'), 작품 종류가 바뀌면 표시하지 않았어도 다시 만든다.
+    """
+    freed = whole_releases(marks)
+    # set은 값 검사를 통과한 것만 본다(`revised.explicit`·`revised.replaced`). 무효로 판정된 set이 이전 값을 지우면
+    # 변경 기록 없이 조건이 사라진다
+    replaced = revised.replaced
+    marked = touched_fields(revised) | freed | revised.explicit | replaced
+    runtime = {camel for camel, _ in RUNTIME_PAIRS}
+    media_changed = cleaned.get("media") != previous_filters.get("media")
+    genre_snake = dict(GENRE_KEYS)
+    out: dict = {}
+    for camel in dict.fromkeys([*previous_filters, *cleaned]):
+        if camel in runtime:
+            continue
+        snake = CAMEL_TO_SNAKE.get(camel, camel)
+        if camel in genre_snake and (snake in marked or (media_changed and camel == "genresAll")):
+            drop_all = snake in freed or snake in replaced
+            kept = [] if drop_all else _unnamed_ids(previous_filters.get(camel) or [])
+            value = sorted({*(cleaned.get(camel) or []), *kept})
+        elif snake in marked:
+            value = cleaned.get(camel)
+        else:
+            value = previous_filters.get(camel)
+        before = previous_filters.get(camel)
+        if isinstance(value, list) and isinstance(before, list) and sorted(value) == sorted(before):
+            value = before  # 원소가 같으면 이전 값 그대로다(순서만 다른 것은 바뀐 것이 아니다)
+        if value not in (None, [], ""):
+            out[camel] = value
+    return out
+
+
+def combine(
+    request: RagRequest,
+    filters: dict,
+    cleaned: dict,
+    revised: revise.Revised,
+    marks: revise.Marks | None,
+    restart: bool,
+    labels: dict,
+) -> tuple[dict, dict, dict, list[dict]]:
+    """(filters, effectiveConditions, conditionSources, ignoredConditions)
+
+    `marks`가 None이면 이번 변경을 보류한 요청이다: 현재 문장 층이 비고, 값과 출처에 표시가 하나도 적용되지 않는다.
+    화면 선택과 최종 수정은 보류와 무관하게 계약 순서대로 합친다.
+
+    우선순위는 계약대로다: finalOverrides > 현재 문장 > 화면 선택 > 이전 해석. 층을 그대로 쌓는다.
+
+    - 이전 해석: 이전 공개 조건. 시간 경계가 이전 filters에만 있으면 그것도 이 층이다. 새로 시작하는 요청은 지금
+      해석과 같이 이전의 시간 경계만 버린다(화면에서 골라 둔 장르·시청 제외 같은 공개 조건은 이어간다).
+    - 화면 선택 → 현재 문장(이번 문장이 정하거나 푼 시간 경계, 풀라고 한 장르) → 최종 수정.
+
+    시간 경계가 뒤집히면 `conditions.merge`가 낮은 우선순위의 반대쪽 경계를 버린다. 최종 러닝타임은 filters에도
+    같은 값으로 맞춘다. series·variety는 러닝타임을 없앤다.
+    """
+    previous = request.previousInterpretation
+    assert previous is not None
+    explicit = frozenset() if marks is None else frozenset(revised.explicit)
+    released = {} if marks is None else revised.changes.get("released", {})
+    previous_filters = previous.filters.model_dump(exclude_unset=True)
+    lower = previous.effectiveConditions.model_dump(exclude_unset=True)
+    for camel, public in RUNTIME_PAIRS:
+        if restart:
+            lower.pop(public, None)
+        elif public not in lower and previous_filters.get(camel) is not None:
+            lower[public] = previous_filters[camel]  # filters에만 있던 시간 경계(previous_runtime과 같다)
+    screen = request.conditions.model_dump(exclude_unset=True)
+    final = request.finalOverrides.model_dump(exclude_unset=True)
+    text: dict = {}
+    # 표시가 실제로 푼 경계만 해제로 본다. 다른 안내를 가리킨 지시어나 값이 맞지 않는 해제는 여기에 없다
+    freed = set() if marks is None else revised.freed
+    for (camel, public), snake in zip(RUNTIME_PAIRS, revise.RUNTIME_FIELDS, strict=True):
+        said = snake in explicit and cleaned.get(camel) is not None
+        if said and cleaned[camel] != screen.get(public):
+            text[public] = cleaned[camel]  # 이번 문장이 정한 시간 경계
+        elif snake in released and not said and snake in freed:
+            text[public] = []  # 이번 문장이 풀라고 한 시간 경계: 이전·화면 값을 모두 없앤다
+        # 풀라는 표시 없이 `released`에만 있는 경계는 이번 문장의 반대쪽 값과 뒤집혀 밀린 것이다. 여기서 지우지 않는다.
+        # 최종 수정이 그 반대쪽 값을 바꾸면 뒤집힘이 없어지므로, 승자를 고른 뒤에도 뒤집힐 때만 병합이 버린다
+        # 표시한 값이 화면에서 고른 값과 같으면 화면 선택으로 둔다(모델이 화면 값을 옮겨 쓴 경우. 값은 같다)
+    names, whole = (set(), False) if marks is None else selected_release(marks, released)
+    if marks is not None:
+        # 이번 문장이 결과에서 빼라고 한 장르는 화면에서 고른 같은 장르를 이긴다(현재 문장 > 화면 선택 > 이전 해석).
+        # 두면 검색에 그 장르의 "필수"와 "제외"가 함께 남아 결과가 없다. 새로 시작하는 요청에도 같다
+        names = names | excluded_names(marks, revised)
+    if names or whole:
+        # 우선순위의 승자(화면 선택이 있으면 그것, 없으면 이전 해석)에만 적용한다. 둘을 합치면 화면이 덮은 이전
+        # 장르가 되살아난다. 최종 수정이 같은 장르를 확정하면 그 값이 다시 이긴다(아래 병합 순서)
+        have = selected_ids(request)
+        keep = [] if whole else [i for i in have if labels.get("genres", {}).get(i) not in names]
+        if len(keep) != len(have):
+            text["genreIds"] = keep
+    layers = [lower, screen, text, final]
+    # 시간 경계는 경계마다 가장 높은 층의 값(또는 해제)만 남긴 뒤 합친다. 층을 차례로 쌓기만 하면, 화면의 최대가
+    # 이전 최소와 뒤집혀 이전 최소를 지운 다음 문장이나 최종 수정이 그 화면 값을 걷어내도 이전 최소가 돌아오지 않는다.
+    # 승자끼리 여전히 뒤집힐 때만 `conditions.merge`가 낮은 우선순위의 경계를 버린다
+    for _, public in RUNTIME_PAIRS:
+        top = max((index for index, layer in enumerate(layers) if public in layer), default=None)
+        if top is not None:
+            layers = [
+                {key: value for key, value in layer.items() if key != public or index == top}
+                for index, layer in enumerate(layers)
+            ]
+    names_of = ("PREVIOUS_INTERPRETATION", "SCREEN_SELECTION", "CURRENT_TEXT", "FINAL_OVERRIDE")
+    effective, sources = conditions.merge(list(zip(layers, names_of, strict=True)))
+    for key, value in filters.items():
+        snake = CAMEL_TO_SNAKE.get(key, key)
+        inherited = not restart and snake not in explicit and previous_filters.get(key) == value
+        sources[f"filters.{key}"] = "PREVIOUS_INTERPRETATION" if inherited else "CURRENT_TEXT"
+    # 이전 해석이나 이번 문장에서 온 시간 경계(화면·최종 수정에서만 온 값과 구분한다)
+    from_talk = {camel for camel, public in RUNTIME_PAIRS if public in lower or text.get(public) not in (None, [])}
+    for camel, public in RUNTIME_PAIRS:
+        if public in effective:
+            filters[camel] = effective[public]
+            sources[f"filters.{camel}"] = sources[f"effectiveConditions.{public}"]
+    ignored: list[dict] = []
+    if filters.get("media") in base.TV_MEDIA:
+        chosen = {**screen, **final}
+        for camel, public in RUNTIME_PAIRS:
+            if camel in filters:
+                filters.pop(camel, None)
+                sources.pop(f"filters.{camel}", None)
+                if camel in from_talk:  # 화면·최종 수정에서만 온 값은 effectiveConditions 기록만 남긴다
+                    ignored.append({"field": f"filters.{camel}", "reason": "TV_RUNTIME_UNAVAILABLE"})
+            if public in effective or public in chosen:
+                effective.pop(public, None)
+                sources.pop(f"effectiveConditions.{public}", None)
+                ignored.append({"field": f"effectiveConditions.{public}", "reason": "TV_RUNTIME_UNAVAILABLE"})
+    return filters, effective, sources, ignored
+
+
+def _minutes(match: re.Match) -> int:
+    """시간 표현 하나가 뜻하는 분."""
+    if match["m"] is not None:
+        return int(match["m"])
+    hours = int(match["h"]) if match["h"] is not None else HOUR_WORDS[match["hw"]]
+    return hours * 60 + (30 if match["half"] else 0) + int(match["hm"] or 0)
+
+
+def strip_runtime(semantic: str, gone_min: set[int], gone_max: set[int], left: set[int]) -> str:
+    """검색 문장에서 없어진 시간 경계의 제한 표현만 지운다.
+
+    - "75분 이내"처럼 방향이 있는 말은 같은 방향의 없어진 값일 때만 지운다(최대 75분을 풀었으면 "75분 이내").
+    - "2시간짜리"처럼 방향이 없는 말은 어느 쪽이든 없어진 값이고, 남은 경계(`left`)에 같은 값이 없을 때 지운다.
+    - "1~2시간"처럼 범위로 쓴 길이는 양쪽 값이 모두 없어졌을 때 지운다.
+    제한을 뜻하는 말이 없는 시간("75분 뒤 문이 열리는")과 다른 값의 표현은 그대로 둔다.
+    """
+
+    def drop(match: re.Match) -> str:
+        if match["range"]:
+            unit = {"시간": 60, "분": 1}
+            low = int(match["a"]) * unit[match["au"] or match["bu"]]
+            high = int(match["b"]) * unit[match["bu"]]
+            return " " if low in gone_min and high in gone_max else match.group(0)
+        value = _minutes(match)
+        if match["max"]:
+            gone = value in gone_max
+        elif match["min"]:
+            gone = value in gone_min
+        else:
+            gone = value in (gone_min | gone_max) and value not in left
+        return " " if gone else match.group(0)
+
+    return " ".join(RUNTIME_EXPRESSION.sub(drop, semantic).split())
+
+
+def gone_expressions(
+    request: RagRequest, marks: revise.Marks, revised: revise.Revised, effective: dict, labels: dict
+) -> tuple[list[str], list[str], dict]:
+    """(문장에서 지울 이름, 남아 있어 지우면 안 되는 이름, 없어진 시간 값). 최종 병합 **뒤**의 조건으로 정한다.
+
+    이번 문장이 풀거나 바꾼 값 가운데 최종 조건에 실제로 남지 않은 것만 지운다(계약 5.1절 "같은 표현만").
+    - 이름: 필터에서 푼 작품·인물·장르 이름과, 화면에서 고른 장르에서 풀려 최종 공개 장르에 없는 이름. 다른 조건이나
+      최종 공개 장르(최종 수정이 다시 정한 장르 포함)에 남은 이름은 지우지 않는다.
+    - 시간: 이번 문장이 풀거나 바꾼 경계에서, 바꾸기 전에 있던 값(이전 필터·이전 공개 조건·이번 화면 선택) 가운데
+      최종 조건의 그 경계에 남지 않은 값. 경계별로 따로 모은다.
+    """
+    previous = request.previousInterpretation
+    assert previous is not None
+    released = revised.changes.get("released", {})
+    genre_labels = labels.get("genres", {})
+    final_genres = [genre_labels.get(genre_id) for genre_id in effective.get("genreIds") or []]
+    remaining = [name for key in REMAINING_WORDS for name in revised.conditions.get(key, [])]
+    remaining += [name for name in final_genres if name]
+    selected = selected_names(request, labels)
+    wanted, whole = selected_release(marks, released)
+    names = [name for key in RELEASED_WORDS for name in released.get(key, [])]
+    names += [name for name in selected if whole or name in wanted]
+    names = [name for name in dict.fromkeys(names) if name not in remaining]
+
+    screen = request.conditions.model_dump(exclude_unset=True)
+    filters = previous.filters.model_dump(exclude_unset=True)
+    lower = previous.effectiveConditions.model_dump(exclude_unset=True)
+    gone = {"min": set(), "max": set(), "left": {effective.get(public) for _, public in RUNTIME_PAIRS} - {None}}
+    for (camel, public), snake, side in zip(RUNTIME_PAIRS, revise.RUNTIME_FIELDS, ("min", "max"), strict=True):
+        if snake not in released and snake not in revised.explicit:
+            continue  # 이번 문장이 건드리지 않은 경계
+        before = {filters.get(camel), lower.get(public), screen.get(public)} - {None}
+        gone[side] = before - {effective.get(public)}
+    return names, remaining, gone
+
+
+def _semantic(
+    said: str,
+    revised: revise.Revised,
+    previous: Interpretation,
+    restart: bool,
+    intent: str,
+    gone: tuple[list[str], list[str], dict],
+) -> str:
+    """이 요청 뒤에 유지할 검색 문장. 모델이 쓴 문장(`said`)을 쓰되, 아래는 코드가 정한다.
+
+    - 푼 조건의 표현은 문장에서도 지운다(`gone_expressions`가 정한 이름·시간 값, 회차 표현).
+    - 모델이 비웠으면 이전 문장을 같은 방식으로 정리해 쓴다(이전 문장의 나머지는 유지한다). 새로 시작은 제외.
+    - 그래도 비어 있으면 검색하는 요청만 기본 문장을 쓴다(되묻기·서비스 밖은 비워 둔다).
+    """
+    names, remaining, runtime = gone
+
+    def tidy(sentence: str) -> str:
+        if names:
+            sentence = base.strip_titles(sentence, names, remaining)
+        if "scopeNote" in revised.changes.get("released", {}):
+            sentence = base.strip_episode(sentence)
+        if runtime["min"] or runtime["max"]:
+            sentence = strip_runtime(sentence, runtime["min"], runtime["max"], runtime["left"])
+        return sentence
+
+    semantic = tidy(said)
+    if not semantic and not restart:
+        semantic = tidy(previous.semanticQuery)
+    if not semantic and intent in ("recommend", "refine"):
+        semantic = base.DEFAULT_SEMANTIC
+    return semantic
+
+
+def interpreted(request: RagRequest, raw: dict, metrics: dict | None, track: dict, labels: dict) -> base.Interpreted:
+    previous = request.previousInterpretation
+    assert previous is not None
+    # 형식 오류는 여기서 먼저 502. 근거 없는 해제를 버린 뒤 세부 의도 이름을 남은 표시에 맞춘다
+    marks, revised = apply_marks(request, settle(quoted(revise.parse_wire(raw), request.query)), labels)
+    held = bool(revised.mark_errors)  # 표시 오류: 이번 변경 전체를 보류한다(조건·출처·검색 문장·명시 판정 모두)
+    # 조건을 바꾸지 않는 요청(같은 조건 다시·동의, 같은 값을 다시 말한 것 포함): 이전 필터와 문장을 그대로 둔다.
+    # 같은 이름을 replace로 다시 말했다고 이름 없는 이전 값이 사라지면 안 된다
+    unchanged = held or (marks.detail_intent in KEEPS_PREVIOUS and revised.outcome == "no_change")
+    intent = marks.intent
+    if marks.detail_intent in NON_SEARCH_DETAILS and intent not in revise.OUTER[marks.detail_intent]:
+        # 검색하지 않는 세부 의도(서비스 밖·작품 찾기·되묻기)인데 intent가 어긋나면 검색하지 않는 쪽을 따른다.
+        # 모델의 intent를 따라가면 표시 오류가 검색으로 이어진다
+        intent = revise.OUTER[marks.detail_intent][0]
+    elif held and intent in ("recommend", "refine"):
+        intent = "refine"  # 보류한 요청은 이전 조건을 그대로 이어가는 요청이다(새로 시작이라는 표시도 보류된다)
+    restart = marks.detail_intent in ("new", "restart") and not held
+    if marks.detail_intent == "agree_unclear" and revised.outcome == "no_change":
+        # 문맥이 없는 동의는 되묻는다. 직전 안내가 있으면 이전 조건을 유지한 refine으로 안내를 이어간다(5.1절)
+        intent = "refine" if request.previousConditionNoticeCode else "clarify"
+    track["intent"] = intent
+    extras = {
+        "detail_intent": marks.detail_intent,
+        "mark_errors": list(revised.mark_errors),
+        "explicit": frozenset(),  # 최종 필터가 정해진 뒤 아래에서 채운다
+        "outer_intent": intent,
+        "prompt_version": PROMPT_VERSION,
+    }
+    zero_ok = frozenset(name for name in revise.RUNTIME_FIELDS if revised.conditions.get(name) == 0)
+    # 모델이 쓴 문장의 형식(길이 상한 등)은 쓰지 않을 문장이어도 여기서 검사한다(자르거나 넘기지 않고 502)
+    _, cleaned, said, question = base.clean(
+        _raw_from_flat(revised.conditions, intent, marks.semantic_query, marks.clarify_question), zero_ok
+    )
+    runtime = {camel for camel, _ in RUNTIME_PAIRS}  # 시간 경계는 combine이 층으로 정한다
+    kept = {key: value for key, value in previous.filters.model_dump(exclude_unset=True).items() if key not in runtime}
+    if restart:
+        filters = {key: value for key, value in cleaned.items() if key not in runtime}
+    else:
+        filters = kept if unchanged else carry_filters(kept, cleaned, revised, marks)
+    filters, effective, sources, ignored = combine(
+        request, filters, cleaned, revised, None if held else marks, restart, labels
+    )
+    if not held:
+        # 값 전체를 바꾸는 표시는 이름으로 보면 같아도 이름 없는 이전 번호를 버린다(`carry_filters`). 그 번호가
+        # 최종 필터에서 실제로 빠졌으면 이번 문장이 정한 조건이다. 작품 종류가 바뀌어 번호가 다시 매겨진 것이나
+        # 순서만 다른 것은 같은 장르다
+        before = previous.filters.model_dump(exclude_unset=True)
+        dropped = {
+            snake
+            for camel, snake in GENRE_KEYS
+            if snake in revised.replaced and set(_unnamed_ids(before.get(camel) or [])) - set(filters.get(camel) or [])
+        }
+        extras["explicit"] = frozenset(revised.explicit | dropped)
+    if unchanged:
+        semantic = previous.semanticQuery or (base.DEFAULT_SEMANTIC if intent in ("recommend", "refine") else "")
+    else:
+        # 문장 정리는 최종 병합 뒤에 한다. 병합 전에 정하면 최종 수정이 남긴 값의 표현까지 지운다
+        nothing = ([], [], {"min": set(), "max": set(), "left": set()})
+        gone = nothing if restart else gone_expressions(request, marks, revised, effective, labels)
+        semantic = _semantic(said, revised, previous, restart, intent, gone)
+    state = {
+        "schemaVersion": "interpretation-v1",
+        "intent": intent,
+        "filters": filters,
+        "semanticQuery": semantic,
+        "effectiveConditions": effective,
+        "conditionSources": sources,
+    }
+    _validate(state)
+    changes = dict(revised.changes)
+    if not held:
+        # 화면에서 고른 장르의 해제 기록은 최종 공개 장르에서 실제로 빠진 것만 남긴다. 풀라는 표시가 있었든 문장의
+        # 제외가 밀어냈든 기준은 같다(최종 수정이 다시 정해 남은 장르는 풀린 것이 아니다)
+        left = set(effective.get("genreIds") or [])
+        names_of = labels.get("genres", {})
+        asked = {*changes.get("released", {}).get(SELECTED, []), *excluded_names(marks, revised)}
+        if selected_release(marks, changes.get("released", {}))[1]:
+            asked |= set(names_of.values())  # 장르 조건 전체를 풀면 화면에서 고른 장르도 모두 풀 대상이다
+        gone = [names_of[i] for i in selected_ids(request) if i not in left and names_of.get(i) in asked]
+        released_now = {key: value for key, value in changes.get("released", {}).items() if key != SELECTED}
+        if gone:
+            released_now[SELECTED] = list(dict.fromkeys(gone))
+        if released_now:
+            changes["released"] = released_now
+        else:
+            changes.pop("released", None)
+    if marks.detail_intent == "change" and not changes and not held and semantic != previous.semanticQuery:
+        changes["added"] = {"semanticQuery": semantic}  # 조건 변화 없이 검색 문장만 바뀐 변경(평가 기록용)
+    return base.Interpreted(state, question, ignored, metrics, changes=changes, **extras)
+
+
+def _validate(state: dict) -> None:
+    try:
+        Interpretation.model_validate(state)
+    except ValueError:
+        if base.exceeds_limits(state) and base.only_limits_fail(state):
+            # 저장된 값과 새 값을 합쳐 목록·해석 크기 상한을 넘었다. 새 값을 버리고 이어가지 않는다
+            raise base.LimitExceeded() from None
+        raise SearchError(502, "AI_UPSTREAM_ERROR") from None
+
+
+async def interpret(
+    app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime
+) -> base.Interpreted:
+    raw, metrics = await generate_json(
+        app,
+        settings,
+        system(situations(request, labels)),
+        user_input(request, labels),
+        RESPONSE_SCHEMA,
+        deadline,
+        label=("interpret", PROMPT_VERSION),
+        trace_output=True,
+    )
+    track = {"intent": None}  # 상한을 잰 시점의 최종 intent
+    try:
+        return interpreted(request, raw, metrics, track, labels)
+    except base.LimitExceeded:
+        if base._limit_notice_allowed(settings, request, track["intent"]):
+            notice = base._change_notice(request, metrics, condition_notice.LIMIT_EXCEEDED)
+            notice.outer_intent = track["intent"]
+            notice.prompt_version = PROMPT_VERSION
+            return notice
+        raise  # 그 밖의 상한 초과는 값을 자르거나 검색하지 않고 검색 전 502(5.1절)
