@@ -327,6 +327,11 @@ def test_what_cannot_be_decided_after_an_unapplied_change_is_held_with_the_notic
         wire(detail_intent="release", release=[{**drop("exclude_titles"), "quote": "문장에 없는 구절"}]),
         # 이번 문장이 정한 두 시간 경계가 뒤집혔다. 시간만 버리고 새 언어를 적용하지 않는다
         wire(detail_intent="change", set=[put("runtime_min", "200"), put("runtime_max", "100"), add("lang", "fr")]),
+        # 한쪽 경계가 이전 값(40분 이내)을 다시 적은 것이어도 같다. 이전 상한을 지우고 나머지를 적용하지 않는다
+        wire(detail_intent="change", set=[put("runtime_min", "130"), put("runtime_max", "40"), add("lang", "fr")]),
+        wire(detail_intent="change", set=[put("release_year_min", "2020"), put("release_year_max", "2010")]),
+        # 고른 제목 가운데 하나가 저장돼 있지 않다. 있는 제목만 풀지 않는다
+        wire(detail_intent="release", release=[drop("exclude_titles", "어느 날", "없는 제목")]),
     ],
 )
 def test_a_change_that_is_only_partly_decided_after_an_unapplied_change_is_held_as_a_whole(real, output):  # noqa: F811
@@ -390,18 +395,60 @@ def test_taking_something_out_of_the_results_adds_an_exclusion_after_an_unapplie
 COMEDY_ROMANCE = {"genresAny": [35, 10749], "countries": ["KR"]}
 
 
-def test_an_included_genre_taken_out_of_the_results_becomes_an_exclusion_after_an_unapplied_change():
-    # 결과에서 빼 달라는 말은 해제가 아니다. 포함에서 풀기만 하면 그 장르가 남은 장르와 함께 붙은 작품이 통과한다
-    output = wire(detail_intent="change", set=[add("genres_none", "코미디")])
-    result = read(flagged("코미디는 결과에 안 나오게 해 줘", COMEDY_ROMANCE), output)
+HORROR_OUT = wire(detail_intent="change", set=[add("genres_none", "공포")])
+
+
+@pytest.mark.parametrize("field", ["genresAny", "genresAll"])
+def test_an_exclusion_never_releases_a_previous_inclusion_after_an_unapplied_change(field):
+    # 이전 조건은 명시한 해제나 값 변경으로만 바뀐다(5.1절). 결과에서 빼 달라는 말은 제외를 더할 뿐이다.
+    # "모두 포함"이던 장르를 풀어 버리면, 이전 조건을 다 지키면 결과가 없을 요청에 새 후보가 생긴다
+    before = {field: [27, 9648], "countries": ["KR"]}
+    payload = flagged("공포는 결과에 안 나오게 해 줘", before)
+    result = read(payload, HORROR_OUT)
     filters = result.interpretation["filters"]
-    assert result.change_code is None
-    assert filters["genresAny"] == [10749] and filters["genresNone"] == [35] and filters["countries"] == ["KR"]
-    assert result.changes == {"released": {"genres_any": ["코미디"]}, "added": {"genres_none": ["코미디"]}}
-    # 조건에서 풀어 달라는 표시는 풀기만 한다
-    released = wire(detail_intent="release", release=[drop("genres_any", "코미디")])
-    filters = read(flagged("코미디는 빼줘", COMEDY_ROMANCE), released).interpretation["filters"]
-    assert filters["genresAny"] == [10749] and "genresNone" not in filters
+    assert result.change_code is None and result.changes == {"added": {"genres_none": ["공포"]}}
+    assert filters == {**before, "genresNone": [27]}
+    assert result.interpretation["conditionSources"][f"filters.{field}"] == "PREVIOUS_INTERPRETATION"
+    search = search_body(payload, result)["filters"]
+    assert search[revise_name(field)] == [27, 9648] and search["genres_none"] == [27]  # 검색에도 둘 다 간다
+
+
+def revise_name(camel):
+    return followup.CAMEL_TO_SNAKE[camel]
+
+
+@pytest.mark.parametrize("field", ["genresAny", "genresAll"])
+def test_an_inclusion_is_released_only_by_a_release_mark_after_an_unapplied_change(field):
+    before = {field: [27, 9648], "countries": ["KR"]}
+    released = wire(detail_intent="release", release=[drop(followup.CAMEL_TO_SNAKE[field], "공포")])
+    filters = read(flagged("공포는 빼줘", before), released).interpretation["filters"]
+    assert filters == {field: [9648], "countries": ["KR"]}
+    # 풀면서 결과에서도 빼 달라고 둘 다 표시하면 둘 다 적용한다
+    both = wire(
+        detail_intent="release",
+        release=[drop(followup.CAMEL_TO_SNAKE[field], "공포")],
+        set=[add("genres_none", "공포")],
+    )
+    filters = read(flagged("공포 조건은 빼고 결과에도 안 나오게", before), both).interpretation["filters"]
+    assert filters == {field: [9648], "countries": ["KR"], "genresNone": [27]}
+
+
+def test_an_exclusion_keeps_a_carried_screen_genre_but_beats_this_requests_screen_choice_after_an_unapplied_change():
+    labels = {"genres": {GENRES[0]: "코미디", GENRES[1]: "드라마", GENRES[2]: "로맨스"}}
+    out = wire(detail_intent="change", set=[add("genres_none", "코미디")])
+    carried_state = interpretation(
+        intent="refine", filters={"countries": ["KR"]}, effectiveConditions={"genreIds": [GENRES[0], GENRES[1]]}
+    )
+    payload = body(
+        query="코미디는 결과에 안 나오게", previousInterpretation=carried_state, previousChangeNotApplied=True
+    )
+    state = read(payload, out, labels).interpretation
+    # 이전 요청부터 이어진 화면 장르는 이전 조건이다. 제외가 더해질 뿐 풀리지 않는다
+    assert state["effectiveConditions"]["genreIds"] == [GENRES[0], GENRES[1]] and state["filters"]["genresNone"] == [35]
+    # 이번 요청에서 화면으로 고른 장르는 이번 문장이 이긴다(현재 문장 > 화면 선택)
+    chosen = {**payload, "conditions": {"genreIds": [GENRES[0], GENRES[2]]}}
+    state = read(chosen, out, labels).interpretation
+    assert state["effectiveConditions"]["genreIds"] == [GENRES[2]] and state["filters"]["genresNone"] == [35]
 
 
 def test_the_same_exclusion_mark_only_releases_in_an_ordinary_follow_up():
@@ -409,6 +456,23 @@ def test_the_same_exclusion_mark_only_releases_in_an_ordinary_follow_up():
     output = wire(detail_intent="change", set=[add("genres_none", "코미디")])
     filters = read(follow("코미디는 결과에 안 나오게 해 줘", COMEDY_ROMANCE), output).interpretation["filters"]
     assert filters["genresAny"] == [10749] and "genresNone" not in filters
+
+
+def test_all_genres_released_as_a_whole_covers_screen_genres_alone_after_an_unapplied_change():
+    # 장르 조건 전체를 푸는 표시는 화면에서 고른 장르도 푼다(적용기와 대상 검사가 같은 범위를 본다)
+    labels = {"genres": {GENRES[0]: "코미디", GENRES[1]: "드라마", GENRES[2]: "로맨스"}}
+    only_screen = interpretation(
+        intent="refine", filters={"countries": ["KR"]}, effectiveConditions={"genreIds": [GENRES[0], GENRES[1]]}
+    )
+    payload = body(query="장르 제한은 전부 풀어 줘", previousInterpretation=only_screen, previousChangeNotApplied=True)
+    result = read(payload, wire(detail_intent="release", release=[drop("genres")]), labels)
+    assert result.change_code is None and "genreIds" not in result.interpretation["effectiveConditions"]
+    assert result.interpretation["filters"] == {"countries": ["KR"]}
+    # 장르가 어디에도 없으면 없는 대상이다
+    none_at_all = interpretation(intent="refine", filters={"countries": ["KR"]})
+    payload = body(query="장르 제한은 전부 풀어 줘", previousInterpretation=none_at_all, previousChangeNotApplied=True)
+    held_result = read(payload, wire(detail_intent="release", release=[drop("genres")]), labels)
+    assert held_result.change_code == condition_notice.TARGET_UNSPECIFIED
 
 
 def test_one_selected_genre_released_by_name_is_applied_after_an_unapplied_change(real):  # noqa: F811

@@ -339,19 +339,30 @@ def _slot(name: str) -> str:
 
 
 def _target_present(cond: dict, release: "Release") -> bool:
-    """명시 해제의 대상이 지금 조건에 실제로 있는가(값을 지정했으면 그 원소가 있어야 한다)."""
-    for name in _expand(release.field):
+    """명시 해제의 대상이 지금 조건에 실제로 있는가.
+
+    적용하는 쪽(`apply`, `followup.selected_release`)과 같은 범위로 본다.
+
+    - 값을 고르지 않은 해제: 그 필드(묶음이면 그 가운데 하나)에 값이 있으면 있다. 장르 조건 전체(`genres`)는
+      화면에서 고른 장르도 함께 푸므로, 화면 장르만 있어도 있다.
+    - 값을 고른 해제: 고른 값이 **모두** 있어야 한다(묶음 이름에는 값을 고를 수 없다, `parse_wire`).
+      하나라도 없으면 무엇을 가리킨 것인지 정할 수 없다. 있는 값만 풀면 요청의 일부만 적용된다.
+    """
+    names = _expand(release.field)
+    if release.value is None:
+        if release.field == "genres" and any(_present(cond, name) for name in RELEASE_ONLY_FIELDS):
+            return True
+        return any(_present(cond, name) for name in names)
+    wanted = release.value if isinstance(release.value, list) else [release.value]
+
+    def held_in(name: str, value: object) -> bool:
         if not _present(cond, name):
-            continue
-        if release.value is None:
-            return True
-        wanted = release.value if isinstance(release.value, list) else [release.value]
+            return False
         if name in LIST_FIELDS or name in RELEASE_ONLY_FIELDS:
-            if any(v in cond[name] for v in wanted):
-                return True
-        elif cond[name] in wanted:
-            return True
-    return False
+            return value in cond[name]
+        return cond[name] == value
+
+    return bool(wanted) and all(any(held_in(name, value) for name in names) for value in wanted)
 
 
 def _valid_set(item: Set) -> tuple[Set | None, str | None]:
@@ -439,7 +450,15 @@ def apply(previous: dict, marks: Marks, *, notice_code: str | None = None, chang
         # 지금 조건에 없는 대상을 풀겠다는 말은 대상을 특정할 수 없는 것이라 보류한다.
         # 같은 말도 C·N에서는 무효 연산으로 무시한다
         absent = [r for r in explicit_releases if not _target_present(previous, r)]
-        if agree or refs or absent:
+        # 이번 표시가 한 범위의 두 경계를 함께 정했는데 뒤집혔다. 한쪽이 이전 값과 같아도(다시 적은 경계) 뜻이 서지
+        # 않는 것은 같다. 값이 바뀌었는지가 아니라 표시가 양쪽을 정했는지로 본다(같은 필드는 마지막 표시)
+        said = {s.field: s.value for s in marks.sets if _valid_set(s)[0] is not None}
+        upside_down = [
+            stem
+            for stem in ("runtime", "release_year", "seasons", "episodes")
+            if f"{stem}_min" in said and f"{stem}_max" in said and said[f"{stem}_min"] > said[f"{stem}_max"]
+        ]
+        if agree or refs or absent or upside_down:
             held = {"all": True}
             new = _held_new(marks)
             if new:
@@ -561,6 +580,11 @@ def apply(previous: dict, marks: Marks, *, notice_code: str | None = None, chang
     held_in = ("genres_any", "genres_all")
     said_out = [v for v in cond.get("genres_none", []) if v not in origin.get("genres_none", [])]
     lifted = [v for v in said_out if any(v in origin.get(name, []) for name in held_in)]
+    if context == "F":
+        # 변경 미적용 뒤 요청에서는 이전 조건을 명시한 해제나 값 변경으로만 바꾼다(5.1절). 결과에서 빼 달라는 표시는
+        # 제외를 더할 뿐 이전의 포함 조건을 풀지 않는다. 같은 장르가 포함과 제외에 함께 남으면 검색이 그 둘을 모두
+        # 지킨다("모두 포함"이었으면 결과가 없다). 포함 조건을 풀려면 사용자가 풀어 달라고 말해야 한다
+        lifted = []
     pushed: set[str] = set()  # 이번 문장의 다른 조건에 밀려 값이 줄기만 한 필드(이번 문장이 정한 값이 아니다)
     rewritten: set[str] = set()  # 그 가운데 표시가 목록을 다시 적어 풀 이름을 지운 필드(보류 결과의 기록용)
     if lifted:
@@ -572,9 +596,7 @@ def apply(previous: dict, marks: Marks, *, notice_code: str | None = None, chang
         sets = []
         for s in valid_sets:
             if s.field == "genres_none":
-                # 변경 미적용 뒤 요청(F)에서는 제외 표시를 그대로 둔다: 결과에서 빼 달라는 말은 해제가 아니라 제외를
-                # 더하는 말이다(5.1절). 포함에서는 아래에서 함께 빠지므로 같은 장르가 포함과 제외에 함께 남지 않는다
-                own = list(s.value) if context == "F" else [v for v in s.value if v not in lifted]
+                own = [v for v in s.value if v not in lifted]
             elif s.field in gone:
                 own = [v for v in s.value if v not in gone[s.field]]
             else:

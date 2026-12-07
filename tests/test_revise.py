@@ -259,30 +259,86 @@ def test_F_one_selected_genre_released_by_name_is_a_present_target():
     assert r.outcome == "held" and r.hold_code == "CONDITION_TARGET_UNSPECIFIED"
 
 
-def test_F_an_included_genre_marked_as_excluded_is_excluded_not_only_released():
-    prev = {"genres_any": ["코미디", "로맨스"], "selected_genres": ["코미디"]}
+@pytest.mark.parametrize("field", ["genres_any", "genres_all", "selected_genres"])
+def test_F_an_exclusion_mark_never_releases_a_previous_inclusion(field):
+    prev = {field: ["코미디", "로맨스"], "country": ["KR"]}
     m = marks("change", sets=[Set("genres_none", "add", ["코미디"])])
     r = apply(prev, m, change_not_applied=True)
-    assert r.conditions == {"genres_any": ["로맨스"], "genres_none": ["코미디"]}  # 화면에서 고른 같은 장르도 풀린다
-    assert r.excluded == {"코미디"}
-    r = apply(prev, m)  # 일반 후속 요청은 풀기만 한다
-    assert r.conditions == {"genres_any": ["로맨스"]}
+    assert r.outcome == "applied" and r.conditions == {**prev, "genres_none": ["코미디"]}
+    assert r.changes == {"added": {"genres_none": ["코미디"]}} and r.freed == set()
+    if field != "selected_genres":
+        assert apply(prev, m).conditions == {field: ["로맨스"], "country": ["KR"]}  # 일반 후속 요청은 풀기만 한다
 
 
-def test_F_bounds_the_sentence_set_upside_down_hold_the_whole_change():
-    prev = {"media": "movie", "lang": ["ko"]}
-    m = marks(
-        "change",
-        sets=[Set("runtime_min", "replace", 200), Set("runtime_max", "replace", 100), Set("lang", "add", ["fr"])],
-    )
-    r = apply(prev, m, change_not_applied=True)
+BOUNDS = [
+    # (이전 조건, 이번 표시의 두 경계)
+    ({}, {"runtime_min": 200, "runtime_max": 100}),  # 둘 다 새 값
+    ({"runtime_max": 120}, {"runtime_min": 130, "runtime_max": 120}),  # 상한은 이전 값을 다시 적음
+    ({"runtime_min": 130}, {"runtime_min": 130, "runtime_max": 120}),  # 하한은 이전 값을 다시 적음
+    ({"runtime_min": 130, "runtime_max": 120}, {"runtime_min": 130, "runtime_max": 120}),  # 둘 다 다시 적음
+    ({"release_year_min": 2000}, {"release_year_min": 2020, "release_year_max": 2010}),
+    ({}, {"episodes_min": 20, "episodes_max": 10}),
+    ({}, {"seasons_min": 3, "seasons_max": 1}),
+]
+
+
+@pytest.mark.parametrize(("before", "bounds"), BOUNDS)
+@pytest.mark.parametrize("extra", [[], [Set("lang", "add", ["fr"])], [Set("genres_any", "add", ["코미디"])]])
+def test_F_two_bounds_marked_upside_down_hold_the_whole_change(before, bounds, extra):
+    # 값이 이전과 같은지가 아니라 이번 표시가 양쪽을 정했는지로 본다. 뒤집힌 범위만 버리거나 이전 경계를 지우고
+    # 같은 문장의 다른 변경을 적용하지 않는다
+    prev = {"media": "movie", "lang": ["ko"], **before}
+    sets = [Set(name, "replace", value) for name, value in bounds.items()] + extra
+    r = apply(prev, marks("change", sets=sets), change_not_applied=True)
     assert r.outcome == "held" and r.hold_code == "CONDITION_TARGET_UNSPECIFIED" and r.conditions == prev
-    r = apply(prev, m)  # 일반 후속 요청은 뒤집힌 경계만 버린다
-    assert r.outcome == "applied" and r.conditions == {"media": "movie", "lang": ["ko", "fr"]}
+
+
+def test_F_bounds_in_order_and_a_single_new_bound_are_applied():
+    prev = {"media": "movie", "runtime_max": 120}
+    ok = marks("change", sets=[Set("runtime_min", "replace", 90), Set("runtime_max", "replace", 120)])
+    r = apply(prev, ok, change_not_applied=True)
+    assert r.outcome == "applied" and r.conditions == {"media": "movie", "runtime_min": 90, "runtime_max": 120}
     # 한쪽만 이번 문장이 정해 이전 경계와 부딪치면 이번 문장이 이긴다. 보류가 아니다
     one = marks("change", sets=[Set("runtime_max", "replace", 80)])
     r = apply({"runtime_min": 100}, one, change_not_applied=True)
     assert r.outcome == "applied" and r.conditions == {"runtime_max": 80}
+
+
+TARGETS = [
+    # (해제 표시, 대상이 있는가)
+    (Release("exclude_titles", ["푸른 달"]), True),
+    (Release("exclude_titles", ["푸른 달", "검은 숲"]), True),
+    (Release("exclude_titles", ["푸른 달", "없는 제목"]), False),  # 고른 값 가운데 하나가 없다
+    (Release("exclude_titles", None), True),
+    (Release("people", None), False),
+    (Release("genres", None), True),  # 문장으로 정한 장르가 있다
+    (Release("selected_genres", ["코미디"]), True),
+    (Release("selected_genres", ["코미디", "SF"]), False),
+    (Release("release_year", None), False),
+    (Release("runtime_max", 100), True),
+    (Release("runtime_max", 90), False),  # 지금 값이 아니다
+]
+
+
+@pytest.mark.parametrize(("release", "present"), TARGETS)
+def test_F_a_release_is_applied_only_when_every_named_target_is_stored(release, present):
+    prev = {
+        "genres_any": ["SF"],
+        "exclude_titles": ["푸른 달", "검은 숲"],
+        "runtime_max": 100,
+        "selected_genres": ["코미디", "드라마"],
+    }
+    r = apply(prev, marks("release", releases=[release]), change_not_applied=True)
+    if present:
+        assert r.outcome == "applied" and r.hold_code is None and r.conditions != prev
+    else:
+        assert r.outcome == "held" and r.hold_code == "CONDITION_TARGET_UNSPECIFIED" and r.conditions == prev
+
+
+def test_F_all_genres_released_as_a_whole_is_a_present_target_with_screen_genres_alone():
+    prev = {"country": ["KR"], "selected_genres": ["코미디", "드라마"]}
+    r = apply(prev, marks("release", releases=[Release("genres", None)]), change_not_applied=True)
+    assert r.hold_code is None and r.outcome != "held"  # 화면 장르는 부르는 쪽(followup)이 통째로 푼다
 
 
 def test_F_a_fresh_start_is_not_held():

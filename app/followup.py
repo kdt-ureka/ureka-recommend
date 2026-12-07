@@ -574,7 +574,10 @@ def combine(
         # 최종 수정이 그 반대쪽 값을 바꾸면 뒤집힘이 없어지므로, 승자를 고른 뒤에도 뒤집힐 때만 병합이 버린다
         # 표시한 값이 화면에서 고른 값과 같으면 화면 선택으로 둔다(모델이 화면 값을 옮겨 쓴 경우. 값은 같다)
     names, whole = (set(), False) if marks is None else selected_release(marks, released)
-    if marks is not None:
+    # 직전 변경이 적용되지 않은 요청에서 이전 요청부터 이어진 화면 장르는 이전 조건이다. 결과에서 빼 달라는 말로는
+    # 풀지 않는다(이전 조건은 명시한 해제나 값 변경으로만 바뀐다, 5.1절). 이번 요청의 화면 선택은 아래 규칙 그대로다
+    kept_previous = bool(request.previousChangeNotApplied) and "genreIds" not in screen
+    if marks is not None and not kept_previous:
         # 이번 문장이 결과에서 빼라고 한 장르는 화면에서 고른 같은 장르를 이긴다(현재 문장 > 화면 선택 > 이전 해석).
         # 두면 검색에 그 장르의 "필수"와 "제외"가 함께 남아 결과가 없다. 새로 시작하는 요청에도 같다
         names = names | excluded_names(marks, revised)
