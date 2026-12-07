@@ -254,6 +254,27 @@ def test_every_answer_to_a_request_after_an_unapplied_change_reports_its_own_ver
     assert result.prompt_version == "interp-change-v1.0.1"  # 검색으로 가는 요청
 
 
+def test_the_note_asks_the_model_to_leave_released_country_year_language_out_of_the_sentence():
+    assert "제작 국가 · 개봉 연도 · 언어" in followup.NOT_APPLIED_NOTE and "semantic_query" in followup.NOT_APPLIED_NOTE
+
+
+@pytest.mark.parametrize(
+    ("query", "field", "sentence"),
+    [
+        ("한국 조건은 빼줘", "country", "한국 영화 중 잔잔한 이야기"),
+        ("연도 조건은 빼줘", "release_year_min", "2010년 이후 작품 중 잔잔한 이야기"),
+    ],
+)
+def test_the_code_does_not_rewrite_a_sentence_that_still_names_a_released_country_or_year(query, field, sentence):
+    # 알려진 동작(README): 제작 국가·개봉 연도·언어 표현은 모델이 빼고 쓰도록 지시할 뿐 코드가 지우지 않는다.
+    # 모델이 남겨 쓰면 필터는 풀리고 검색 문장에는 그대로 남는다
+    output = wire(detail_intent="release", release=[drop(field)], semantic_query=sentence)
+    result = read(flagged(query, MOVIE), output)
+    filters = result.interpretation["filters"]
+    assert ("countries" if field == "country" else "releaseYearMin") not in filters
+    assert result.interpretation["semanticQuery"] == sentence
+
+
 @pytest.mark.parametrize("found", [(), ("notice",), ("selected",), ("notice", "selected")])
 def test_other_follow_ups_get_the_same_instruction_as_before(found):
     # 규칙 파일과 예시 파일은 그대로이고, 다른 요청의 지시문에는 덧붙임 문단이 들어가지 않는다
