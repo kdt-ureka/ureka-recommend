@@ -334,16 +334,21 @@ def quoted_spans(query: str) -> tuple[list[str], list[str]]:
     여는 부호가 닫히지 않으면 그 뒤 전부를 인용 구간으로 본다. 어디까지가 옮겨 온 글인지 알 수 없을 때 사용자의
     말로 보지 않는 쪽이다(확실하지 않으면 풀지 않는다, 5.1절). 인용 구간 안의 다른 부호는 구간을 끊지 않는다.
 
+    영문 낱말의 아포스트로피("Don't Look Up")는 인용 부호로 보지 않는다(`_apostrophe`). 제목에 든 아포스트로피가
+    닫히지 않은 인용으로 읽혀 뒤의 직접 요청을 삼키면 안 된다(Codex F-088-010).
+
     가리지 못하는 것: 옮겨 온 글이 자기 부호와 같은 부호를 안에 또 쓰면("'장르는 '전부' 없애'") 구간이 거기서 끊겨
     뒤쪽이 밖으로 보인다. 부호만으로는 겹친 인용과 나란한 인용을 가를 수 없다. 이 경우는 지시문 규칙 8에 맡긴다.
     """
     inside, outside, start, index = [], [], 0, 0
     while index < len(query):
         close = QUOTE_PAIRS.get(query[index])
-        if close is None:
+        if close is None or _apostrophe(query, index, opening=True):
             index += 1
             continue
         end = query.find(close, index + 1)
+        while end >= 0 and _apostrophe(query, end, opening=False):
+            end = query.find(close, end + 1)  # 구간 안의 "Don't" 같은 말은 구간을 끊지 않는다
         if end < 0:
             outside.append(query[start:index])
             inside.append(query[index + 1 :])
@@ -353,6 +358,24 @@ def quoted_spans(query: str) -> tuple[list[str], list[str]]:
         start = index = end + 1
     outside.append(query[start:])
     return inside, outside
+
+
+def _ascii_word(char: str) -> bool:
+    return char.isascii() and char.isalnum()
+
+
+def _apostrophe(query: str, index: int, opening: bool) -> bool:
+    """이 자리의 ' 또는 ’가 인용 부호가 아니라 영문 낱말의 아포스트로피인가("Don't", "O'Brien", "90's", "Fans'").
+
+    영문 글자·숫자 사이에 낀 것은 아포스트로피다. 여는 자리에서는 영문 글자·숫자 바로 뒤에 붙은 것도 아포스트로피로
+    본다("Fans' Choice"): 인용을 여는 부호는 낱말 뒤에 붙여 쓰지 않는다. 한글 뒤에 붙은 부호("영화'어느 날'")는
+    인용 부호 그대로다.
+    """
+    if query[index] not in "'’":
+        return False
+    before = index > 0 and _ascii_word(query[index - 1])
+    after = index + 1 < len(query) and _ascii_word(query[index + 1])
+    return before and (after or opening)
 
 
 def own_words(marks: revise.Marks, query: str) -> revise.Marks:

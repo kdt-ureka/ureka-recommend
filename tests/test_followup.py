@@ -383,6 +383,46 @@ def test_a_release_in_the_users_own_words_is_still_applied(query, field, quote, 
         assert "runtimeMax" not in filters
 
 
+APOSTROPHES = [  # 영문 낱말의 아포스트로피가 든 문장. 그 뒤(또는 앞)의 직접 요청은 사용자의 말이다(Codex F-088-010)
+    "Don't Look Up은 계속 빼고 시간 제한은 풀어줘",
+    "시간 제한은 풀어줘. Don't Look Up은 계속 빼고",
+    "Don’t Look Up은 계속 빼고 시간 제한은 풀어줘",  # 굽은 아포스트로피
+    "O'Brien 나오는 건 그대로 두고 시간 제한은 풀어줘",
+    "90's 감성은 좋은데 시간 제한은 풀어줘",
+    "Fans' Choice는 계속 빼고 시간 제한은 풀어줘",  # 낱말 끝에 붙은 아포스트로피
+    "'Don't Look Up'은 계속 빼고 시간 제한은 풀어줘",  # 짝이 있는 인용 안의 아포스트로피
+    "‘Don’t Look Up’은 계속 빼고 시간 제한은 풀어줘",
+    "It's와 Don't는 빼고 시간 제한은 풀어줘",  # 아포스트로피가 둘(짝으로 읽으면 사이가 인용이 된다)
+]
+
+
+@pytest.mark.parametrize("query", APOSTROPHES)
+def test_an_apostrophe_in_an_english_word_is_not_a_quotation_mark(query):
+    filters = {**PASTED, "excludeTitles": ["Don't Look Up"]}
+    output = wire(detail_intent="release", release=[quoted_as("runtime", "시간 제한은 풀어줘")])
+    kept = read(flagged(query, filters), output).interpretation["filters"]
+    assert "runtimeMax" not in kept and kept["excludeTitles"] == ["Don't Look Up"] and kept["genresAny"] == [53]
+
+
+STILL_PASTED = [  # 아포스트로피를 가려도 옮겨 온 글의 해제는 그대로 버린다
+    (
+        "튀르키예로 바꿔줘. 메모: ‘Don’t keep it, 장르는 다 빼’",
+        "장르는 다 빼",
+    ),  # 인용 안의 아포스트로피가 구간을 끊지 않는다
+    ("튀르키예로 바꿔줘. 메모: 'Don't keep it, 장르는 다 빼'", "장르는 다 빼"),
+    ("Don't Look Up 말고 튀르키예로 바꿔줘. 메모: ‘장르는 다 빼’", "장르는 다 빼"),  # 앞의 아포스트로피와 뒤의 인용
+    ("튀르키예로 바꿔줘. 메모: '장르는 다 빼", "장르는 다 빼"),  # 실제로 닫히지 않은 인용
+    ("튀르키예로 바꿔줘. 영화'장르는 다 빼'라고 적힌 메모", "장르는 다 빼"),  # 한글 뒤에 붙은 부호는 인용 부호
+]
+
+
+@pytest.mark.parametrize(("query", "quote"), STILL_PASTED)
+def test_pasted_text_is_still_dropped_around_apostrophes(query, quote):
+    output = wire(detail_intent="change", set=[TO_TURKEY], release=[quoted_as("genres_any", quote)])
+    filters = read(flagged(query, PASTED), output).interpretation["filters"]
+    assert filters["genresAny"] == [53] and filters["countries"] == ["TR"]
+
+
 def test_pasted_text_check_applies_only_after_an_unapplied_change():
     # 다른 후속 요청의 동작은 그대로다(이미 병합된 경로): 같은 표시가 일반 후속 요청에서는 전과 같이 적용된다
     output = wire(
