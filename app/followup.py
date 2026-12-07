@@ -20,6 +20,7 @@
 
 import copy
 import functools
+import itertools
 import json
 import re
 import unicodedata
@@ -328,28 +329,53 @@ def quoted(marks: revise.Marks, query: str) -> revise.Marks:
 QUOTE_PAIRS = {"‘": "’", "“": "”", "「": "」", "『": "』", "《": "》", "〈": "〉", '"': '"', "'": "'", "`": "`"}
 
 
-def quoted_spans(query: str) -> tuple[list[str], list[str]]:
-    """문장을 (인용 부호로 싼 구간들, 그 밖의 구간들)로 나눈다.
+AMBIGUOUS_MAX = 4  # 낱말 끝 아포스트로피가 이보다 많으면 읽기를 다 펼치지 않고 첫 자리 뒤 전부를 인용 구간으로 본다
 
-    여는 부호가 닫히지 않으면 그 뒤 전부를 인용 구간으로 본다. 어디까지가 옮겨 온 글인지 알 수 없을 때 사용자의
-    말로 보지 않는 쪽이다(확실하지 않으면 풀지 않는다, 5.1절). 인용 구간 안의 다른 부호는 구간을 끊지 않는다.
 
-    영문 낱말의 아포스트로피("Don't Look Up")는 인용 부호로 보지 않는다(`_apostrophe`). 제목에 든 아포스트로피가
-    닫히지 않은 인용으로 읽혀 뒤의 직접 요청을 삼키면 안 된다(Codex F-088-010).
+def _ascii_word(char: str) -> bool:
+    return char.isascii() and char.isalnum()
 
-    가리지 못하는 것: 옮겨 온 글이 자기 부호와 같은 부호를 안에 또 쓰면("'장르는 '전부' 없애'") 구간이 거기서 끊겨
-    뒤쪽이 밖으로 보인다. 부호만으로는 겹친 인용과 나란한 인용을 가를 수 없다. 이 경우는 지시문 규칙 8에 맡긴다.
+
+def _flanks(query: str, index: int) -> tuple[bool, bool]:
+    """이 자리의 앞·뒤 글자가 영문 글자·숫자인가."""
+    return index > 0 and _ascii_word(query[index - 1]), index + 1 < len(query) and _ascii_word(query[index + 1])
+
+
+def _inside_word(query: str, index: int) -> bool:
+    """영문 글자·숫자 사이에 낀 ' 또는 ’. 낱말의 아포스트로피다("Don't", "O'Brien", "90's"). 인용 부호로 보지 않는다."""
+    return query[index] in "'’" and all(_flanks(query, index))
+
+
+def _word_final(query: str) -> list[int]:
+    """영문 낱말 끝에 붙은 ' 또는 ’의 자리("Fans' Choice", "'Up'은"의 뒤쪽).
+
+    아포스트로피일 수도 인용 부호일 수도 있다.
     """
+    return [i for i, ch in enumerate(query) if ch in "'’" and _flanks(query, i) == (True, False)]
+
+
+def _spans(query: str, ignored: frozenset[int]) -> tuple[list[str], list[str]] | None:
+    """`ignored` 자리의 부호를 아포스트로피로 읽었을 때의 (인용 구간들, 그 밖의 구간들). 성립하지 않는 읽기면 None.
+
+    성립하지 않는 읽기
+    - 아포스트로피일 수도 있는 부호를 인용 부호로 읽었는데 닫히지 않는다
+      ("Fans' Choice는 빼고"를 인용의 시작으로 읽는 것)
+    - 여는 부호가 닫히지 않는데, 닫는 짝이 될 수 있는 부호를 뒤에서 아포스트로피로 읽고 지나쳤다("'Don't Look Up'은"의
+      끝 부호를 아포스트로피로 읽는 것). 짝이 지어지는 읽기가 따로 있다
+    """
+    unsure = set(_word_final(query))
     inside, outside, start, index = [], [], 0, 0
     while index < len(query):
         close = QUOTE_PAIRS.get(query[index])
-        if close is None or _apostrophe(query, index, opening=True):
+        if close is None or index in ignored or _inside_word(query, index):
             index += 1
             continue
         end = query.find(close, index + 1)
-        while end >= 0 and _apostrophe(query, end, opening=False):
+        while end >= 0 and (end in ignored or _inside_word(query, end)):
             end = query.find(close, end + 1)  # 구간 안의 "Don't" 같은 말은 구간을 끊지 않는다
         if end < 0:
+            if index in unsure or any(i > index and query[i] == close for i in ignored):
+                return None
             outside.append(query[start:index])
             inside.append(query[index + 1 :])
             return inside, outside
@@ -360,22 +386,38 @@ def quoted_spans(query: str) -> tuple[list[str], list[str]]:
     return inside, outside
 
 
-def _ascii_word(char: str) -> bool:
-    return char.isascii() and char.isalnum()
+def quote_readings(query: str) -> list[tuple[list[str], list[str]]]:
+    """문장을 (인용 부호로 싼 구간들, 그 밖의 구간들)로 나눈 읽기들. 뜻은 보지 않고 부호의 자리만 본다.
 
+    - 여는 부호가 닫히지 않으면 그 뒤 전부를 인용 구간으로 본다. 어디까지가 옮겨 온 글인지 알 수 없을 때 사용자의 말로
+      보지 않는 쪽이다(확실하지 않으면 풀지 않는다, 5.1절). 인용 구간 안의 다른 부호는 구간을 끊지 않는다.
+    - 영문 글자·숫자 사이의 ' ’는 아포스트로피다(`_inside_word`). 제목 "Don't Look Up"이 닫히지 않은 인용으로 읽혀
+      뒤의 직접 요청을 삼키면 안 된다(Codex F-088-010).
+    - 영문 낱말 끝의 ' ’는 아포스트로피로도 인용 부호로도 읽힌다("Fans' Choice", "memo'장르는 빼'"). 부호만으로는 가를
+      수 없으므로 **성립하는 읽기를 모두** 돌려준다. `own_words`는 어느 읽기에서든 인용 안에만 있는 근거를 버린다.
 
-def _apostrophe(query: str, index: int, opening: bool) -> bool:
-    """이 자리의 ' 또는 ’가 인용 부호가 아니라 영문 낱말의 아포스트로피인가("Don't", "O'Brien", "90's", "Fans'").
-
-    영문 글자·숫자 사이에 낀 것은 아포스트로피다. 여는 자리에서는 영문 글자·숫자 바로 뒤에 붙은 것도 아포스트로피로
-    본다("Fans' Choice"): 인용을 여는 부호는 낱말 뒤에 붙여 쓰지 않는다. 한글 뒤에 붙은 부호("영화'어느 날'")는
-    인용 부호 그대로다.
+    가리지 못하는 것: 옮겨 온 글이 자기 부호와 같은 부호를 안에 또 쓰면("'장르는 '전부' 없애'") 구간이 거기서 끊겨
+    뒤쪽이 밖으로 보인다. 겹친 인용과 나란한 인용은 부호만으로 가를 수 없어 지시문 규칙 8에 맡긴다.
     """
-    if query[index] not in "'’":
-        return False
-    before = index > 0 and _ascii_word(query[index - 1])
-    after = index + 1 < len(query) and _ascii_word(query[index + 1])
-    return before and (after or opening)
+    unsure = _word_final(query)
+    if len(unsure) > AMBIGUOUS_MAX:
+        first = unsure[0]
+        return [([query[first + 1 :]], [query[:first]])]
+    found = []
+    for size in range(len(unsure) + 1):
+        for ignored in itertools.combinations(unsure, size):
+            reading = _spans(query, frozenset(ignored))
+            if reading is not None and reading not in found:
+                found.append(reading)
+    return found
+
+
+def quoted_spans(query: str) -> tuple[list[str], list[str]]:
+    """낱말 끝의 ' ’를 모두 아포스트로피로 읽었을 때의 (인용 구간들, 그 밖의 구간들).
+
+    그 읽기가 성립하지 않으면 성립하는 첫 읽기.
+    """
+    return _spans(query, frozenset(_word_final(query))) or quote_readings(query)[0]
 
 
 def own_words(marks: revise.Marks, query: str) -> revise.Marks:
@@ -391,20 +433,27 @@ def own_words(marks: revise.Marks, query: str) -> revise.Marks:
     - 근거 구절이 인용 구간 밖의 말에도 걸치거나 밖에도 있는 해제. 사용자가 직접 한 말이 들어 있다
     - 근거를 받지 않는 형식(`quote`가 None)
     """
-    inside, outside = quoted_spans(query)
-    if not inside:
+    readings = [
+        ([_letters(span) for span in inside], [_letters(part) for part in outside])
+        for inside, outside in quote_readings(query)
+        if inside
+    ]
+    if not readings:
         return marks
-    spans = [_letters(span) for span in inside]
-    rest = [_letters(part) for part in outside]
-    kept = []
-    for release in marks.releases:
+
+    def pasted(release: revise.Release) -> bool:
         quote = _letters(release.quote) if release.quote is not None else ""
-        if len(quote) >= QUOTE_MIN and not any(quote in part for part in rest):
-            values = release.value if isinstance(release.value, list) else [release.value]
-            names = {_letters(value) for value in values if isinstance(value, str)}
-            if any(quote in span and span not in names for span in spans):
-                continue
-        kept.append(release)
+        if len(quote) < QUOTE_MIN:
+            return False
+        values = release.value if isinstance(release.value, list) else [release.value]
+        names = {_letters(value) for value in values if isinstance(value, str)}
+        # 어느 한 읽기에서라도 인용 안에만 있으면 옮겨 온 글로 본다(읽기가 갈리면 풀지 않는 쪽)
+        return any(
+            not any(quote in part for part in rest) and any(quote in span and span not in names for span in spans)
+            for spans, rest in readings
+        )
+
+    kept = [release for release in marks.releases if not pasted(release)]
     if len(kept) == len(marks.releases):
         return marks
     checked = copy.copy(marks)

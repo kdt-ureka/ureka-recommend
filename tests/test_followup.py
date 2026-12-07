@@ -423,6 +423,33 @@ def test_pasted_text_is_still_dropped_around_apostrophes(query, quote):
     assert filters["genresAny"] == [53] and filters["countries"] == ["TR"]
 
 
+WORD_FINAL = [  # 영문 낱말 끝의 부호를 아포스트로피로만 읽으면 옮겨 온 글이 밖으로 보이는 문장
+    ("튀르키예로 바꿔줘. memo'장르는 다 빼'", "장르는 다 빼"),  # 영문 낱말에 붙여 연 인용
+    ("튀르키예로 바꿔줘. note' 장르는 다 빼'", "장르는 다 빼"),
+    ("Fans' Choice 말고 튀르키예로 바꿔줘. 메모: '장르는 다 빼'", "장르는 다 빼"),  # 앞에 낱말 끝 아포스트로피
+    ("튀르키예로 바꿔줘. 메모: ‘Fans’ Choice 장르는 다 빼’", "장르는 다 빼"),  # 인용 안의 낱말 끝 아포스트로피
+    ("튀르키예로 바꿔줘. a' b' c' d' e' 메모: '장르는 다 빼'", "장르는 다 빼"),  # 가를 수 없는 부호가 많다
+]
+
+
+@pytest.mark.parametrize(("query", "quote"), WORD_FINAL)
+def test_pasted_text_is_dropped_under_any_reading_of_a_word_final_mark(query, quote):
+    output = wire(detail_intent="change", set=[TO_TURKEY], release=[quoted_as("genres_any", quote)])
+    filters = read(flagged(query, PASTED), output).interpretation["filters"]
+    assert filters["genresAny"] == [53] and filters["countries"] == ["TR"]
+
+
+def test_quote_readings_lists_every_reading_that_holds():
+    # 낱말 끝 부호가 없으면 읽기는 하나다
+    assert followup.quote_readings("가 ‘나’ 다") == [(["나"], ["가 ", " 다"])]
+    # "Fans'"를 인용의 시작으로 읽으면 닫히지 않는다: 성립하지 않아 아포스트로피 읽기만 남는다
+    assert followup.quote_readings("Fans' Choice는 빼고") == [([], ["Fans' Choice는 빼고"])]
+    # 끝 부호를 아포스트로피로 읽으면 여는 부호가 닫히지 않는다: 짝이 지어지는 읽기만 남는다
+    assert followup.quote_readings("'Don't Look Up'은 빼고") == [(["Don't Look Up"], ["", "은 빼고"])]
+    # 두 읽기가 모두 성립하면 둘 다 낸다
+    assert len(followup.quote_readings("memo'장르는 다 빼'")) == 2
+
+
 def test_pasted_text_check_applies_only_after_an_unapplied_change():
     # 다른 후속 요청의 동작은 그대로다(이미 병합된 경로): 같은 표시가 일반 후속 요청에서는 전과 같이 적용된다
     output = wire(
