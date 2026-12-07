@@ -330,8 +330,8 @@ QUOTE_PAIRS = {"‘": "’", "“": "”", "「": "」", "『": "』", "《": "�
 
 
 # 낱말 끝 부호의 읽기는 2의 거듭제곱으로 늘어난다. 경계에 영향을 주는 부호가 이보다 많으면 읽기를 다 펼치지 않고
-# 첫 자리 뒤 전부를 인용 구간으로 본다(1,024가지까지 펼친다)
-AMBIGUOUS_MAX = 10
+# 첫 자리 뒤 전부를 인용 구간으로 본다(256가지까지 펼친다)
+AMBIGUOUS_MAX = 8
 # 낱말 안에 아포스트로피를 쓰지 않는 문자. 이 문자에 붙은 ' ’는 인용 부호다("영화'어느 날'")
 NO_APOSTROPHE_SCRIPTS = ("HANGUL", "CJK", "HIRAGANA", "KATAKANA")
 
@@ -383,7 +383,27 @@ def _word_final(query: str) -> list[int]:
     ]
 
 
-def _spans(query: str, ignored: frozenset[int]) -> tuple[list[str], list[str]] | None:
+def _marks(query: str) -> tuple[list[int], frozenset[int]]:
+    """(인용 부호로 읽을 수 있는 자리들, 그 가운데 읽기가 갈리는 자리들). 문장은 여기서 한 번만 훑는다.
+
+    낱말 안의 아포스트로피와, 읽기가 갈리지 않는 낱말 끝 부호(다른 부호의 인용 구간 안, 닫을 것이 없는 ’)는 인용
+    부호가 아니므로 뺀다.
+    """
+    unsure = frozenset(_word_final(query))
+    signs = set(QUOTE_PAIRS) | set(QUOTE_PAIRS.values())
+    found = []
+    for index, char in enumerate(query):
+        if char not in signs or _inside_word(query, index):
+            continue
+        if char in "'’" and _flanks(query, index) == (True, False) and index not in unsure:
+            continue
+        found.append(index)
+    return found, unsure
+
+
+def _spans(
+    query: str, marks: list[int], unsure: frozenset[int], ignored: frozenset[int]
+) -> tuple[list[str], list[str]] | None:
     """`ignored` 자리의 부호를 아포스트로피로 읽었을 때의 (인용 구간들, 그 밖의 구간들). 성립하지 않는 읽기면 None.
 
     성립하지 않는 읽기
@@ -392,28 +412,24 @@ def _spans(query: str, ignored: frozenset[int]) -> tuple[list[str], list[str]] |
     - 여는 부호가 닫히지 않는데, 닫는 짝이 될 수 있는 부호를 뒤에서 아포스트로피로 읽고 지나쳤다("'Don't Look Up'은"의
       끝 부호를 아포스트로피로 읽는 것). 짝이 지어지는 읽기가 따로 있다
     """
-    unsure = set(_word_final(query))
-    # 읽기가 갈리지 않는 낱말 끝 부호(다른 부호의 인용 구간 안, 닫을 것이 없는 ’)는 아포스트로피다
-    plain = {i for i, ch in enumerate(query) if ch in "'’" and _flanks(query, i) == (True, False)} - unsure
-    ignored = ignored | plain
-    inside, outside, start, index = [], [], 0, 0
-    while index < len(query):
+    live = [index for index in marks if index not in ignored]
+    inside, outside, start, at = [], [], 0, 0
+    while at < len(live):
+        index = live[at]
         close = QUOTE_PAIRS.get(query[index])
-        if close is None or index in ignored or _inside_word(query, index):
-            index += 1
+        if close is None:  # 닫는 부호만 있는 자리(’ ” 」): 열린 구간이 없으면 뜻이 없다
+            at += 1
             continue
-        end = query.find(close, index + 1)
-        while end >= 0 and (end in ignored or _inside_word(query, end)):
-            end = query.find(close, end + 1)  # 구간 안의 "Don't" 같은 말은 구간을 끊지 않는다
-        if end < 0:
-            if index in unsure or any(i > index and query[i] == close for i in ignored & unsure):
+        # 구간 안의 다른 부호와 "Don't" 같은 말은 구간을 끊지 않는다
+        pair = next((k for k in range(at + 1, len(live)) if query[live[k]] == close), None)
+        outside.append(query[start:index])
+        if pair is None:
+            if index in unsure or any(i > index and query[i] == close for i in ignored):
                 return None
-            outside.append(query[start:index])
             inside.append(query[index + 1 :])
             return inside, outside
-        outside.append(query[start:index])
-        inside.append(query[index + 1 : end])
-        start = index = end + 1
+        inside.append(query[index + 1 : live[pair]])
+        start, at = live[pair] + 1, pair + 1
     outside.append(query[start:])
     return inside, outside
 
@@ -431,14 +447,14 @@ def quote_readings(query: str) -> list[tuple[list[str], list[str]]]:
     가리지 못하는 것: 옮겨 온 글이 자기 부호와 같은 부호를 안에 또 쓰면("'장르는 '전부' 없애'") 구간이 거기서 끊겨
     뒤쪽이 밖으로 보인다. 겹친 인용과 나란한 인용은 부호만으로 가를 수 없어 지시문 규칙 8에 맡긴다.
     """
-    unsure = _word_final(query)
+    marks, unsure = _marks(query)
     if len(unsure) > AMBIGUOUS_MAX:
-        first = unsure[0]
+        first = min(unsure)
         return [([query[first + 1 :]], [query[:first]])]
     found = []
     for size in range(len(unsure) + 1):
-        for ignored in itertools.combinations(unsure, size):
-            reading = _spans(query, frozenset(ignored))
+        for ignored in itertools.combinations(sorted(unsure), size):
+            reading = _spans(query, marks, unsure, frozenset(ignored))
             if reading is not None and reading not in found:
                 found.append(reading)
     return found
@@ -449,7 +465,8 @@ def quoted_spans(query: str) -> tuple[list[str], list[str]]:
 
     그 읽기가 성립하지 않으면 성립하는 첫 읽기.
     """
-    return _spans(query, frozenset(_word_final(query))) or quote_readings(query)[0]
+    marks, unsure = _marks(query)
+    return _spans(query, marks, unsure, unsure) or quote_readings(query)[0]
 
 
 def own_words(marks: revise.Marks, query: str) -> revise.Marks:
