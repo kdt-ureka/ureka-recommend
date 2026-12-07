@@ -251,6 +251,40 @@ def test_F_a_value_added_to_a_list_keeps_the_previous_values():
     assert r.conditions["country"] == ["KR", "US"]
 
 
+def test_F_one_selected_genre_released_by_name_is_a_present_target():
+    prev = {"country": ["KR"], "selected_genres": ["코미디", "드라마"]}
+    r = apply(prev, marks("release", releases=[Release("selected_genres", ["코미디"])]), change_not_applied=True)
+    assert r.outcome == "applied" and r.conditions == {"country": ["KR"], "selected_genres": ["드라마"]}
+    r = apply(prev, marks("release", releases=[Release("selected_genres", ["로맨스"])]), change_not_applied=True)
+    assert r.outcome == "held" and r.hold_code == "CONDITION_TARGET_UNSPECIFIED"
+
+
+def test_F_an_included_genre_marked_as_excluded_is_excluded_not_only_released():
+    prev = {"genres_any": ["코미디", "로맨스"], "selected_genres": ["코미디"]}
+    m = marks("change", sets=[Set("genres_none", "add", ["코미디"])])
+    r = apply(prev, m, change_not_applied=True)
+    assert r.conditions == {"genres_any": ["로맨스"], "genres_none": ["코미디"]}  # 화면에서 고른 같은 장르도 풀린다
+    assert r.excluded == {"코미디"}
+    r = apply(prev, m)  # 일반 후속 요청은 풀기만 한다
+    assert r.conditions == {"genres_any": ["로맨스"]}
+
+
+def test_F_bounds_the_sentence_set_upside_down_hold_the_whole_change():
+    prev = {"media": "movie", "lang": ["ko"]}
+    m = marks(
+        "change",
+        sets=[Set("runtime_min", "replace", 200), Set("runtime_max", "replace", 100), Set("lang", "add", ["fr"])],
+    )
+    r = apply(prev, m, change_not_applied=True)
+    assert r.outcome == "held" and r.hold_code == "CONDITION_TARGET_UNSPECIFIED" and r.conditions == prev
+    r = apply(prev, m)  # 일반 후속 요청은 뒤집힌 경계만 버린다
+    assert r.outcome == "applied" and r.conditions == {"media": "movie", "lang": ["ko", "fr"]}
+    # 한쪽만 이번 문장이 정해 이전 경계와 부딪치면 이번 문장이 이긴다. 보류가 아니다
+    one = marks("change", sets=[Set("runtime_max", "replace", 80)])
+    r = apply({"runtime_min": 100}, one, change_not_applied=True)
+    assert r.outcome == "applied" and r.conditions == {"runtime_max": 80}
+
+
 def test_F_a_fresh_start_is_not_held():
     # 새로 시작은 이전 조건을 버리는 말이다. 대상 불명 판정의 대상이 아니다
     m = marks("restart", intent="recommend", sets=[Set("genres_any", "replace", ["코미디"])])

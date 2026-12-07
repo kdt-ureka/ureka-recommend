@@ -45,9 +45,17 @@ WIRE_GROUPS = tuple(name for name in revise.GROUPS if name != "runtime")
 PROMPT = (Path(__file__).parent / "prompts" / f"{PROMPT_VERSION}.txt").read_text(encoding="utf-8")
 RULES = PROMPT.replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
 EXAMPLES = prompt_examples.load(PROMPT_VERSION)
-# 직전 변경이 적용되지 않은 요청에만 지시문 끝에 덧붙이는 문단과, 그 요청의 <직전 안내> 값
-NOT_APPLIED_NOTE = (Path(__file__).parent / "prompts" / f"{PROMPT_VERSION}.not-applied.txt").read_text(encoding="utf-8")
+# 직전 변경이 적용되지 않은 요청의 지시문은 위 규칙·예시 끝에 문단 하나를 덧붙인 것이다. 지시문이 다르므로 버전
+# 이름도 따로 둔다(프롬프트 대장). 파일에는 덧붙이는 문단만 있다. NOT_APPLIED는 그 요청의 <직전 안내> 값이다
+NOT_APPLIED_VERSION = "interp-change-v1.0.1"
+NOT_APPLIED_NOTE = (Path(__file__).parent / "prompts" / f"{NOT_APPLIED_VERSION}.txt").read_text(encoding="utf-8")
 NOT_APPLIED = "CHANGE_NOT_APPLIED"
+
+
+def prompt_version(request: RagRequest) -> str:
+    """이 요청의 해석에 쓰는 지시문의 버전 이름(응답의 promptVersions.interpret와 호출 기록에 남는다)."""
+    return NOT_APPLIED_VERSION if request.previousChangeNotApplied else PROMPT_VERSION
+
 
 # 값은 항상 문자열 배열이다(단일 값은 원소 하나). Gemini 응답 스키마가 공용체 값을 받지 못해서다.
 # 정수·불리언은 revise.parse_wire가 필드 종류에 따라 바꾼다.
@@ -770,7 +778,10 @@ def interpreted(
     previous = request.previousInterpretation
     assert previous is not None
     # 형식 오류는 여기서 먼저 502. 근거 없는 해제를 버린 뒤 세부 의도 이름을 남은 표시에 맞춘다
-    marks, revised = apply_marks(request, settle(quoted(revise.parse_wire(raw), request.query)), labels)
+    parsed = revise.parse_wire(raw)
+    checked = quoted(parsed, request.query)
+    unquoted = len(checked.releases) != len(parsed.releases)  # 근거 구절이 문장에 없어 버린 해제가 있다
+    marks, revised = apply_marks(request, settle(checked), labels)
     held = bool(revised.mark_errors)  # 표시 오류: 이번 변경 전체를 보류한다(조건·출처·검색 문장·명시 판정 모두)
     # 조건을 바꾸지 않는 요청(같은 조건 다시·동의, 같은 값을 다시 말한 것 포함): 이전 필터와 문장을 그대로 둔다.
     # 같은 이름을 replace로 다시 말했다고 이름 없는 이전 값이 사라지면 안 된다
@@ -792,14 +803,19 @@ def interpreted(
         "mark_errors": list(revised.mark_errors),
         "explicit": frozenset(),  # 최종 필터가 정해진 뒤 아래에서 채운다
         "outer_intent": intent,
-        "prompt_version": PROMPT_VERSION,
+        "prompt_version": prompt_version(request),
     }
-    if request.previousChangeNotApplied and revised.outcome == "held" and intent in ("recommend", "refine", "clarify"):
+    # 직전 변경이 적용되지 않은 요청에서, 근거가 없어 버린 해제가 있으면 남은 표시만 적용하지 않는다. 일반 후속
+    # 요청은 그 해제만 버리고 나머지를 적용하지만, 여기서는 요청의 일부만 적용되면 무엇이 적용됐는지 알 수 없다.
+    # 새로 시작은 이전 조건을 버리는 말이라 버려진 해제가 결과를 바꾸지 않는다
+    partial = unquoted and marks.detail_intent not in ("new", "restart")
+    undecided = revised.outcome == "held" or partial
+    if request.previousChangeNotApplied and undecided and intent in ("recommend", "refine", "clarify"):
         # 직전 변경이 적용되지 않은 요청에서 이번 변경을 보류했다: 짧은 동의, 대상을 가리키기만 한 해제, 지금 조건에
-        # 없는 대상의 해제, 서로 어긋난 표시. 조건을 풀거나 바꾸지 않고 대상 불명 안내로 끝낸다. 상한 검사보다 먼저이고
-        # 되묻기여도 이 안내가 먼저다(5.1절). 해석은 요청의 이전 해석 그대로다
+        # 없는 대상의 해제, 서로 어긋난 표시, 근거 없는 해제. 조건을 풀거나 바꾸지 않고 대상 불명 안내로 끝낸다.
+        # 상한 검사보다 먼저이고 되묻기여도 이 안내가 먼저다(5.1절). 해석은 요청의 이전 해석 그대로다
         notice = base._change_notice(request, metrics, condition_notice.TARGET_UNSPECIFIED)
-        notice.changes = dict(revised.changes) or {"held": {"all": True}}
+        notice.changes = dict(revised.changes) if revised.outcome == "held" else {"held": {"all": True}}
         for name, value in extras.items():
             setattr(notice, name, value)
         return notice
@@ -903,7 +919,7 @@ async def interpret(
         user_input(request, labels),
         RESPONSE_SCHEMA,
         deadline,
-        label=("interpret", PROMPT_VERSION),
+        label=("interpret", prompt_version(request)),
         trace_output=True,
     )
     track = {"intent": None}  # 상한을 잰 시점의 최종 intent
@@ -913,6 +929,6 @@ async def interpret(
         if base._limit_notice_allowed(settings, request, track["intent"]):
             notice = base._change_notice(request, metrics, condition_notice.LIMIT_EXCEEDED)
             notice.outer_intent = track["intent"]
-            notice.prompt_version = PROMPT_VERSION
+            notice.prompt_version = prompt_version(request)
             return notice
         raise  # 그 밖의 상한 초과는 값을 자르거나 검색하지 않고 검색 전 502(5.1절)

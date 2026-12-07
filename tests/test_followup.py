@@ -234,7 +234,24 @@ def test_a_request_after_an_unapplied_change_gets_the_note_and_says_so_in_the_in
     assert system_of(fakes) == followup.system(frozenset({"notice"}), True)
     assert system_of(fakes).endswith(followup.NOT_APPLIED_NOTE)
     assert f"<직전 안내>{followup.NOT_APPLIED}</직전 안내>" in user_of(fakes)
-    assert response.json()["metadata"]["promptVersions"]["interpret"] == "interp-change-v1"
+    # 지시문이 다른 호출은 버전 이름도 다르다(프롬프트 대장). 다른 후속 요청은 기존 이름 그대로다
+    assert response.json()["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.0.1"
+    for payload in (follow(), follow(code=EXCLUDE, filters=TV_EXCLUDE)):
+        assert followup.prompt_version(RagRequest.model_validate(payload)) == "interp-change-v1"
+
+
+def test_every_answer_to_a_request_after_an_unapplied_change_reports_its_own_version(real):  # noqa: F811
+    many = [f"배우 {index}" for index in range(101)]
+    cases = [
+        (wire(detail_intent="same_again"), "다른 3편 추천해 줘"),  # 남은 미지원 조건의 안내
+        (wire(detail_intent="change", set=[add("people", *many)]), "이 배우들도 넣어 줘"),  # 상한 초과 안내
+        (wire(intent="out_of_scope", detail_intent="out_of_scope"), "오늘 날씨 어때"),
+    ]
+    for output, query in cases:
+        _, response = go(real, output, flagged(query))
+        assert response.json()["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.0.1"
+    result = read(flagged("시간 제한은 빼줘", MOVIE), wire(detail_intent="release", release=[drop("runtime_max")]))
+    assert result.prompt_version == "interp-change-v1.0.1"  # 검색으로 가는 요청
 
 
 @pytest.mark.parametrize("found", [(), ("notice",), ("selected",), ("notice", "selected")])
@@ -292,6 +309,41 @@ def test_what_cannot_be_decided_after_an_unapplied_change_is_held_with_the_notic
     held(real, output, flagged(query))
 
 
+@pytest.mark.parametrize(
+    "output",
+    [
+        # 가리키기만 한 해제의 근거 구절이 문장에 없다. 그 해제만 버리고 새 장르를 적용하지 않는다
+        wire(
+            detail_intent="release",
+            release=[{**REF, "quote": "문장에 없는 구절"}],
+            set=[add("genres_any", "스릴러")],
+        ),
+        # 이름으로 말한 해제의 근거 구절이 문장에 없다
+        wire(
+            detail_intent="release",
+            release=[{**drop("exclude_titles"), "quote": "문장에 없는 구절"}],
+            set=[add("genres_any", "스릴러")],
+        ),
+        wire(detail_intent="release", release=[{**drop("exclude_titles"), "quote": "문장에 없는 구절"}]),
+        # 이번 문장이 정한 두 시간 경계가 뒤집혔다. 시간만 버리고 새 언어를 적용하지 않는다
+        wire(detail_intent="change", set=[put("runtime_min", "200"), put("runtime_max", "100"), add("lang", "fr")]),
+    ],
+)
+def test_a_change_that_is_only_partly_decided_after_an_unapplied_change_is_held_as_a_whole(real, output):  # noqa: F811
+    # 5.1절: 대상이나 값의 판정이 서지 않거나 어긋나면 이번 변경 전체를 보류한다. 일반 후속 요청은 그 표시만 버린다
+    held(real, output, flagged("그건 빼고 스릴러도 넣어 줘"))
+
+
+def test_the_same_partly_decided_marks_drop_only_that_mark_in_an_ordinary_follow_up():
+    output = wire(
+        detail_intent="release",
+        release=[{**drop("exclude_titles"), "quote": "문장에 없는 구절"}],
+        set=[add("genres_any", "스릴러")],
+    )
+    filters = read(follow("스릴러도 넣어 줘", TV_EXCLUDE), output).interpretation["filters"]
+    assert filters["excludeTitles"] == ["어느 날"] and set(filters["genresAny"]) == {10749, 53}
+
+
 def test_a_held_change_is_not_measured_against_the_limits(real):  # noqa: F811
     # 대상 불명 보류는 상한 검사보다 먼저다. 보류한 새 조건이 상한을 넘겨도 대상 불명 안내다
     many = [f"배우 {index}" for index in range(101)]  # 목록 상한은 100이다
@@ -333,6 +385,49 @@ def test_taking_something_out_of_the_results_adds_an_exclusion_after_an_unapplie
     output = wire(detail_intent="change", set=[add("genres_none", "공포")])
     filters = read(flagged("공포는 안 나오게 해 줘", MOVIE), output).interpretation["filters"]
     assert filters["genresNone"] == [27] and {key: filters[key] for key in MOVIE} == MOVIE
+
+
+COMEDY_ROMANCE = {"genresAny": [35, 10749], "countries": ["KR"]}
+
+
+def test_an_included_genre_taken_out_of_the_results_becomes_an_exclusion_after_an_unapplied_change():
+    # 결과에서 빼 달라는 말은 해제가 아니다. 포함에서 풀기만 하면 그 장르가 남은 장르와 함께 붙은 작품이 통과한다
+    output = wire(detail_intent="change", set=[add("genres_none", "코미디")])
+    result = read(flagged("코미디는 결과에 안 나오게 해 줘", COMEDY_ROMANCE), output)
+    filters = result.interpretation["filters"]
+    assert result.change_code is None
+    assert filters["genresAny"] == [10749] and filters["genresNone"] == [35] and filters["countries"] == ["KR"]
+    assert result.changes == {"released": {"genres_any": ["코미디"]}, "added": {"genres_none": ["코미디"]}}
+    # 조건에서 풀어 달라는 표시는 풀기만 한다
+    released = wire(detail_intent="release", release=[drop("genres_any", "코미디")])
+    filters = read(flagged("코미디는 빼줘", COMEDY_ROMANCE), released).interpretation["filters"]
+    assert filters["genresAny"] == [10749] and "genresNone" not in filters
+
+
+def test_the_same_exclusion_mark_only_releases_in_an_ordinary_follow_up():
+    # 일반 후속 요청의 기존 동작은 그대로다(있던 값을 빼라는 말을 모델이 제외로 적는 일이 있어 풀기만 한다)
+    output = wire(detail_intent="change", set=[add("genres_none", "코미디")])
+    filters = read(follow("코미디는 결과에 안 나오게 해 줘", COMEDY_ROMANCE), output).interpretation["filters"]
+    assert filters["genresAny"] == [10749] and "genresNone" not in filters
+
+
+def test_one_selected_genre_released_by_name_is_applied_after_an_unapplied_change(real):  # noqa: F811
+    labels = {"genres": {GENRES[0]: "코미디", GENRES[1]: "드라마", GENRES[2]: "로맨스"}}
+    previous_state = interpretation(
+        intent="refine", filters={"countries": ["KR"]}, effectiveConditions={"genreIds": [GENRES[0], GENRES[1]]}
+    )
+    payload = body(
+        query="화면에서 고른 코미디는 빼줘", previousInterpretation=previous_state, previousChangeNotApplied=True
+    )
+    output = wire(detail_intent="release", release=[drop("selected_genres", "코미디")])
+    result = read(payload, output, labels)
+    assert result.change_code is None
+    assert result.interpretation["effectiveConditions"]["genreIds"] == [GENRES[1]]  # 지정한 장르 하나만 빠진다
+    assert result.interpretation["filters"] == {"countries": ["KR"]}
+    assert result.changes == {"released": {"selected_genres": ["코미디"]}}
+    # 화면에서 고르지 않은 이름을 풀라는 표시는 지금 조건에 없는 대상이라 보류한다
+    absent = wire(detail_intent="release", release=[drop("selected_genres", "로맨스")])
+    assert read(payload, absent, labels).change_code == condition_notice.TARGET_UNSPECIFIED
 
 
 def test_the_tv_runtime_released_by_name_is_applied_after_an_unapplied_change(real):  # noqa: F811
@@ -912,7 +1007,7 @@ def test_the_module_reads_the_user_sentence_only_to_build_the_model_input():
     uses = [line for line in source.splitlines() if "request.query" in line]
     assert uses == [
         '    lines = [f"<사용자 요청>{request.query}</사용자 요청>"]',
-        "    marks, revised = apply_marks(request, settle(quoted(revise.parse_wire(raw), request.query)), labels)",
+        "    checked = quoted(parsed, request.query)",
     ]
     # 정규식은 검색 문장(모델이 쓴 문장·이전 문장)에 남은 시간 표현을 지우는 한 곳에만 쓴다
     assert [line.strip() for line in source.splitlines() if " re." in line and "import" not in line] == [

@@ -346,7 +346,7 @@ def _target_present(cond: dict, release: "Release") -> bool:
         if release.value is None:
             return True
         wanted = release.value if isinstance(release.value, list) else [release.value]
-        if name in LIST_FIELDS:
+        if name in LIST_FIELDS or name in RELEASE_ONLY_FIELDS:
             if any(v in cond[name] for v in wanted):
                 return True
         elif cond[name] in wanted:
@@ -572,7 +572,9 @@ def apply(previous: dict, marks: Marks, *, notice_code: str | None = None, chang
         sets = []
         for s in valid_sets:
             if s.field == "genres_none":
-                own = [v for v in s.value if v not in lifted]
+                # 변경 미적용 뒤 요청(F)에서는 제외 표시를 그대로 둔다: 결과에서 빼 달라는 말은 해제가 아니라 제외를
+                # 더하는 말이다(5.1절). 포함에서는 아래에서 함께 빠지므로 같은 장르가 포함과 제외에 함께 남지 않는다
+                own = list(s.value) if context == "F" else [v for v in s.value if v not in lifted]
             elif s.field in gone:
                 own = [v for v in s.value if v not in gone[s.field]]
             else:
@@ -640,6 +642,16 @@ def apply(previous: dict, marks: Marks, *, notice_code: str | None = None, chang
             changed.pop(f, None)
             replaced.discard(f)
         ignored.append(f"INVALID_RANGE:{stem}")
+    if context == "F" and any(note.startswith("INVALID_RANGE") for note in ignored):
+        # 변경 미적용 뒤 요청(F)에서 이번 문장이 정한 두 경계가 서로 뒤집혔다. 뜻이 서지 않는 값만 버리고 같은 문장의
+        # 다른 변경을 적용하면 요청의 일부만 적용된다. 이번 변경 전체를 보류한다(5.1절 "확실하지 않으면 풀지 않는다")
+        held = {"all": True}
+        new = _held_new(marks)
+        if new:
+            held["newConditions"] = new
+        return Revised(
+            copy.deepcopy(previous), {"held": held}, "held", "CONDITION_TARGET_UNSPECIFIED", [], ignored, explicit
+        )
     # 스칼라 슬롯을 풀고 같은 값으로 다시 지정하면(예: 지난 회차는 빼고 이번엔 9화로) 변화 없음
     for name in list(released):
         if name in SCALAR_FIELDS and name in added and released[name] == added[name]:
