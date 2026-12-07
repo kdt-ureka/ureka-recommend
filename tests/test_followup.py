@@ -256,6 +256,8 @@ def test_every_answer_to_a_request_after_an_unapplied_change_reports_its_own_ver
 
 def test_the_note_asks_the_model_to_leave_released_country_year_language_out_of_the_sentence():
     assert "제작 국가 · 개봉 연도 · 언어" in followup.NOT_APPLIED_NOTE and "semantic_query" in followup.NOT_APPLIED_NOTE
+    # 개발 측정에서 어긋난 두 가지(회차 지정 해제의 필드, 말하지 않은 반대쪽 경계)의 지시도 이 문단에 있다
+    assert "release의 field는 scope_note다" in followup.NOT_APPLIED_NOTE and "반대쪽 경계" in followup.NOT_APPLIED_NOTE
 
 
 @pytest.mark.parametrize(
