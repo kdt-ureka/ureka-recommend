@@ -7,7 +7,7 @@ from app import catalog, condition_notice, mock, retrieval
 from app.config import Settings
 from app.embedding import remaining
 from app.errors import SearchError
-from app.interpret import PROMPT_VERSION, Interpreted, interpret
+from app.interpret import Interpreted, interpret
 from app.schemas import RagRequest, RagResponse
 
 CLARIFY_DEFAULT = "어떤 분위기나 상황에서 볼 작품을 찾으세요?"
@@ -68,7 +68,7 @@ def condition_notice_response(settings: Settings, result: Interpreted, code: str
         "interpretation": result.interpretation,
         "metadata": {
             "resultCount": 0,
-            "promptVersions": {"interpret": PROMPT_VERSION, "generate": None, "backfill": None},
+            "promptVersions": {"interpret": result.prompt_version, "generate": None, "backfill": None},
             "modelVersion": settings.generation_model,
             "mappingVersion": None,
             "policyVersion": None,
@@ -85,7 +85,7 @@ def non_search_response(settings: Settings, result: Interpreted) -> dict:
     state = result.interpretation
     metadata = {
         "resultCount": 0,
-        "promptVersions": {"interpret": PROMPT_VERSION, "generate": None, "backfill": None},
+        "promptVersions": {"interpret": result.prompt_version, "generate": None, "backfill": None},
         "modelVersion": settings.generation_model,
         "mappingVersion": None,
         "policyVersion": None,

@@ -37,7 +37,7 @@ from app.generate import (
     parse_backfill,
     parse_generation,
 )
-from app.interpret import PROMPT_VERSION, Interpreted
+from app.interpret import Interpreted
 from app.messages import (
     IGNORED_RUNTIME_NOTICE,
     PEOPLE_ZERO_NOTICE,
@@ -253,7 +253,10 @@ def assemble(
         "interpretation": state,
         "metadata": {
             "resultCount": count,
-            "promptVersions": {"interpret": PROMPT_VERSION if interpreted.metrics is not None else None, **versions},
+            "promptVersions": {
+                "interpret": interpreted.prompt_version if interpreted.metrics is not None else None,
+                **versions,
+            },
             "modelVersion": settings.generation_model,
             "mappingVersion": candidates.mapping_version,
             "policyVersion": candidates.policy_version,

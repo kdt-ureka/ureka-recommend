@@ -182,6 +182,13 @@ def build_spec(
     effective = state["effectiveConditions"]
     if request.requestKind == "GENRE":
         genre_explicit, era_explicit = True, False  # 화면에서 고른 장르는 명시, 시대는 말하지 않았다
+    elif interpreted.explicit is not None:
+        # 후속 요청의 변경 표시 경로: 이번 문장이 값을 새로 정하거나 바꾼 필드인지로 정한다. 같은 값을 다시 말한 것은
+        # 이어받은 값이다. 화면에서 고르거나 최종 수정한 장르는 지금처럼 명시다.
+        genre_explicit = bool(interpreted.explicit & {"genres_any", "genres_all", "genres_none"}) or (
+            state.get("conditionSources", {}).get("effectiveConditions.genreIds") in EXPLICIT_SOURCES
+        )
+        era_explicit = bool(interpreted.explicit & {"release_year_min", "release_year_max"})
     else:
         genre_explicit, era_explicit = explicit_flags(request, state)
     return SearchSpec(

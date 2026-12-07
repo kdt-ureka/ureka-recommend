@@ -469,7 +469,8 @@ def test_preserved_fields_do_not_reach_the_http_response():
     result = parse_result(make_result(body), body)
     state = {"intent": "recommend", "filters": {}}  # assemble()은 0건 안내를 정할 때 filters를 읽는다
     response = assemble(
-        Settings(_env_file=None), state, SimpleNamespace(ignored=[], metrics={"attempts": 1}), result, [], None,
+        Settings(_env_file=None), state,
+        SimpleNamespace(ignored=[], metrics={"attempts": 1}, prompt_version="interp-v3.2.1"), result, [], None,
         {"search": {"attempts": 1}}, {"generate": None, "backfill": None},
     )  # fmt: skip
     text = json.dumps(response, ensure_ascii=False)
