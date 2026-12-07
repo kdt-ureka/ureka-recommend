@@ -329,29 +329,58 @@ def quoted(marks: revise.Marks, query: str) -> revise.Marks:
 QUOTE_PAIRS = {"‘": "’", "“": "”", "「": "」", "『": "』", "《": "》", "〈": "〉", '"': '"', "'": "'", "`": "`"}
 
 
-AMBIGUOUS_MAX = 4  # 낱말 끝 아포스트로피가 이보다 많으면 읽기를 다 펼치지 않고 첫 자리 뒤 전부를 인용 구간으로 본다
+# 낱말 끝 부호의 읽기는 2의 거듭제곱으로 늘어난다. 경계에 영향을 주는 부호가 이보다 많으면 읽기를 다 펼치지 않고
+# 첫 자리 뒤 전부를 인용 구간으로 본다(1,024가지까지 펼친다)
+AMBIGUOUS_MAX = 10
+# 낱말 안에 아포스트로피를 쓰지 않는 문자. 이 문자에 붙은 ' ’는 인용 부호다("영화'어느 날'")
+NO_APOSTROPHE_SCRIPTS = ("HANGUL", "CJK", "HIRAGANA", "KATAKANA")
 
 
-def _ascii_word(char: str) -> bool:
-    return char.isascii() and char.isalnum()
+def _word_char(char: str) -> bool:
+    """아포스트로피가 낱말 안에 올 수 있는 글자·숫자인가. 라틴 글자는 악센트가 있어도 해당한다("Café's", "L'été")."""
+    return char.isalnum() and not unicodedata.name(char, "").startswith(NO_APOSTROPHE_SCRIPTS)
 
 
 def _flanks(query: str, index: int) -> tuple[bool, bool]:
-    """이 자리의 앞·뒤 글자가 영문 글자·숫자인가."""
-    return index > 0 and _ascii_word(query[index - 1]), index + 1 < len(query) and _ascii_word(query[index + 1])
+    """이 자리의 앞·뒤 글자가 낱말 글자인가."""
+    return index > 0 and _word_char(query[index - 1]), index + 1 < len(query) and _word_char(query[index + 1])
 
 
 def _inside_word(query: str, index: int) -> bool:
-    """영문 글자·숫자 사이에 낀 ' 또는 ’. 낱말의 아포스트로피다("Don't", "O'Brien", "90's"). 인용 부호로 보지 않는다."""
+    """낱말 글자 사이에 낀 ' 또는 ’. 낱말의 아포스트로피다("Don't", "O'Brien", "90's"). 인용 부호로 보지 않는다."""
     return query[index] in "'’" and all(_flanks(query, index))
 
 
-def _word_final(query: str) -> list[int]:
-    """영문 낱말 끝에 붙은 ' 또는 ’의 자리("Fans' Choice", "'Up'은"의 뒤쪽).
+def _settled(query: str) -> list[range]:
+    """' ‘ ’가 아닌 부호로 짝이 지어진 인용 구간의 자리들. 그 안의 ' ’는 구간의 경계에 영향을 주지 않는다."""
+    found, index = [], 0
+    while index < len(query):
+        close = QUOTE_PAIRS.get(query[index])
+        end = query.find(close, index + 1) if close and query[index] not in "'‘" else -1
+        if end < 0:
+            index += 1
+            continue
+        found.append(range(index, end + 1))
+        index = end + 1
+    return found
 
-    아포스트로피일 수도 인용 부호일 수도 있다.
+
+def _word_final(query: str) -> list[int]:
+    """아포스트로피로도 인용 부호로도 읽히는 자리: 낱말 끝에 붙은 ' 또는 ’("Fans' Choice", "'Up'은"의 뒤쪽).
+
+    읽기가 갈리지 않는 것은 뺀다(Codex F-088-011).
+    - 다른 부호로 이미 짝이 지어진 인용 구간 안의 것("Fans' Choice"를 큰따옴표로 싼 경우)
+    - 앞에 여는 ‘가 없는 ’. 닫을 것이 없으니 인용 부호로 읽어도 달라지지 않는다
     """
-    return [i for i, ch in enumerate(query) if ch in "'’" and _flanks(query, i) == (True, False)]
+    settled = _settled(query)
+    return [
+        i
+        for i, ch in enumerate(query)
+        if ch in "'’"
+        and _flanks(query, i) == (True, False)
+        and not any(i in span for span in settled)
+        and (ch == "'" or "‘" in query[:i])
+    ]
 
 
 def _spans(query: str, ignored: frozenset[int]) -> tuple[list[str], list[str]] | None:
@@ -364,6 +393,9 @@ def _spans(query: str, ignored: frozenset[int]) -> tuple[list[str], list[str]] |
       끝 부호를 아포스트로피로 읽는 것). 짝이 지어지는 읽기가 따로 있다
     """
     unsure = set(_word_final(query))
+    # 읽기가 갈리지 않는 낱말 끝 부호(다른 부호의 인용 구간 안, 닫을 것이 없는 ’)는 아포스트로피다
+    plain = {i for i, ch in enumerate(query) if ch in "'’" and _flanks(query, i) == (True, False)} - unsure
+    ignored = ignored | plain
     inside, outside, start, index = [], [], 0, 0
     while index < len(query):
         close = QUOTE_PAIRS.get(query[index])
@@ -374,7 +406,7 @@ def _spans(query: str, ignored: frozenset[int]) -> tuple[list[str], list[str]] |
         while end >= 0 and (end in ignored or _inside_word(query, end)):
             end = query.find(close, end + 1)  # 구간 안의 "Don't" 같은 말은 구간을 끊지 않는다
         if end < 0:
-            if index in unsure or any(i > index and query[i] == close for i in ignored):
+            if index in unsure or any(i > index and query[i] == close for i in ignored & unsure):
                 return None
             outside.append(query[start:index])
             inside.append(query[index + 1 :])
@@ -391,9 +423,9 @@ def quote_readings(query: str) -> list[tuple[list[str], list[str]]]:
 
     - 여는 부호가 닫히지 않으면 그 뒤 전부를 인용 구간으로 본다. 어디까지가 옮겨 온 글인지 알 수 없을 때 사용자의 말로
       보지 않는 쪽이다(확실하지 않으면 풀지 않는다, 5.1절). 인용 구간 안의 다른 부호는 구간을 끊지 않는다.
-    - 영문 글자·숫자 사이의 ' ’는 아포스트로피다(`_inside_word`). 제목 "Don't Look Up"이 닫히지 않은 인용으로 읽혀
-      뒤의 직접 요청을 삼키면 안 된다(Codex F-088-010).
-    - 영문 낱말 끝의 ' ’는 아포스트로피로도 인용 부호로도 읽힌다("Fans' Choice", "memo'장르는 빼'"). 부호만으로는 가를
+    - 낱말 글자 사이의 ' ’는 아포스트로피다(`_inside_word`). 제목 "Don't Look Up", "Café's Window"가 닫히지 않은
+      인용으로 읽혀 뒤의 직접 요청을 삼키면 안 된다(Codex F-088-010). 한글·한자·가나에 붙은 부호는 인용 부호다.
+    - 낱말 끝의 ' ’는 아포스트로피로도 인용 부호로도 읽힌다("Fans' Choice", "memo'장르는 빼'"). 부호만으로는 가를
       수 없으므로 **성립하는 읽기를 모두** 돌려준다. `own_words`는 어느 읽기에서든 인용 안에만 있는 근거를 버린다.
 
     가리지 못하는 것: 옮겨 온 글이 자기 부호와 같은 부호를 안에 또 쓰면("'장르는 '전부' 없애'") 구간이 거기서 끊겨

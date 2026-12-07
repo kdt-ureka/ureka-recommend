@@ -393,6 +393,16 @@ APOSTROPHES = [  # 영문 낱말의 아포스트로피가 든 문장. 그 뒤(�
     "'Don't Look Up'은 계속 빼고 시간 제한은 풀어줘",  # 짝이 있는 인용 안의 아포스트로피
     "‘Don’t Look Up’은 계속 빼고 시간 제한은 풀어줘",
     "It's와 Don't는 빼고 시간 제한은 풀어줘",  # 아포스트로피가 둘(짝으로 읽으면 사이가 인용이 된다)
+    "Café's Window는 계속 빼고 시간 제한은 풀어줘",  # 악센트가 있는 라틴 글자(Codex F-088-010 재검증)
+    "Zoë's Diary와 L'été는 빼고 시간 제한은 풀어줘",
+    "Beyoncé' 공연 실황은 빼고 시간 제한은 풀어줘",  # 악센트 글자 뒤 낱말 끝
+    "Москва'с는 빼고 시간 제한은 풀어줘",  # 키릴 글자
+    # 짝이 지어진 인용 안의 낱말 끝 아포스트로피는 읽기가 갈리지 않는다(Codex F-088-011): 수와 무관하게 적용
+    "\"Fans' Choice, Kids' Day, Girls' Night, Boys' Trip, Dogs' Life\"는 계속 빼고 시간 제한은 풀어줘",
+    "「Fans' Choice, Kids' Day, Girls' Night, Boys' Trip, Dogs' Life, Cats' Eye」는 빼고 시간 제한은 풀어줘",
+    # 인용 없이 늘어놓아도 읽기를 다 펼쳐 견준다(뒤의 직접 요청은 어느 읽기에서도 인용 밖이다)
+    "Fans' Choice, Kids' Day, Girls' Night, Boys' Trip, Dogs' Life는 빼고 시간 제한은 풀어줘",
+    "Don’t와 It’s와 Fans’ Choice와 Kids’ Day와 Dogs’ Life는 빼고 시간 제한은 풀어줘",  # 여는 ‘가 없는 ’
 ]
 
 
@@ -429,6 +439,17 @@ WORD_FINAL = [  # 영문 낱말 끝의 부호를 아포스트로피로만 읽으
     ("Fans' Choice 말고 튀르키예로 바꿔줘. 메모: '장르는 다 빼'", "장르는 다 빼"),  # 앞에 낱말 끝 아포스트로피
     ("튀르키예로 바꿔줘. 메모: ‘Fans’ Choice 장르는 다 빼’", "장르는 다 빼"),  # 인용 안의 낱말 끝 아포스트로피
     ("튀르키예로 바꿔줘. a' b' c' d' e' 메모: '장르는 다 빼'", "장르는 다 빼"),  # 가를 수 없는 부호가 많다
+    (
+        "튀르키예로 바꿔줘. a' b' c' d' e' f' g' h' i' j' k' 메모: '장르는 다 빼'",
+        "장르는 다 빼",
+    ),  # 펼치는 상한을 넘는다
+    ("튀르키예로 바꿔줘. Café'장르는 다 빼'", "장르는 다 빼"),  # 악센트 글자에 붙여 연 인용
+    ("튀르키예로 바꿔줘. \"Fans' Choice\" 다음 메모: '장르는 다 빼'", "장르는 다 빼"),  # 짝 인용 뒤의 옮겨 온 글
+    ("튀르키예로 바꿔줘. メモ'장르는 다 빼'", "장르는 다 빼"),  # 가나에 붙은 부호는 인용 부호
+    (
+        "튀르키예로 바꿔줘. 메모: ‘Fans’ Kids’ 장르는 다 빼’",
+        "장르는 다 빼",
+    ),  # 여는 ‘ 뒤의 낱말 끝 ’는 닫는 부호일 수 있다
 ]
 
 
@@ -448,6 +469,12 @@ def test_quote_readings_lists_every_reading_that_holds():
     assert followup.quote_readings("'Don't Look Up'은 빼고") == [(["Don't Look Up"], ["", "은 빼고"])]
     # 두 읽기가 모두 성립하면 둘 다 낸다
     assert len(followup.quote_readings("memo'장르는 다 빼'")) == 2
+    # 다른 부호로 짝이 지어진 구간 안의 낱말 끝 부호와, 여는 ‘가 없는 ’는 읽기를 늘리지 않는다
+    assert followup.quote_readings('"Fans\' Choice"는 빼고') == [(["Fans' Choice"], ["", "는 빼고"])]
+    assert followup.quote_readings("Fans’ Choice는 빼고") == [([], ["Fans’ Choice는 빼고"])]
+    # 경계에 영향을 주는 부호가 상한을 넘으면 첫 자리 뒤 전부를 인용 구간으로 본다
+    many = " ".join(f"w{n}'" for n in range(followup.AMBIGUOUS_MAX + 1)) + " 시간 제한은 풀어줘"
+    assert followup.quote_readings(many) == [([many[3:]], ["w0"])]
 
 
 def test_pasted_text_check_applies_only_after_an_unapplied_change():
