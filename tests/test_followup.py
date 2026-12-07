@@ -400,6 +400,8 @@ def test_quoted_spans_splits_by_paired_marks_only():
 
 
 def test_the_note_tells_the_model_about_only_and_pasted_text():
+    # "풀라고 직접 말한 조건만"은 돌려 말한 해제("상관없어요")까지 막았던 문장이다(개발 측정). 다시 넣지 않는다
+    assert "풀라고 직접 말한 조건만" not in followup.NOT_APPLIED_NOTE
     assert (
         "다른 종류의 조건은 풀지 않는다" in followup.NOT_APPLIED_NOTE
         and "release의 근거(quote)로 쓰지 않고" in followup.NOT_APPLIED_NOTE
