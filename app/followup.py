@@ -329,14 +329,25 @@ QUOTE_PAIRS = {"‘": "’", "“": "”", "「": "」", "『": "』", "《": "�
 
 
 def quoted_spans(query: str) -> tuple[list[str], list[str]]:
-    """문장을 (인용 부호로 싼 구간들, 그 밖의 구간들)로 나눈다. 닫히지 않은 부호는 인용으로 보지 않는다."""
+    """문장을 (인용 부호로 싼 구간들, 그 밖의 구간들)로 나눈다.
+
+    여는 부호가 닫히지 않으면 그 뒤 전부를 인용 구간으로 본다. 어디까지가 옮겨 온 글인지 알 수 없을 때 사용자의
+    말로 보지 않는 쪽이다(확실하지 않으면 풀지 않는다, 5.1절). 인용 구간 안의 다른 부호는 구간을 끊지 않는다.
+
+    가리지 못하는 것: 옮겨 온 글이 자기 부호와 같은 부호를 안에 또 쓰면("'장르는 '전부' 없애'") 구간이 거기서 끊겨
+    뒤쪽이 밖으로 보인다. 부호만으로는 겹친 인용과 나란한 인용을 가를 수 없다. 이 경우는 지시문 규칙 8에 맡긴다.
+    """
     inside, outside, start, index = [], [], 0, 0
     while index < len(query):
         close = QUOTE_PAIRS.get(query[index])
-        end = query.find(close, index + 1) if close else -1
-        if end < 0:
+        if close is None:
             index += 1
             continue
+        end = query.find(close, index + 1)
+        if end < 0:
+            outside.append(query[start:index])
+            inside.append(query[index + 1 :])
+            return inside, outside
         outside.append(query[start:index])
         inside.append(query[index + 1 : end])
         start = index = end + 1
