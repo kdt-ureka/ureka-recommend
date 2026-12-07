@@ -6,8 +6,11 @@
 | 요청 | 경로 |
 |---|---|
 | 첫 요청, 이전 해석이 추천이 아닌 요청, 화면 장르 요청 | `interpret.py`의 지금 해석 그대로 |
-| 직전 변경이 적용되지 않은 요청(`previousChangeNotApplied`) | 지금 해석 그대로(5.1절 임시 동작) |
-| 후속·일반, 후속·직전 미지원 안내 | **여기** |
+| 후속·일반, 후속·직전 미지원 안내, 후속·직전 변경 미적용(`previousChangeNotApplied`) | **여기** |
+
+직전 변경이 적용되지 않은 요청은 규칙 뒤에 그 상황을 알리는 문단(`NOT_APPLIED_NOTE`)을 덧붙여 보낸다. 다른 두
+요청에 가는 지시문은 그 문단이 없는 그대로다. 이 요청에서 짧은 동의나 대상을 가리키기만 한 해제처럼 무엇을
+바꿀지 정할 수 없으면, 이번 변경 전체를 보류하고 대상 불명 안내로 끝낸다(5.1절).
 
 이 모듈은 사용자 문장을 해석하지 않는다. 모델이 낸 표시(`set`·`release`·`detail_intent`)와 요청의 칸만 본다.
 문장은 한 군데에서만 쓴다: 모델이 해제마다 적은 근거 구절(`quote`)이 문장에 글자 그대로 있는지 대조한다
@@ -42,6 +45,9 @@ WIRE_GROUPS = tuple(name for name in revise.GROUPS if name != "runtime")
 PROMPT = (Path(__file__).parent / "prompts" / f"{PROMPT_VERSION}.txt").read_text(encoding="utf-8")
 RULES = PROMPT.replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
 EXAMPLES = prompt_examples.load(PROMPT_VERSION)
+# 직전 변경이 적용되지 않은 요청에만 지시문 끝에 덧붙이는 문단과, 그 요청의 <직전 안내> 값
+NOT_APPLIED_NOTE = (Path(__file__).parent / "prompts" / f"{PROMPT_VERSION}.not-applied.txt").read_text(encoding="utf-8")
+NOT_APPLIED = "CHANGE_NOT_APPLIED"
 
 # 값은 항상 문자열 배열이다(단일 값은 원소 하나). Gemini 응답 스키마가 공용체 값을 받지 못해서다.
 # 정수·불리언은 revise.parse_wire가 필드 종류에 따라 바꾼다.
@@ -134,15 +140,21 @@ HOUR_WORDS = {"한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5}
 
 
 def applies(request: RagRequest, settings: Settings) -> bool:
-    """이 요청을 변경 표시 경로(후속·일반, 후속·직전 미지원 안내)로 해석하는가. 스위치와 요청의 칸만 본다."""
+    """이 요청을 변경 표시 경로(이전 추천·수정 해석이 있는 후속 요청)로 해석하는가. 스위치와 요청의 칸만 본다."""
     previous = request.previousInterpretation
     return (
         settings.followup_marks_enabled
         and request.requestKind == "CHAT"
         and previous is not None
         and previous.intent in ("recommend", "refine")
-        and not request.previousChangeNotApplied
     )
+
+
+def notice_text(request: RagRequest) -> str:
+    """모델 입력의 <직전 안내> 값. 미지원 조건 안내의 코드, 변경 미적용 안내의 표시, 둘 다 아니면 "없음"."""
+    if request.previousChangeNotApplied:
+        return NOT_APPLIED
+    return request.previousConditionNoticeCode or "없음"
 
 
 def user_input(request: RagRequest, labels: dict[str, dict[str, str]]) -> str:
@@ -161,15 +173,15 @@ def user_input(request: RagRequest, labels: dict[str, dict[str, str]]) -> str:
         # 이전 공개 조건에만 있는 장르는 <이전 조건>의 필터에도 <선택 조건>에도 없다. 보여 주지 않으면 모델이
         # "없는 것은 풀지 않는다"는 규칙에 따라 그 장르의 해제를 표시하지 못한다
         lines.append(f"<이전 선택 조건>장르: {', '.join(carried)}</이전 선택 조건>")
-    lines.append(f"<직전 안내>{request.previousConditionNoticeCode or '없음'}</직전 안내>")
+    lines.append(f"<직전 안내>{notice_text(request)}</직전 안내>")
     return "\n".join(lines)
 
 
 def situations(request: RagRequest, labels: dict[str, dict[str, str]]) -> frozenset[str]:
     """예시를 고르는 데 쓰는 요청 상황. 요청의 칸만 보고 사용자 문장은 보지 않는다."""
     found = set()
-    if request.previousConditionNoticeCode:
-        found.add("notice")
+    if request.previousConditionNoticeCode or request.previousChangeNotApplied:
+        found.add("notice")  # 직전 응답이 안내였다. 안내를 가리키는 말의 표시 약속(@unspecified)을 보인다
     if shown_genres(request, labels):
         found.add("selected")
     return frozenset(found)
@@ -190,9 +202,14 @@ def shown_genres(request: RagRequest, labels: dict[str, dict[str, str]]) -> list
 
 
 @functools.cache
-def system(found: frozenset[str] = frozenset(prompt_examples.SITUATIONS)) -> str:
-    """모델에 보내는 지시문: 규칙 + 이 상황의 예시. 상황을 주지 않으면 예시를 모두 붙인 글이다."""
-    return RULES + "\n" + prompt_examples.render(prompt_examples.pick(EXAMPLES, found))
+def system(found: frozenset[str] = frozenset(prompt_examples.SITUATIONS), not_applied: bool = False) -> str:
+    """모델에 보내는 지시문: 규칙 + 이 상황의 예시. 상황을 주지 않으면 예시를 모두 붙인 글이다.
+
+    `not_applied`는 직전 변경이 적용되지 않은 요청이다. 그 요청에만 끝에 문단 하나를 덧붙인다. 다른 요청의 지시문은
+    글자 하나 바뀌지 않는다.
+    """
+    text = RULES + "\n" + prompt_examples.render(prompt_examples.pick(EXAMPLES, found))
+    return text + "\n" + NOT_APPLIED_NOTE if not_applied else text
 
 
 def carried_genre_names(request: RagRequest, labels: dict[str, dict[str, str]]) -> list[str]:
@@ -376,14 +393,17 @@ def apply_marks(request: RagRequest, marks: revise.Marks, labels: dict) -> tuple
     """
     previous = request.previousInterpretation
     assert previous is not None
-    code = request.previousConditionNoticeCode
-    revised = revise.apply(lower_view(request, previous, labels), marks, notice_code=code)
+    context = {
+        "notice_code": request.previousConditionNoticeCode,
+        "change_not_applied": bool(request.previousChangeNotApplied),
+    }
+    revised = revise.apply(lower_view(request, previous, labels), marks, **context)
     if revised.mark_errors and marks.detail_intent == "same_again":
-        alone = revise.apply(lower_view(request, previous, labels, screen_runtime=False), marks, notice_code=code)
+        alone = revise.apply(lower_view(request, previous, labels, screen_runtime=False), marks, **context)
         if not alone.mark_errors and alone.outcome == "no_change":
             marks = copy.copy(marks)
             marks.detail_intent = "change"
-            revised = revise.apply(lower_view(request, previous, labels), marks, notice_code=code)
+            revised = revise.apply(lower_view(request, previous, labels), marks, **context)
     return marks, revised
 
 
@@ -774,6 +794,15 @@ def interpreted(
         "outer_intent": intent,
         "prompt_version": PROMPT_VERSION,
     }
+    if request.previousChangeNotApplied and revised.outcome == "held" and intent in ("recommend", "refine", "clarify"):
+        # 직전 변경이 적용되지 않은 요청에서 이번 변경을 보류했다: 짧은 동의, 대상을 가리키기만 한 해제, 지금 조건에
+        # 없는 대상의 해제, 서로 어긋난 표시. 조건을 풀거나 바꾸지 않고 대상 불명 안내로 끝낸다. 상한 검사보다 먼저이고
+        # 되묻기여도 이 안내가 먼저다(5.1절). 해석은 요청의 이전 해석 그대로다
+        notice = base._change_notice(request, metrics, condition_notice.TARGET_UNSPECIFIED)
+        notice.changes = dict(revised.changes) or {"held": {"all": True}}
+        for name, value in extras.items():
+            setattr(notice, name, value)
+        return notice
     zero_ok = frozenset(name for name in revise.RUNTIME_FIELDS if revised.conditions.get(name) == 0)
     # 모델이 쓴 문장의 형식(길이 상한 등)은 쓰지 않을 문장이어도 여기서 검사한다(자르거나 넘기지 않고 502)
     _, cleaned, said, question = base.clean(
@@ -870,7 +899,7 @@ async def interpret(
     raw, metrics = await generate_json(
         app,
         settings,
-        system(situations(request, labels)),
+        system(situations(request, labels), bool(request.previousChangeNotApplied)),
         user_input(request, labels),
         RESPONSE_SCHEMA,
         deadline,

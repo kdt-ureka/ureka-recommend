@@ -82,8 +82,6 @@ NOTICE_TARGETS = {
     "EPISODE_TARGET_UNSUPPORTED": ("scope_note",),
     "TV_RUNTIME_UNSUPPORTED": RUNTIME_FIELDS,
 }
-# 변경 미적용(F) 요청에서 인정하는 해제 대상: 미지원 조건 종류, 공통 장르 이름, 저장된 인물(임시 계약, 5.1절)
-F_RELEASABLE = ("reference_titles", "exclude_titles", "scope_note", "genres_any", "genres_all", "genres_none", "people")
 WIRE_REF = "@unspecified"  # 응답 스키마에서 `ref: unspecified`를 나타내는 field 값
 INT_FIELDS = (
     "runtime_min",
@@ -133,7 +131,7 @@ class Revised:
     conditions: dict
     changes: dict
     outcome: str  # "applied" | "held"(대상 불명·표시 오류 보류) | "no_change"
-    hold_code: str | None = None  # "CONDITION_TARGET_UNSPECIFIED"(F의 대상 불명)일 때만
+    hold_code: str | None = None  # "CONDITION_TARGET_UNSPECIFIED"(변경 미적용 요청의 대상 불명)일 때만
     mark_errors: list[str] = field(default_factory=list)
     ignored: list[str] = field(default_factory=list)
     # 이번 문장이 값을 새로 정하거나 바꾼 조건(출처·가산점 명시 판정용). 이미 있는 값을 같은 값으로 다시 적은
@@ -431,15 +429,17 @@ def apply(previous: dict, marks: Marks, *, notice_code: str | None = None, chang
     refs = [r for r in marks.releases if r.field is None]
     explicit_releases = [r for r in marks.releases if r.field is not None]
 
-    # ---- F: 문맥 단락 규칙(상한·미지원 판정보다 먼저, 5.1절)
-    if context == "F":
+    # ---- F: 문맥 단락 규칙(상한·미지원 판정보다 먼저, 5.1절 "previousChangeNotApplied 요청의 해제·변경 판정")
+    # 직전 응답이 특정 조건을 가리킨 안내가 아니라서, 짧은 동의와 대상을 가리키기만 한 해제는 무엇을 바꿀지 정할
+    # 수 없다. 같은 문장에 새 조건이 있어도 이번 변경 전체를 보류한다. 대상을 이름으로 말한 해제는 조건의 종류와
+    # 관계없이(묶음 이름 포함) 아래에서 적용하고, 값을 바꾸는 표시도 다른 문맥과 똑같이 적용한다.
+    # 새로 시작(new·restart)은 이전 조건을 버리는 말이라 이 규칙의 대상이 아니다(이름을 적은 해제는 아래에서 무시된다)
+    if context == "F" and marks.detail_intent not in ("new", "restart"):
         agree = marks.detail_intent == "agree_unclear" and not marks.releases
-        # 묶음 이름(장르 전체·시간 전체 등)과 인정 대상 밖 필드는 대상이 분명해 보여도 보류한다(임시 계약)
-        unrecognized = [r for r in explicit_releases if r.field not in F_RELEASABLE]
-        # 인정 대상이어도 지금 조건에 없는 대상을 풀겠다는 말은 대상을 특정할 수 없는 것이라 보류한다.
+        # 지금 조건에 없는 대상을 풀겠다는 말은 대상을 특정할 수 없는 것이라 보류한다.
         # 같은 말도 C·N에서는 무효 연산으로 무시한다
-        unrecognized += [r for r in explicit_releases if r.field in F_RELEASABLE and not _target_present(previous, r)]
-        if agree or refs or unrecognized:
+        absent = [r for r in explicit_releases if not _target_present(previous, r)]
+        if agree or refs or absent:
             held = {"all": True}
             new = _held_new(marks)
             if new:
@@ -522,8 +522,6 @@ def apply(previous: dict, marks: Marks, *, notice_code: str | None = None, chang
             name, op, value = s.field, s.op, s.value
             if name in LIST_FIELDS:
                 before = s1.get(name)
-                if name in ("country", "lang") and context == "F" and previous.get(name):
-                    op = "add"  # F: 국가·언어 목록은 이전 값에 합친다(임시 계약)
                 if op == "add":
                     base = list(cond.get(name, []))
                     new_items = [v for v in value if v not in base]
@@ -538,14 +536,6 @@ def apply(previous: dict, marks: Marks, *, notice_code: str | None = None, chang
                     cond[name] = list(value)
             else:
                 before = s1.get(name)
-                if (
-                    context == "F"
-                    and name not in RUNTIME_FIELDS
-                    and previous.get(name) is not None
-                    and _present(previous, name)
-                ):
-                    ignored.append(f"F_KEEP_PREVIOUS:{name}")  # 이미 있던 스칼라는 이전 값을 유지(시간 경계 예외)
-                    continue
                 if _present(s1, name) and before == value:
                     cond[name] = value
                     continue  # 같은 값 재명시: 변화 없음

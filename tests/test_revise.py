@@ -193,11 +193,18 @@ def test_F_recognized_explicit_release_applies():
 
 
 @pytest.mark.parametrize(
-    "name,value",
-    [("runtime_max", 120), ("release_year_min", 2010), ("country", ["KR"]), ("rating_max", "15"), ("genres", None)],
+    "name,value,gone",
+    [
+        ("runtime_max", 120, ["runtime_max"]),
+        ("release_year_min", 2010, ["release_year_min"]),
+        ("country", ["KR"], ["country"]),
+        ("rating_max", "15", ["rating_max"]),
+        ("genres", None, ["genres_any"]),  # 묶음 이름("장르 조건은 빼줘")
+        ("release_year", None, ["release_year_min"]),
+    ],
 )
-def test_F_unrecognized_explicit_release_is_held(name, value):
-    # 계약이 정하지 않은 경우(임시로 보류한다). 묶음 이름 genres도 보류
+def test_F_a_supported_condition_released_by_name_is_applied(name, value, gone):
+    # 대상이 분명한 해제는 조건의 종류와 관계없이 적용한다(5.1절, docs#144). 말하지 않은 조건은 그대로다
     prev = {
         "media": "movie",
         "runtime_max": 120,
@@ -207,31 +214,48 @@ def test_F_unrecognized_explicit_release_is_held(name, value):
         "genres_any": ["SF"],
     }
     r = apply(prev, marks("release", releases=[Release(name, value)]), change_not_applied=True)
-    assert r.outcome == "held" and r.hold_code == "CONDITION_TARGET_UNSPECIFIED" and r.conditions == prev
+    assert r.outcome == "applied" and r.hold_code is None
+    assert r.conditions == {key: item for key, item in prev.items() if key not in gone}
 
 
-def test_F_keeps_existing_scalar_but_runtime_and_new_fields_apply():
-    prev = {"media": "movie", "rating_max": "15", "runtime_max": 120}
+def test_F_a_named_release_with_a_new_condition_applies_both():
+    # "시간 제한은 빼고 코미디로"
+    prev = {"media": "movie", "runtime_max": 120, "genres_any": ["SF"]}
+    m = marks("release", releases=[Release("runtime_max", None)], sets=[Set("genres_any", "replace", ["코미디"])])
+    r = apply(prev, m, change_not_applied=True)
+    assert r.outcome == "applied" and r.conditions == {"media": "movie", "genres_any": ["코미디"]}
+
+
+def test_F_a_value_the_sentence_changes_is_replaced():
+    # "2010년 이후를 2020년 이후로 바꿔줘", "한국 말고 미국으로", 작품 종류·등급도 다른 문맥과 똑같이 바뀐다
+    prev = {"media": "movie", "rating_max": "15", "release_year_min": 2010, "country": ["KR"]}
     r = apply(
         prev,
         marks(
             "change",
             sets=[
+                Set("release_year_min", "replace", 2020),
+                Set("country", "replace", ["US"]),
                 Set("media", "replace", "series"),
                 Set("rating_max", "replace", "12"),
-                Set("runtime_max", "replace", 90),
-                Set("kids_safe", "replace", True),
             ],
         ),
         change_not_applied=True,
     )
-    assert r.conditions["media"] == "movie" and r.conditions["rating_max"] == "15"  # 이미 있던 스칼라는 이전 값 유지
-    assert r.conditions["runtime_max"] == 90 and r.conditions["kids_safe"] is True  # 시간 경계 예외, 새 필드는 적용
+    assert r.outcome == "applied"
+    assert r.conditions == {"media": "series", "rating_max": "12", "release_year_min": 2020, "country": ["US"]}
 
 
-def test_F_country_lang_merge():
-    r = apply({"country": ["KR"]}, marks("change", sets=[Set("country", "replace", ["US"])]), change_not_applied=True)
+def test_F_a_value_added_to_a_list_keeps_the_previous_values():
+    r = apply({"country": ["KR"]}, marks("change", sets=[Set("country", "add", ["US"])]), change_not_applied=True)
     assert r.conditions["country"] == ["KR", "US"]
+
+
+def test_F_a_fresh_start_is_not_held():
+    # 새로 시작은 이전 조건을 버리는 말이다. 대상 불명 판정의 대상이 아니다
+    m = marks("restart", intent="recommend", sets=[Set("genres_any", "replace", ["코미디"])])
+    r = apply(P_NOTICE, m, change_not_applied=True)
+    assert r.outcome == "no_change" and r.hold_code is None and r.conditions == {"genres_any": ["코미디"]}
 
 
 def test_F_same_again_is_not_target_unspecified():

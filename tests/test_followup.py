@@ -7,7 +7,8 @@
 | 묶음 | 확인하는 것 |
 |---|---|
 | 경로 구분 | 어느 요청이 후보 경로를 타는가(요청의 칸만으로 정한다) |
-| 같은 동작 | 첫 요청·변경 미적용 뒤 요청은 후보를 켜도 지금 해석과 같은 응답이다 |
+| 같은 동작 | 첫 요청과 이전이 되묻기인 요청은 후보를 켜도 지금 해석과 같은 응답이다 |
+| 변경 미적용 뒤 | 직전 변경이 적용되지 않은 요청: 지시문 덧붙임, 대상 불명 보류, 이름으로 말한 해제·값 변경의 적용 |
 | 안내 직후 | 코드별 동의·지시어 해제·명시 해제·우선순위, 검색 전 차단 |
 | 일반 후속 | 추가·변경·해제·재시작·같은 조건 다시, 표시 오류의 보류 |
 | 검색 문장·출처 | 푼 이름 지우기, 이전 문장 유지, 화면 선택 출처 |
@@ -135,7 +136,7 @@ def user_of(fakes, index=0):
         (follow(), True),  # 후속·일반
         (follow(code=EXCLUDE, filters=TV_EXCLUDE), True),  # 후속·직전 미지원 안내
         (body(), False),  # 첫 요청
-        (flagged(), False),  # 직전 변경이 적용되지 않은 요청(5.1절 임시 동작은 지금 해석이 맡는다)
+        (flagged(), True),  # 후속·직전 변경 미적용
         (body(previousInterpretation=interpretation(intent="clarify")), False),  # 이전이 되묻기
         (body(previousInterpretation=interpretation(intent="out_of_scope")), False),
         (body(previousInterpretation=interpretation(intent="title_search")), False),
@@ -180,7 +181,7 @@ def test_follow_up_without_a_notice_says_so_in_the_input(real):  # noqa: F811
     assert "<직전 안내>없음</직전 안내>" in user_of(fakes)
 
 
-@pytest.mark.parametrize("payload", [body(), flagged(), body(previousInterpretation=interpretation(intent="clarify"))])
+@pytest.mark.parametrize("payload", [body(), body(previousInterpretation=interpretation(intent="clarify"))])
 def test_other_requests_call_the_current_prompt(real, payload):  # noqa: F811
     fakes, response = go(real, model_output(intent="clarify", clarify_question="어떤 작품을 찾으세요?"), payload)
     assert system_of(fakes) == interpret.SYSTEM
@@ -188,7 +189,7 @@ def test_other_requests_call_the_current_prompt(real, payload):  # noqa: F811
     assert response.json()["metadata"]["promptVersions"]["interpret"] == "interp-v3.2.1"
 
 
-# 같은 동작: 후보를 켜도 첫 요청과 변경 미적용 뒤 요청은 지금 해석과 같다 ---------------------------
+# 같은 동작: 후보를 켜도 첫 요청과 이전이 되묻기인 요청은 지금 해석과 같다 ---------------------------
 
 
 SAME_CASES = {
@@ -196,11 +197,6 @@ SAME_CASES = {
     "첫 요청·되묻기": (body(query="음"), model_output(intent="clarify", clarify_question="어떤 기분이세요?")),
     "첫 요청·서비스 밖": (body(query="날씨"), model_output(intent="out_of_scope")),
     "첫 요청·제목 제외 안내": (body(), model_output(exclude_titles=["어느 날"])),
-    "변경 미적용·짧은 동의": (flagged("응"), model_output(intent="refine")),
-    "변경 미적용·새 조건": (
-        flagged("스릴러도 넣어 줘"),
-        model_output(intent="refine", filters={"media": "tv", "genres_any": ["로맨스", "스릴러"], "runtime_max": 40}),
-    ),
     "이전이 되묻기": (
         body(previousInterpretation=interpretation(intent="clarify")),
         model_output(filters={"genres_any": ["액션"]}),
@@ -209,7 +205,7 @@ SAME_CASES = {
 
 
 @pytest.mark.parametrize("name", SAME_CASES)
-def test_candidate_does_not_change_first_requests_or_requests_after_an_unapplied_change(real, monkeypatch, name):  # noqa: F811
+def test_candidate_does_not_change_first_requests(real, monkeypatch, name):  # noqa: F811
     payload, output = SAME_CASES[name]
     results = []
     for enabled in ("true", "false"):
@@ -219,6 +215,159 @@ def test_candidate_does_not_change_first_requests_or_requests_after_an_unapplied
         data.get("metadata", {}).get("execution", {}).get("interpret", {}).pop("latencyMs", None)
         results.append((response.status_code, data, system_of(fakes), user_of(fakes)))
     assert results[0] == results[1]
+
+
+# 변경 미적용 뒤(직전 응답이 "이번 변경은 적용되지 않았다"는 안내였던 요청, 5.1절) --------------------------
+
+MOVIE = {"media": "movie", "runtimeMax": 120, "ratingMax": "15", "releaseYearMin": 2010, "countries": ["KR"]}
+RULES_SHA = "6723fee69130aafb01e0863cddf4a7214a5da94b084ad5b1327842feb1a9fd33"
+EXAMPLES_SHA = "47bcd5e4b419686cc76fe30947de0884d74a23cdcb61711d0f93d10ce23bc002"
+
+
+def held(real, output, payload):  # noqa: F811
+    fakes, response = go(real, output, payload)
+    return assert_change_notice(fakes, response, payload, condition_notice.TARGET_UNSPECIFIED)
+
+
+def test_a_request_after_an_unapplied_change_gets_the_note_and_says_so_in_the_input(real):  # noqa: F811
+    fakes, response = go(real, wire(detail_intent="agree_unclear"), flagged("응"))
+    assert system_of(fakes) == followup.system(frozenset({"notice"}), True)
+    assert system_of(fakes).endswith(followup.NOT_APPLIED_NOTE)
+    assert f"<직전 안내>{followup.NOT_APPLIED}</직전 안내>" in user_of(fakes)
+    assert response.json()["metadata"]["promptVersions"]["interpret"] == "interp-change-v1"
+
+
+@pytest.mark.parametrize("found", [(), ("notice",), ("selected",), ("notice", "selected")])
+def test_other_follow_ups_get_the_same_instruction_as_before(found):
+    # 규칙 파일과 예시 파일은 그대로이고, 다른 요청의 지시문에는 덧붙임 문단이 들어가지 않는다
+    import hashlib
+    from pathlib import Path
+
+    from app import prompt_examples
+
+    prompts = Path(followup.__file__).parent / "prompts"
+    assert hashlib.sha256((prompts / "interp-change-v1.txt").read_bytes()).hexdigest() == RULES_SHA
+    assert hashlib.sha256((prompts / "interp-change-v1.examples.yaml").read_bytes()).hexdigest() == EXAMPLES_SHA
+    picked = prompt_examples.pick(followup.EXAMPLES, frozenset(found))
+    text = followup.system(frozenset(found))
+    assert text == followup.RULES + "\n" + prompt_examples.render(picked)
+    assert followup.NOT_APPLIED_NOTE not in text and followup.NOT_APPLIED not in text
+
+
+def test_requests_without_the_flag_never_send_the_note(real):  # noqa: F811
+    for payload in (follow(), follow(code=EXCLUDE, filters=TV_EXCLUDE)):
+        fakes, _ = go(real, wire(), payload)
+        assert followup.NOT_APPLIED_NOTE not in system_of(fakes) and followup.NOT_APPLIED not in user_of(fakes)
+
+
+def test_with_the_switch_off_the_flagged_request_is_read_by_the_current_prompt(real, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("FOLLOWUP_MARKS_ENABLED", "false")
+    fakes, response = go(real, model_output(intent="refine"), flagged("응"))
+    assert system_of(fakes) == interpret.SYSTEM
+    assert_change_notice(fakes, response, flagged("응"), condition_notice.TARGET_UNSPECIFIED)
+    assert response.json()["metadata"]["promptVersions"]["interpret"] == "interp-v3.2.1"
+
+
+@pytest.mark.parametrize(
+    ("query", "output"),
+    [
+        ("응", wire(detail_intent="agree_unclear")),  # 짧은 동의
+        ("응", wire(intent="clarify", detail_intent="agree_unclear", clarify_question="무엇을 바꿀까요?")),
+        ("그 조건은 빼줘", wire(detail_intent="release", release=[REF])),  # 지시어만 있는 해제
+        ("그 조건은 빼줘", wire(detail_intent="agree_unclear", release=[REF])),
+        # 지시어 해제에 새 조건이 함께 와도 새 조건을 적용하지 않는다
+        (
+            "그 조건은 빼고 스릴러도 넣어 줘",
+            wire(detail_intent="release", release=[REF], set=[add("genres_any", "스릴러")]),
+        ),
+        # 지금 조건에 없는 대상을 풀겠다는 말
+        ("새벽의 항구 제외는 빼줘", wire(detail_intent="release", release=[drop("exclude_titles", "새벽의 항구")])),
+        ("연도 조건은 빼줘", wire(detail_intent="release", release=[drop("release_year")])),
+        # 서로 어긋난 표시
+        ("코미디", wire(detail_intent="agree_unclear", set=[add("genres_any", "코미디")])),
+        ("다시", wire(detail_intent="same_again", set=[add("genres_any", "코미디")])),
+    ],
+)
+def test_what_cannot_be_decided_after_an_unapplied_change_is_held_with_the_notice(real, query, output):  # noqa: F811
+    held(real, output, flagged(query))
+
+
+def test_a_held_change_is_not_measured_against_the_limits(real):  # noqa: F811
+    # 대상 불명 보류는 상한 검사보다 먼저다. 보류한 새 조건이 상한을 넘겨도 대상 불명 안내다
+    many = [f"배우 {index}" for index in range(101)]  # 목록 상한은 100이다
+    output = wire(detail_intent="release", release=[REF], set=[add("people", *many)])
+    held(real, output, flagged("그 조건은 빼고 이 배우들도 넣어 줘"))
+
+
+@pytest.mark.parametrize(
+    ("query", "output", "gone"),
+    [
+        ("시간 제한은 빼줘", wire(detail_intent="release", release=[drop("runtime_max")]), {"runtimeMax"}),
+        ("연도 조건은 빼줘", wire(detail_intent="release", release=[drop("release_year")]), {"releaseYearMin"}),
+        ("국가 조건은 풀어 줘", wire(detail_intent="release", release=[drop("country")]), {"countries"}),
+        ("등급 제한은 없애 줘", wire(detail_intent="release", release=[drop("rating_max")]), {"ratingMax"}),
+    ],
+)
+def test_a_supported_condition_released_by_name_is_applied_after_an_unapplied_change(query, output, gone):
+    result = read(flagged(query, MOVIE), output)
+    assert result.change_code is None and result.interpretation["intent"] == "refine"
+    filters = result.interpretation["filters"]
+    assert set(MOVIE) - set(filters) == gone
+    assert {key: filters[key] for key in set(MOVIE) - gone} == {key: MOVIE[key] for key in set(MOVIE) - gone}
+
+
+def test_a_named_release_with_a_new_condition_applies_both_after_an_unapplied_change():
+    output = wire(detail_intent="release", release=[drop("runtime_max")], set=[add("genres_any", "코미디")])
+    filters = read(flagged("시간 제한은 빼고 코미디로", MOVIE), output).interpretation["filters"]
+    assert "runtimeMax" not in filters and filters["genresAny"] == [35] and filters["countries"] == ["KR"]
+
+
+def test_a_changed_value_replaces_the_previous_one_after_an_unapplied_change():
+    output = wire(detail_intent="change", set=[put("release_year_min", "2020"), put("country", "US")])
+    filters = read(flagged("2010년 이후를 2020년 이후로, 한국 말고 미국으로", MOVIE), output).interpretation["filters"]
+    assert filters["releaseYearMin"] == 2020 and filters["countries"] == ["US"]
+    assert filters["runtimeMax"] == 120 and filters["ratingMax"] == "15"  # 말하지 않은 조건은 그대로다
+
+
+def test_taking_something_out_of_the_results_adds_an_exclusion_after_an_unapplied_change():
+    output = wire(detail_intent="change", set=[add("genres_none", "공포")])
+    filters = read(flagged("공포는 안 나오게 해 줘", MOVIE), output).interpretation["filters"]
+    assert filters["genresNone"] == [27] and {key: filters[key] for key in MOVIE} == MOVIE
+
+
+def test_the_tv_runtime_released_by_name_is_applied_after_an_unapplied_change(real):  # noqa: F811
+    # TV 시간 조건을 푸는 말도 시간만 푼다. 남은 제목 제외는 다음 안내로 이어진다
+    output = wire(detail_intent="release", release=[drop("runtime_max")])
+    fakes, response = go(real, output, flagged("시간 제한은 빼줘"))
+    data = notice(response, EXCLUDE)
+    assert "runtimeMax" not in data["interpretation"]["filters"]
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["어느 날"]
+
+
+def test_asking_for_more_after_an_unapplied_change_keeps_the_conditions(real):  # noqa: F811
+    # "다른 3편 추천해 줘"는 대상 불명이 아니다. 조건을 그대로 두고 남은 미지원 조건의 안내로 이어진다
+    fakes, response = go(real, wire(detail_intent="same_again"), flagged("다른 3편 추천해 줘"))
+    data = notice(response, EXCLUDE)
+    assert data["interpretation"]["filters"] == flagged()["previousInterpretation"]["filters"]
+
+
+def test_a_fresh_start_after_an_unapplied_change_is_not_held():
+    output = wire(intent="recommend", detail_intent="restart", set=[put("genres_any", "코미디")])
+    result = read(flagged("처음부터 다시, 코미디로"), output)
+    assert result.change_code is None and result.interpretation["filters"] == {"genresAny": [35]}
+
+
+def test_a_change_that_still_exceeds_the_limits_after_an_unapplied_change_ends_with_the_limit_notice(real):  # noqa: F811
+    many = [f"배우 {index}" for index in range(101)]  # 목록 상한은 100이다
+    payload = flagged("이 배우들도 넣어 줘")
+    fakes, response = go(real, wire(detail_intent="change", set=[add("people", *many)]), payload)
+    assert_change_notice(fakes, response, payload, condition_notice.LIMIT_EXCEEDED)
+
+
+@pytest.mark.parametrize("output", [wire(intent="out_of_scope", detail_intent="out_of_scope")])
+def test_a_request_outside_the_service_after_an_unapplied_change_is_answered_as_such(real, output):  # noqa: F811
+    fakes, response = go(real, output, flagged("오늘 날씨 어때"))
+    assert response.status_code == 200 and response.json()["responseType"] == "OUT_OF_SCOPE"
 
 
 # 안내 직후(직전 미지원 조건 안내 코드가 있는 요청) ---------------------------------------------------

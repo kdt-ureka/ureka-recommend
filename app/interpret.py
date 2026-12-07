@@ -393,7 +393,6 @@ NEGATED_RELEASE = re.compile(
 )
 # 제외를 말하는 낱말. 기준 작품 해제 문장에 이 낱말이 있으면 모델이 낸 제외는 진짜 요청일 수 있다
 EXCLUSION_WORDS = re.compile(r"제외|말고|걸러")
-DEMONSTRATIVE = re.compile(r"(그|해당|이|저)\s*(조건|제한|제외|것|거|건)")
 # 문장에 이 낱말이 있으면 그 종류의 조건을 가리킨다
 TYPE_WORDS = {
     "EPISODE_TARGET_UNSUPPORTED": re.compile(r"회차|에피소드|[0-9]\s*화"),
@@ -1099,7 +1098,7 @@ async def interpret(
     from app import followup  # 변경 표시 경로. 이 모듈이 interpret를 가져다 쓰므로 여기서 가져온다
 
     if followup.applies(request, settings):
-        # 후속·일반, 후속·직전 미지원 안내: 모델은 바뀐 것만 표시하고 코드가 이전 조건에 적용한다
+        # 이전 추천·수정 해석이 있는 후속 요청: 모델은 바뀐 것만 표시하고 코드가 이전 조건에 적용한다
         return await followup.interpret(app, settings, request, labels, deadline)
     raw, metrics = await generate_json(
         app,
