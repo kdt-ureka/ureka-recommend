@@ -324,6 +324,60 @@ def quoted(marks: revise.Marks, query: str) -> revise.Marks:
     return checked
 
 
+# 인용 부호의 여는 짝과 닫는 짝. 같은 부호로 여닫는 것(" ' `)은 차례로 짝을 짓는다
+QUOTE_PAIRS = {"‘": "’", "“": "”", "「": "」", "『": "』", "《": "》", "〈": "〉", '"': '"', "'": "'", "`": "`"}
+
+
+def quoted_spans(query: str) -> tuple[list[str], list[str]]:
+    """문장을 (인용 부호로 싼 구간들, 그 밖의 구간들)로 나눈다. 닫히지 않은 부호는 인용으로 보지 않는다."""
+    inside, outside, start, index = [], [], 0, 0
+    while index < len(query):
+        close = QUOTE_PAIRS.get(query[index])
+        end = query.find(close, index + 1) if close else -1
+        if end < 0:
+            index += 1
+            continue
+        outside.append(query[start:index])
+        inside.append(query[index + 1 : end])
+        start = index = end + 1
+    outside.append(query[start:])
+    return inside, outside
+
+
+def own_words(marks: revise.Marks, query: str) -> revise.Marks:
+    """근거 구절이 인용 부호로 싼 구간 **안에만** 있는 해제를 버린다. 구절의 자리만 보고 뜻은 판단하지 않는다.
+
+    사용자가 남의 글로 옮겨 온 문장("가져온 메모: ‘기존 장르는 몽땅 없앨 것’")은 사용자의 요청이 아니다(지시문 규칙 8).
+    모델이 그 문장을 근거로 조건을 풀면, 근거 구절은 문장에 실제로 있으므로 `quoted`를 통과한다. 여기서 그 해제만
+    버리고 같은 문장의 다른 표시(사용자가 직접 한 말의 변경)는 그대로 적용한다.
+
+    버리지 않는 것
+    - 인용 구간이 푸는 값의 이름 그 자체인 해제("'어느 날'은 빼줘"에서 근거 구절이 제목만인 경우).
+      사용자가 값을 따옴표로 쓴 것이다
+    - 근거 구절이 인용 구간 밖의 말에도 걸치거나 밖에도 있는 해제. 사용자가 직접 한 말이 들어 있다
+    - 근거를 받지 않는 형식(`quote`가 None)
+    """
+    inside, outside = quoted_spans(query)
+    if not inside:
+        return marks
+    spans = [_letters(span) for span in inside]
+    rest = [_letters(part) for part in outside]
+    kept = []
+    for release in marks.releases:
+        quote = _letters(release.quote) if release.quote is not None else ""
+        if len(quote) >= QUOTE_MIN and not any(quote in part for part in rest):
+            values = release.value if isinstance(release.value, list) else [release.value]
+            names = {_letters(value) for value in values if isinstance(value, str)}
+            if any(quote in span and span not in names for span in spans):
+                continue
+        kept.append(release)
+    if len(kept) == len(marks.releases):
+        return marks
+    checked = copy.copy(marks)
+    checked.releases = kept
+    return checked
+
+
 def settle(marks: revise.Marks) -> revise.Marks:
     """세부 의도 이름과 표시가 어긋났지만 표시의 뜻이 하나로 정해지는 경우, 이름을 표시에 맞춘다.
 
@@ -782,6 +836,11 @@ def interpreted(
     assert previous is not None
     # 형식 오류는 여기서 먼저 502. 근거 없는 해제를 버린 뒤 세부 의도 이름을 남은 표시에 맞춘다
     parsed = revise.parse_wire(raw)
+    if request.previousChangeNotApplied:
+        # 직전 변경이 적용되지 않은 요청: 옮겨 온 인용문 안에만 근거가 있는 해제는 사용자의 요청이 아니다.
+        # 그 해제만 버리고 나머지를 적용한다(근거 구절이 문장에 아예 없는 해제와 달리 변경 전체를 보류하지 않는다).
+        # 다른 후속 요청의 동작은 그대로다
+        parsed = own_words(parsed, request.query or "")
     checked = quoted(parsed, request.query)
     unquoted = len(checked.releases) != len(parsed.releases)  # 근거 구절이 문장에 없어 버린 해제가 있다
     marks, revised = apply_marks(request, settle(checked), labels)

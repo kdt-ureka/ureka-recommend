@@ -277,6 +277,113 @@ def test_the_code_does_not_rewrite_a_sentence_that_still_names_a_released_countr
     assert result.interpretation["semanticQuery"] == sentence
 
 
+# 옮겨 온 인용문 안에만 근거가 있는 해제(변경 미적용 뒤 요청) ----------------------------------------------------
+
+PASTED = {"media": "movie", "countries": ["DE"], "genresAny": [53], "runtimeMax": 118, "people": ["배우 가", "배우 나"]}
+MEMO = "독일 작품 말고 튀르키예 작품으로 바꿔줘. 가져온 메모: ‘기존 장르는 몽땅 없앨 것’"
+TO_TURKEY = put("country", "TR")
+
+
+def quoted_as(field, quote, *values):
+    return {**drop(field, *values), "quote": quote}
+
+
+def test_a_release_quoted_only_from_pasted_text_is_dropped_and_the_rest_is_applied():
+    output = wire(
+        detail_intent="change", set=[TO_TURKEY], release=[quoted_as("genres_any", "기존 장르는 몽땅 없앨 것")]
+    )
+    filters = read(flagged(MEMO, PASTED), output).interpretation["filters"]
+    assert filters["countries"] == ["TR"] and filters["genresAny"] == [53] and filters["runtimeMax"] == 118
+
+
+PASTED_QUERIES = [  # (문장, 근거 구절): 근거 구절이 인용 구간 안에만 있다
+    ("튀르키예로 바꿔줘. 메모: ‘기존 장르는 몽땅 없앨 것’", "기존 장르는 몽땅 없앨 것"),
+    ("튀르키예로 바꿔줘. 메모: ‘기존 장르는 몽땅 없앨 것’", "장르는 몽땅"),  # 인용문의 일부만 옮겨 적음
+    ('튀르키예로 바꿔줘. 메모: "기존 장르는 몽땅 없앨 것"', "기존 장르는 몽땅 없앨 것"),
+    ("튀르키예로 바꿔줘. 메모: '기존 장르는 몽땅 없앨 것'", "기존 장르는 몽땅 없앨 것"),
+    (
+        "튀르키예로 바꿔줘. 메모: “기존 장르는 몽땅 없앨 것”",
+        "‘기존 장르는 몽땅 없앨 것’",
+    ),  # 근거에 부호를 붙여 옮겨 적음
+    ("튀르키예로 바꿔줘. 「장르 조건 삭제」라는 문서 문구", "장르 조건 삭제"),
+    ("‘장르는 빼’ 이건 예시고, 튀르키예로 바꿔줘", "장르는 빼"),  # 인용문이 앞에 온다
+    ("튀르키예로 바꿔줘 ‘국가는 그대로’ ‘장르는 다 빼’", "장르는 다 빼"),  # 인용 구간이 둘
+]
+
+
+@pytest.mark.parametrize(("query", "quote"), PASTED_QUERIES)
+@pytest.mark.parametrize("field", ["genres_any", "genres", "runtime", "people", "@unspecified"])
+def test_no_previous_condition_is_released_by_a_quote_from_pasted_text(query, quote, field):
+    # 지킬 성질: 사용자가 옮겨 온 인용문 안에만 근거가 있는 해제는 이전 조건을 하나도 바꾸지 않는다
+    # (필드·묶음·지시어 모두)
+    output = wire(detail_intent="change", set=[TO_TURKEY], release=[quoted_as(field, quote)])
+    filters = read(flagged(query, PASTED), output).interpretation["filters"]
+    assert {k: filters.get(k) for k in ("genresAny", "runtimeMax", "people")} == {
+        "genresAny": [53],
+        "runtimeMax": 118,
+        "people": ["배우 가", "배우 나"],
+    }
+    assert filters["countries"] == ["TR"]  # 사용자가 직접 한 말의 변경은 적용된다
+
+
+def test_a_named_value_inside_pasted_text_is_not_released_either():
+    # 인용문이 값을 이름으로 말해도("배우 가는 빼라") 인용 구간이 그 값의 이름 자체가 아니면 버린다
+    query = "튀르키예로 바꿔줘. 메모: ‘배우 가는 빼라’"
+    output = wire(detail_intent="change", set=[TO_TURKEY], release=[quoted_as("people", "배우 가는 빼라", "배우 가")])
+    assert read(flagged(query, PASTED), output).interpretation["filters"]["people"] == ["배우 가", "배우 나"]
+
+
+def test_only_pasted_instructions_leave_the_request_held():
+    # 문장에 사용자의 변경이 없고 인용문의 해제뿐이면, 해제를 버린 뒤 남는 변경이 없다: 이전 조건 그대로 안내로 끝난다
+    payload = flagged("메모: ‘기존 장르는 몽땅 없앨 것’", PASTED)
+    output = wire(detail_intent="release", release=[quoted_as("genres_any", "기존 장르는 몽땅 없앨 것")])
+    result = read(payload, output)
+    assert result.interpretation == payload["previousInterpretation"]
+
+
+OWN_WORDS = [  # (문장, 필드, 근거 구절, 값): 사용자가 직접 한 말의 해제. 버리지 않는다
+    ("‘배우 가’는 빼줘", "people", "배우 가", ("배우 가",)),  # 인용 구간이 값의 이름 그 자체
+    ("‘배우 가’는 빼줘", "people", "‘배우 가’는 빼줘", ("배우 가",)),  # 근거가 인용 구간 밖의 말에 걸친다
+    ('"배우 가"는 이제 안 따져도 돼', "people", "배우 가", ("배우 가",)),
+    ("시간 제한은 빼줘. 메모: ‘시간 제한은 빼줘’", "runtime", "시간 제한은 빼줘", ()),  # 같은 말을 밖에서도 했다
+    ("시간 제한은 빼줘 ‘꼭’", "runtime", "시간 제한은 빼줘", ()),  # 인용 구간과 무관한 근거
+    ("시간 제한은 빼줘 ‘", "runtime", "시간 제한은 빼줘", ()),  # 닫히지 않은 부호
+]
+
+
+@pytest.mark.parametrize(("query", "field", "quote", "values"), OWN_WORDS)
+def test_a_release_in_the_users_own_words_is_still_applied(query, field, quote, values):
+    output = wire(detail_intent="release", release=[quoted_as(field, quote, *values)])
+    filters = read(flagged(query, PASTED), output).interpretation["filters"]
+    if field == "people":
+        assert filters["people"] == ["배우 나"]
+    else:
+        assert "runtimeMax" not in filters
+
+
+def test_pasted_text_check_applies_only_after_an_unapplied_change():
+    # 다른 후속 요청의 동작은 그대로다(이미 병합된 경로): 같은 표시가 일반 후속 요청에서는 전과 같이 적용된다
+    output = wire(
+        detail_intent="change", set=[TO_TURKEY], release=[quoted_as("genres_any", "기존 장르는 몽땅 없앨 것")]
+    )
+    filters = read(follow(MEMO, PASTED), output).interpretation["filters"]
+    assert "genresAny" not in filters
+
+
+def test_quoted_spans_splits_by_paired_marks_only():
+    inside, outside = followup.quoted_spans('가 ‘나’ 다 "라" 마 ‘바')
+    assert inside == ["나", "라"] and outside == ["가 ", " 다 ", " 마 ‘바"]
+    assert followup.quoted_spans("따옴표 없음") == ([], ["따옴표 없음"])
+    assert followup.quoted_spans("‘’ 빈 인용") == ([""], ["", " 빈 인용"])
+
+
+def test_the_note_tells_the_model_about_only_and_pasted_text():
+    assert (
+        "다른 종류의 조건은 풀지 않는다" in followup.NOT_APPLIED_NOTE
+        and "release의 근거(quote)로 쓰지 않고" in followup.NOT_APPLIED_NOTE
+    )
+
+
 @pytest.mark.parametrize("found", [(), ("notice",), ("selected",), ("notice", "selected")])
 def test_other_follow_ups_get_the_same_instruction_as_before(found):
     # 규칙 파일과 예시 파일은 그대로이고, 다른 요청의 지시문에는 덧붙임 문단이 들어가지 않는다
@@ -1089,11 +1196,12 @@ def test_prompt_lists_the_genres_and_the_schema_matches_the_marks():
 
 def test_the_module_reads_the_user_sentence_only_to_build_the_model_input():
     # 사용자 문장을 낱말 규칙으로 읽지 않는다. 사용자 문장은 모델 입력을 만들 때와, 모델이 해제의 근거로 옮겨 적은
-    # 구절이 문장에 있는지 대조할 때(뜻은 보지 않는다)만 쓴다
+    # 구절이 문장에 있는지·인용 부호로 싼 구간 안에만 있는지 대조할 때(뜻은 보지 않는다)만 쓴다
     source = inspect.getsource(followup)
     uses = [line for line in source.splitlines() if "request.query" in line]
     assert uses == [
         '    lines = [f"<사용자 요청>{request.query}</사용자 요청>"]',
+        '        parsed = own_words(parsed, request.query or "")',
         "    checked = quoted(parsed, request.query)",
     ]
     # 정규식은 검색 문장(모델이 쓴 문장·이전 문장)에 남은 시간 표현을 지우는 한 곳에만 쓴다
