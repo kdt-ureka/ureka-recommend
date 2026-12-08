@@ -180,8 +180,9 @@ def genre_names(ids: list[int]) -> list[str]:
 def previous_text(previous: Interpretation, with_exclusions: bool = False) -> str:
     """이전 해석을 프롬프트 출력과 같은 snake_case JSON으로(프롬프트 전략 3-1 `<이전 조건>`).
 
-    `with_exclusions`는 제외 칸이 있는 프롬프트에 보낼 때다. 그때만 country · lang 뒤에 두 칸을 넣는다(스위치가 꺼져
-    있으면 입력이 지금과 글자 하나 다르지 않다).
+    `with_exclusions`는 제외 칸이 있는 프롬프트에 보낼 때다. 그때만, 값이 있는 제외 칸을 country · lang 뒤에 넣는다.
+    빈 칸은 넣지 않는다: 회귀(#90 7단계)에서 빈 두 칸이 늘 붙은 입력이 "같은 조건 다시"를 새 추천으로 바꿨다. 제외가
+    없는 대화의 입력은 스위치가 꺼졌을 때와 글자 하나 다르지 않다.
     """
     data = previous.filters.model_dump(exclude_unset=True)
     filters = {"media": data.get("media", "")}
@@ -200,7 +201,8 @@ def previous_text(previous: Interpretation, with_exclusions: bool = False) -> st
     filters["lang"] = data.get("languages", [])
     if with_exclusions:
         for wire, name in exclusions.WIRE.items():
-            filters[wire] = data.get(name, [])
+            if data.get(name):
+                filters[wire] = data[name]
     state = {
         "intent": previous.intent,
         "filters": filters,

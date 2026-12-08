@@ -93,9 +93,16 @@ def test_switch_off_does_not_show_carried_exclusions_to_the_model():
 def test_switch_on_shows_exclusions_in_the_previous_conditions():
     request = req(prev=previous(countries=["KR"], countriesNone=["JP"]))
     state = json.loads(interpret.previous_text(request.previousInterpretation, with_exclusions=True))
-    assert state["filters"]["countries_none"] == ["JP"] and state["filters"]["lang_none"] == []
+    assert state["filters"]["countries_none"] == ["JP"] and "lang_none" not in state["filters"]
     assert list(state["filters"]).index("countries_none") == list(state["filters"]).index("lang") + 1
     assert '"countries_none":["JP"]' in followup.user_input(request, {}, with_exclusions=True)
+
+
+def test_empty_exclusions_are_not_shown_so_the_input_matches_the_switch_off_input():
+    # 7단계 회귀: 빈 두 칸이 늘 붙은 입력에서 "같은 조건 다시"가 새 추천으로 바뀌었다. 제외가 없으면 입력이 같다
+    request = req("한 편 더 보고 싶다", prev=previous(countries=["KR"]))
+    assert interpret.user_input(request, {}, with_exclusions=True) == interpret.user_input(request, {})
+    assert followup.user_input(request, {}, with_exclusions=True) == followup.user_input(request, {})
 
 
 def test_new_prompts_only_add_the_exclusion_lines():
