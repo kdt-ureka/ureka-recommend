@@ -51,15 +51,28 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
+CountryCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]  # ISO 3166-1 대문자 2자
+
+
 class Preferences(StrictModel):
     genreIds: list[str] = Field(max_length=100)
     ottProviderIds: list[str] = Field(max_length=100)
     eraIds: list[str] = Field(max_length=100)
+    # 선호 국가(ureka-docs#159). 생략은 []와 같다. 형식만 보고, 선택지에 있는지는 chat이 카탈로그로 검사한다.
+    # 검색 함수 v3 전에는 받기만 하고 쓰지 않는다(이슈 #94)
+    countryCodes: list[CountryCode] = Field(default_factory=list, max_length=100)
 
     @field_validator("genreIds", "ottProviderIds", "eraIds")
     @classmethod
     def ids(cls, values: list[str]) -> list[str]:
         return canonical_ids(values)
+
+    @field_validator("countryCodes")
+    @classmethod
+    def unique_countries(cls, values: list[str]) -> list[str]:
+        if len(values) != len(set(values)):
+            raise ValueError("Duplicate country codes")
+        return values
 
 
 class PublicConditions(StrictModel):

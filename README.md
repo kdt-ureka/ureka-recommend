@@ -31,6 +31,12 @@
 - 회원의 행동 기록이라 응답·로그·추적 어디에도 싣지 않습니다.
 - 배포 순서: 이 변경이 있는 recommend를 먼저 배포하고 환경마다 확인한 뒤에 chat이 보내기 시작합니다. 그 전의 recommend는 모르는 필드라 요청 전체를 400으로 거절합니다.
 
+## 선호 국가 받기 (이슈 #94, 공통 스키마 2절 `preferences.countryCodes`)
+
+- **`preferences.countryCodes`(선택):** 온보딩에서 고른 선호 국가입니다(ureka-docs#159). **지금은 받고 형식만 검사하며 추천에는 쓰지 않습니다.** 검색 함수 v2는 국가 취향을 모르므로, v3 호출과 함께 `preference.country_codes`로 넘깁니다.
+- 검사: ISO 3166-1 대문자 2자, 0~100개, 중복 없음. 생략은 `[]`와 같고, 명시 null은 400 `COMMON_INVALID_INPUT`입니다. 형식만 보며, 선택지(8개국)에 있는지는 chat이 content 카탈로그로 검사합니다. `eraIds`는 지금처럼 받습니다(v2로 되돌아갈 때 쓰임).
+- 배포 순서: 이 변경이 있는 recommend를 세 환경에 먼저 배포하고 확인한 뒤에 chat이 보내기 시작합니다. 그 전의 recommend는 모르는 필드라 요청 전체를 400으로 거절합니다.
+
 ## 상한 초과·대상 불명 안내 (이슈 #56, 공통 스키마 2절·5.1절)
 
 - **요청 필드 `previousChangeNotApplied`(선택):** chat이 직전 완료 응답이 아래 두 안내였고 그 앞의 적용된 해석을 복원했을 때만 JSON `true`로 보냅니다. `false`·명시 null·`1`·`"true"`, 장르 추천, 이전 해석이 없거나 recommend/refine이 아닌 경우, `previousConditionNoticeCode`와 함께 온 경우는 400입니다.
