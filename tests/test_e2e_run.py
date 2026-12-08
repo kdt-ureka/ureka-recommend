@@ -895,6 +895,37 @@ def test_key_shaped_words_in_a_request_error_do_not_stop_the_run(data, monkeypat
     assert rows[0]["response"]["aiGenerated"] is False and summary["finished"] is True
 
 
+def test_each_row_keeps_the_candidates_the_model_saw_in_search_order(data, monkeypatch):
+    """추천 검색이 돌려준 관련도·유명작 후보를 순서대로 남긴다(#93). 검색하지 않은 문항은 None이다."""
+    world = World(monkeypatch, THREE)
+    assert start(data, world, "--approve", "calls20") == 0
+    rows = rows_of(data)
+    assert rows[0]["candidates"] == {"relevance": ["movie:101", "movie:102"], "famous": ["movie:121"]}
+    assert rows[1]["candidates"] == rows[0]["candidates"] and rows[2]["candidates"] is None  # q9는 범위 밖 안내
+
+
+def test_readiness_probe_searches_do_not_overwrite_the_candidates():
+    """준비 점검의 검색(관련도 1편)은 후보 기록에 남기지 않는다. 추천 검색의 결과만 남는다."""
+
+    async def search(settings, vector, spec, deadline):
+        count = spec["relevance_limit"] if spec["relevance_limit"] == 1 else 2
+        return {"relevance": [{"content_key": f"movie:{100 + n}"} for n in range(1, count + 1)], "famous": []}
+
+    watch = e2e.SearchWatch()
+    watch.original = search
+    body = {"relevance_limit": e2e.search_module.RELEVANCE_LIMIT, "famous_limit": 5}
+    for spec in (body, {"relevance_limit": 1, "famous_limit": 0}):
+        asyncio.run(watch(None, [], spec, None))
+    assert watch.seen == {"relevance": ["movie:101", "movie:102"], "famous": []}
+
+
+@pytest.mark.parametrize("result", [None, [], {"relevance": "x"}, {"relevance": [1, {"content_key": "movie:1"}]}])
+def test_candidate_keys_of_a_strange_result_do_not_raise(result):
+    """모양이 다른 결과에서도 예외 없이 None·빈 값으로 남긴다. 실패 판정은 서비스의 결과 검사가 한다."""
+    keys = e2e.candidate_keys(result, "relevance")
+    assert keys in (None, [None, "movie:1"])
+
+
 def test_a_question_whose_request_cannot_be_built_is_a_tool_error_and_the_rest_run(monkeypatch):
     """요청을 만들지 못한 문항은 아무것도 보내지 않고 도구 오류로 남는다. 앞뒤 문항은 그대로 돈다."""
     bad = httpx.Response(400, json=BAD_REQUEST)

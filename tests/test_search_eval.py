@@ -27,7 +27,7 @@ def plain(raw, spec):
     """계약 검사 없이 키만 꺼내는 판독기(채점·흐름 시험용). 실제 판독기는 따로 시험한다."""
     make = SimpleNamespace
     return make(
-        relevance=[make(content_key=row["content_key"]) for row in raw["relevance"]],
+        relevance=[make(content_key=row["content_key"], vote_count=row.get("vote_count")) for row in raw["relevance"]],
         famous=[make(content_key=row["content_key"]) for row in raw["famous"]],
         search_record={"semantic_pool_size": raw["metadata"].get("semantic_pool_size")},
     )
@@ -820,3 +820,196 @@ def test_input_files_that_are_not_utf8_are_refused(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="UTF-8이 아니다"):
         search_eval.main(["--data", str(tmp_path), "--run", "r1"])
     assert not (tmp_path / "out").exists()
+
+
+# ---------------------------------------------------------------- 튜닝 실험(#93)
+
+EXP = "exp-pop-000"
+
+
+def experiment_result(spec, weights=(1.0, 0.0, 0.2), popularity=(0.0, 1.0, 0.0), pool=3, policy=EXP):
+    """실험 가중치로 점수를 매기고 그 점수로 줄 세운 결과. 기본값에서 서비스 식(0.85·0.15)이면 2번이 1위가 되고,
+    실험 식(의미만)이면 1번이 1위가 된다. 두 순서가 달라야 "함수가 돌려준 순서를 지킨다"를 볼 수 있다."""
+    raw = make_result(spec, relevance=len(popularity), famous=1, preference=0.0)
+    w_sem, w_pop, w_pref = weights
+    for row, pop in zip(raw["relevance"], popularity, strict=True):
+        parts = row["score_parts"] | {"popularity": pop}
+        row["score_parts"] = parts
+        row["score"] = w_sem * parts["semantic"] + w_pop * parts["popularity"] + w_pref * parts["preference"]
+    raw["relevance"].sort(key=lambda row: (-row["score"], -row["vote_count"], row["content_id"]))
+    raw["metadata"] |= {"policy_version": policy, "semantic_pool_size": pool}
+    return raw
+
+
+def experiment(pool=100, weights=(1.0, 0.0, 0.2)):
+    return search_eval.Experiment(EXP, weights, pool)
+
+
+def test_policy_is_swapped_only_after_the_service_input_check():
+    spec = search_eval.build_spec({}, [], 20, EXP)
+    assert spec["policy_version"] == EXP
+    assert search_eval.build_spec({}, [], 20)["policy_version"] == search_eval.POLICY_VERSION
+
+
+def test_experiment_keeps_the_function_order_and_still_runs_the_service_checks():
+    spec = search_eval.build_spec({}, [], 20, EXP)
+    raw = experiment_result(spec)
+    found = search_eval.parse_experiment(raw, spec, experiment())
+    assert [c.content_key for c in found.relevance] == ["movie:101", "movie:102", "movie:103"]
+    assert [c.content_key for c in found.famous] == ["movie:121"]
+    assert found.policy_version == EXP and found.search_record["semantic_pool_size"] == 3
+    # 같은 값을 서비스 식으로 매기면 2번이 1위다. 실험 순서가 서비스 순서와 다르다는 대조
+    service = sorted(raw["relevance"], key=lambda row: -search_eval.service_score("relevance", row["score_parts"]))
+    assert service[0]["content_key"] == "movie:102"
+    assert raw["relevance"][0]["score"] == 0.9  # 원본 결과는 고치지 않는다
+
+
+def test_experiment_rejects_scores_of_other_weights():
+    spec = search_eval.build_spec({}, [], 20, EXP)
+    with pytest.raises(ValueError, match="실험 정책의 식"):
+        search_eval.parse_experiment(experiment_result(spec), spec, experiment(weights=(0.85, 0.15, 0.2)))
+
+
+def test_experiment_rejects_another_policy_name_or_a_larger_pool():
+    spec = search_eval.build_spec({}, [], 20, EXP)
+    with pytest.raises(ValueError, match="정책"):
+        search_eval.parse_experiment(experiment_result(spec, policy="rag-rerank-v2"), spec, experiment())
+    with pytest.raises(ValueError, match="후보 수"):
+        search_eval.parse_experiment(experiment_result(spec, pool=101), spec, experiment())
+    with pytest.raises(ValueError, match="후보 수"):
+        search_eval.parse_experiment(experiment_result(spec, pool=60), spec, experiment(pool=50))
+
+
+def test_experiment_accepts_a_pool_above_the_service_limit_when_asked():
+    """서비스 검사는 후보 수 100을 넘으면 거절한다. 실험에서 200을 요청했으면 200까지 받는다."""
+    spec = search_eval.build_spec({}, [], 20, EXP)
+    found = search_eval.parse_experiment(experiment_result(spec, pool=200), spec, experiment(pool=200))
+    assert found.search_record["semantic_pool_size"] == 200
+
+
+def test_experiment_rejects_a_broken_order():
+    spec = search_eval.build_spec({}, [], 20, EXP)
+    raw = experiment_result(spec)
+    raw["relevance"].reverse()
+    with pytest.raises(SearchError):
+        search_eval.parse_experiment(raw, spec, experiment())
+
+
+def test_experiment_rejects_what_the_service_check_rejects():
+    """실험값 밖의 검사(여기서는 같은 시리즈 두 편)는 서비스 검사가 그대로 잡는다."""
+    spec = search_eval.build_spec({}, [], 20, EXP)
+    raw = experiment_result(spec)
+    for row in raw["relevance"][:2]:
+        row["collection_id"] = 7
+    with pytest.raises(SearchError):
+        search_eval.parse_experiment(raw, spec, experiment())
+
+
+def test_p_at_3_counts_the_first_three_only():
+    result = search_eval.score(["movie:1", "movie:2", "movie:3", "movie:4"], {"movie:1", "movie:4"}, {"movie:2": 2})
+    assert result["P@3"] == pytest.approx(2 / 3)
+    assert search_eval.score(["movie:1"], {"movie:1"}, {})["P@3"] == pytest.approx(1 / 3)  # 분모는 3
+
+
+def test_fame_counts_obscure_titles_and_the_median():
+    votes = [0, 5, 9, 10, None, 100, 1000, 3, 50, 20, 7]
+    result = search_eval.fame(votes)
+    assert result["10표 미만(상위 3)"] == 1.0
+    assert result["10표 미만(상위 10)"] == 0.5  # 0·5·9·없음(0)·3 = 5편
+    assert result["투표 수 중앙값(상위 10)"] == 9.5
+    assert search_eval.fame([]) == dict.fromkeys(search_eval.FAME)
+
+
+def test_summary_averages_fame_only_over_questions_with_results():
+    rows = [
+        {**dict.fromkeys(search_eval.METRICS, 0.0), "판정 커버리지": None, **search_eval.fame([])},
+        {**dict.fromkeys(search_eval.METRICS, 1.0), "판정 커버리지": 1.0, **search_eval.fame([1, 2, 3])},
+    ]
+    block = search_eval.summarize(rows)
+    assert block["P@3"] == 0.5 and block["10표 미만(상위 3)"] == 1.0 and block["투표 수 중앙값(상위 10)"] == 2.0
+
+
+class ExperimentDatabase(FakeDatabase):
+    pools: list = []
+
+    def search(self, vector, spec, pool=None):
+        self.pools.append((pool, spec["policy_version"]))
+        return experiment_result(spec, pool=pool or 3, policy=spec["policy_version"])
+
+    def policy_weights(self, policy):
+        return (1.0, 0.0, 0.2)
+
+
+def test_main_runs_an_experiment_and_records_it(tmp_path, monkeypatch):
+    write_inputs(tmp_path)
+    ExperimentDatabase.pools = []
+    monkeypatch.setattr(search_eval, "Database", ExperimentDatabase)
+    assert search_eval.main(["--data", str(tmp_path), "--run", "e1", "--policy", EXP, "--pool", "50"]) == 0
+    summary = json.loads((tmp_path / "out" / "e1" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["errors"] == [] and ExperimentDatabase.pools == [(50, EXP)]
+    assert summary["policy"] == EXP and summary["experiment"] == {
+        "policy": EXP,
+        "weights": {"semantic": 1.0, "popularity": 0.0, "preference": 0.2},
+        "pool": 50,
+        "function": search_eval.EXPERIMENT_FUNCTION,
+    }
+    line = json.loads((tmp_path / "out" / "e1" / "results.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert line["relevance"][0] == "movie:101" and len(line["relevanceVotes"]) == 3
+
+
+def test_main_without_options_records_no_experiment(tmp_path, monkeypatch):
+    write_inputs(tmp_path)
+    monkeypatch.setattr(search_eval, "Database", FakeDatabase)
+    assert search_eval.main(["--data", str(tmp_path), "--run", "r1"]) == 0
+    summary = json.loads((tmp_path / "out" / "r1" / "summary.json").read_text(encoding="utf-8"))
+    assert "experiment" not in summary and summary["policy"] == search_eval.POLICY_VERSION
+    assert "P@3" in summary["전체"] and "10표 미만(상위 10)" in summary["전체"]
+
+
+@pytest.mark.parametrize(("args", "message"), [(["--pool", "0"], "1~1000"), (["--pool", "10"], "--limit 이상")])
+def test_pool_out_of_range_stops_before_the_database(tmp_path, monkeypatch, args, message):
+    write_inputs(tmp_path)
+    monkeypatch.setattr(search_eval, "Database", ExperimentDatabase)
+    with pytest.raises(SystemExit, match=message):
+        search_eval.main(["--data", str(tmp_path), "--run", "e2", *args])
+    assert not (tmp_path / "out").exists()
+
+
+def test_docker_search_calls_the_experiment_function_with_the_pool(monkeypatch):
+    db = search_eval.Database("box", "content_db", "catalog")
+    statements = []
+    monkeypatch.setattr(db, "rows", lambda statement: statements.append(statement) or [["{}"]])
+    db.search([0.5], {"a": 1}, 50)
+    db.search([0.5], {"a": 1})
+    assert "rag.search_contents_v2_exp(" in statements[0] and statements[0].endswith("::jsonb, 50);")
+    assert "rag.search_contents_v2(" in statements[1] and statements[1].endswith("::jsonb);")
+
+
+@pytest.mark.parametrize(
+    ("rows", "message"),
+    [([], "DB에 없다"), ([["0.85", "0.15", "0", "shift_scale_v1"]], "minmax_pool_v1")],
+)
+def test_policy_weights_refuse_missing_or_v1_policies(monkeypatch, rows, message):
+    db = search_eval.Database("box", "content_db", "catalog")
+    monkeypatch.setattr(db, "rows", lambda statement: rows)
+    with pytest.raises(SystemExit, match=message):
+        db.policy_weights(EXP)
+
+
+def test_policy_weights_refuse_names_that_could_break_the_sql(monkeypatch):
+    db = search_eval.Database("box", "content_db", "catalog")
+    monkeypatch.setattr(db, "rows", lambda statement: pytest.fail("DB를 부르면 안 된다"))
+    with pytest.raises(SystemExit, match="정책 이름"):
+        db.policy_weights("x'; drop table y; --")
+    monkeypatch.setattr(db, "rows", lambda statement: [["1.0000", "0.0000", "0.2000", "minmax_pool_v1"]])
+    assert db.policy_weights(EXP) == (1.0, 0.0, 0.2)  # 비활성 실험 정책도 받는다(활성 여부는 묻지 않는다)
+
+
+def test_policy_only_runs_the_experiment_function_with_the_service_pool(tmp_path, monkeypatch):
+    """--policy만 주면 후보 수는 서비스와 같은 100이고, 비활성 정책을 받는 실험용 함수를 부른다."""
+    write_inputs(tmp_path)
+    ExperimentDatabase.pools = []
+    monkeypatch.setattr(search_eval, "Database", ExperimentDatabase)
+    assert search_eval.main(["--data", str(tmp_path), "--run", "e3", "--policy", EXP]) == 0
+    summary = json.loads((tmp_path / "out" / "e3" / "summary.json").read_text(encoding="utf-8"))
+    assert ExperimentDatabase.pools == [(100, EXP)] and summary["experiment"]["pool"] == 100
