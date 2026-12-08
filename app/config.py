@@ -46,7 +46,8 @@ class Settings(BaseSettings):
     reference_title_search_enabled: bool = False
     # 후속 요청(이전 해석이 추천·조건 변경인 CHAT 요청)의 해석을 "바뀐 것만 표시" 프롬프트(interp-change-v1)로
     # 한다(이슈 #53, app/followup.py). 꺼 두고 병합한다. 꺼져 있으면 후속 요청도 지금 해석(interp-v3.2.1)이 맡는다.
-    # 첫 요청과 직전 변경이 적용되지 않은 요청(previousChangeNotApplied)은 이 스위치와 상관없이 지금 해석이다.
+    # 직전 변경이 적용되지 않은 요청(previousChangeNotApplied)도 켜면 이 프롬프트가 맡는다(이슈 #88, 5.1절의 다시 정한
+    # 판정). 꺼져 있으면 그 요청은 5.1절 "구현 전 동작"대로다. 첫 요청은 이 스위치와 상관없이 지금 해석이다.
     # 켜면 후속 요청의 해석 입력 토큰이 늘어난다(평가에서 약 2.7배). 되돌릴 때는 이 스위치만 끈다.
     followup_marks_enabled: bool = False
     # 섞은 질의 벡터에서 기준 작품 쪽의 비중(검색 함수 v2 정의서 3.5절). 함수에는 기본값이 없어 항상 보낸다.

@@ -82,8 +82,6 @@ NOTICE_TARGETS = {
     "EPISODE_TARGET_UNSUPPORTED": ("scope_note",),
     "TV_RUNTIME_UNSUPPORTED": RUNTIME_FIELDS,
 }
-# 변경 미적용(F) 요청에서 인정하는 해제 대상: 미지원 조건 종류, 공통 장르 이름, 저장된 인물(임시 계약, 5.1절)
-F_RELEASABLE = ("reference_titles", "exclude_titles", "scope_note", "genres_any", "genres_all", "genres_none", "people")
 WIRE_REF = "@unspecified"  # 응답 스키마에서 `ref: unspecified`를 나타내는 field 값
 INT_FIELDS = (
     "runtime_min",
@@ -133,7 +131,7 @@ class Revised:
     conditions: dict
     changes: dict
     outcome: str  # "applied" | "held"(대상 불명·표시 오류 보류) | "no_change"
-    hold_code: str | None = None  # "CONDITION_TARGET_UNSPECIFIED"(F의 대상 불명)일 때만
+    hold_code: str | None = None  # "CONDITION_TARGET_UNSPECIFIED"(변경 미적용 요청의 대상 불명)일 때만
     mark_errors: list[str] = field(default_factory=list)
     ignored: list[str] = field(default_factory=list)
     # 이번 문장이 값을 새로 정하거나 바꾼 조건(출처·가산점 명시 판정용). 이미 있는 값을 같은 값으로 다시 적은
@@ -341,19 +339,30 @@ def _slot(name: str) -> str:
 
 
 def _target_present(cond: dict, release: "Release") -> bool:
-    """명시 해제의 대상이 지금 조건에 실제로 있는가(값을 지정했으면 그 원소가 있어야 한다)."""
-    for name in _expand(release.field):
+    """명시 해제의 대상이 지금 조건에 실제로 있는가.
+
+    적용하는 쪽(`apply`, `followup.selected_release`)과 같은 범위로 본다.
+
+    - 값을 고르지 않은 해제: 그 필드(묶음이면 그 가운데 하나)에 값이 있으면 있다. 장르 조건 전체(`genres`)는
+      화면에서 고른 장르도 함께 푸므로, 화면 장르만 있어도 있다.
+    - 값을 고른 해제: 고른 값이 **모두** 있어야 한다(묶음 이름에는 값을 고를 수 없다, `parse_wire`).
+      하나라도 없으면 무엇을 가리킨 것인지 정할 수 없다. 있는 값만 풀면 요청의 일부만 적용된다.
+    """
+    names = _expand(release.field)
+    if release.value is None:
+        if release.field == "genres" and any(_present(cond, name) for name in RELEASE_ONLY_FIELDS):
+            return True
+        return any(_present(cond, name) for name in names)
+    wanted = release.value if isinstance(release.value, list) else [release.value]
+
+    def held_in(name: str, value: object) -> bool:
         if not _present(cond, name):
-            continue
-        if release.value is None:
-            return True
-        wanted = release.value if isinstance(release.value, list) else [release.value]
-        if name in LIST_FIELDS:
-            if any(v in cond[name] for v in wanted):
-                return True
-        elif cond[name] in wanted:
-            return True
-    return False
+            return False
+        if name in LIST_FIELDS or name in RELEASE_ONLY_FIELDS:
+            return value in cond[name]
+        return cond[name] == value
+
+    return bool(wanted) and all(any(held_in(name, value) for name in names) for value in wanted)
 
 
 def _valid_set(item: Set) -> tuple[Set | None, str | None]:
@@ -431,15 +440,25 @@ def apply(previous: dict, marks: Marks, *, notice_code: str | None = None, chang
     refs = [r for r in marks.releases if r.field is None]
     explicit_releases = [r for r in marks.releases if r.field is not None]
 
-    # ---- F: 문맥 단락 규칙(상한·미지원 판정보다 먼저, 5.1절)
-    if context == "F":
+    # ---- F: 문맥 단락 규칙(상한·미지원 판정보다 먼저, 5.1절 "previousChangeNotApplied 요청의 해제·변경 판정")
+    # 직전 응답이 특정 조건을 가리킨 안내가 아니라서, 짧은 동의와 대상을 가리키기만 한 해제는 무엇을 바꿀지 정할
+    # 수 없다. 같은 문장에 새 조건이 있어도 이번 변경 전체를 보류한다. 대상을 이름으로 말한 해제는 조건의 종류와
+    # 관계없이(묶음 이름 포함) 아래에서 적용하고, 값을 바꾸는 표시도 다른 문맥과 똑같이 적용한다.
+    # 새로 시작(new·restart)은 이전 조건을 버리는 말이라 이 규칙의 대상이 아니다(이름을 적은 해제는 아래에서 무시된다)
+    if context == "F" and marks.detail_intent not in ("new", "restart"):
         agree = marks.detail_intent == "agree_unclear" and not marks.releases
-        # 묶음 이름(장르 전체·시간 전체 등)과 인정 대상 밖 필드는 대상이 분명해 보여도 보류한다(임시 계약)
-        unrecognized = [r for r in explicit_releases if r.field not in F_RELEASABLE]
-        # 인정 대상이어도 지금 조건에 없는 대상을 풀겠다는 말은 대상을 특정할 수 없는 것이라 보류한다.
+        # 지금 조건에 없는 대상을 풀겠다는 말은 대상을 특정할 수 없는 것이라 보류한다.
         # 같은 말도 C·N에서는 무효 연산으로 무시한다
-        unrecognized += [r for r in explicit_releases if r.field in F_RELEASABLE and not _target_present(previous, r)]
-        if agree or refs or unrecognized:
+        absent = [r for r in explicit_releases if not _target_present(previous, r)]
+        # 이번 표시가 한 범위의 두 경계를 함께 정했는데 뒤집혔다. 한쪽이 이전 값과 같아도(다시 적은 경계) 뜻이 서지
+        # 않는 것은 같다. 값이 바뀌었는지가 아니라 표시가 양쪽을 정했는지로 본다(같은 필드는 마지막 표시)
+        said = {s.field: s.value for s in marks.sets if _valid_set(s)[0] is not None}
+        upside_down = [
+            stem
+            for stem in ("runtime", "release_year", "seasons", "episodes")
+            if f"{stem}_min" in said and f"{stem}_max" in said and said[f"{stem}_min"] > said[f"{stem}_max"]
+        ]
+        if agree or refs or absent or upside_down:
             held = {"all": True}
             new = _held_new(marks)
             if new:
@@ -522,8 +541,6 @@ def apply(previous: dict, marks: Marks, *, notice_code: str | None = None, chang
             name, op, value = s.field, s.op, s.value
             if name in LIST_FIELDS:
                 before = s1.get(name)
-                if name in ("country", "lang") and context == "F" and previous.get(name):
-                    op = "add"  # F: 국가·언어 목록은 이전 값에 합친다(임시 계약)
                 if op == "add":
                     base = list(cond.get(name, []))
                     new_items = [v for v in value if v not in base]
@@ -538,14 +555,6 @@ def apply(previous: dict, marks: Marks, *, notice_code: str | None = None, chang
                     cond[name] = list(value)
             else:
                 before = s1.get(name)
-                if (
-                    context == "F"
-                    and name not in RUNTIME_FIELDS
-                    and previous.get(name) is not None
-                    and _present(previous, name)
-                ):
-                    ignored.append(f"F_KEEP_PREVIOUS:{name}")  # 이미 있던 스칼라는 이전 값을 유지(시간 경계 예외)
-                    continue
                 if _present(s1, name) and before == value:
                     cond[name] = value
                     continue  # 같은 값 재명시: 변화 없음
@@ -571,6 +580,11 @@ def apply(previous: dict, marks: Marks, *, notice_code: str | None = None, chang
     held_in = ("genres_any", "genres_all")
     said_out = [v for v in cond.get("genres_none", []) if v not in origin.get("genres_none", [])]
     lifted = [v for v in said_out if any(v in origin.get(name, []) for name in held_in)]
+    if context == "F":
+        # 변경 미적용 뒤 요청에서는 이전 조건을 명시한 해제나 값 변경으로만 바꾼다(5.1절). 결과에서 빼 달라는 표시는
+        # 제외를 더할 뿐 이전의 포함 조건을 풀지 않는다. 같은 장르가 포함과 제외에 함께 남으면 검색이 그 둘을 모두
+        # 지킨다("모두 포함"이었으면 결과가 없다). 포함 조건을 풀려면 사용자가 풀어 달라고 말해야 한다
+        lifted = []
     pushed: set[str] = set()  # 이번 문장의 다른 조건에 밀려 값이 줄기만 한 필드(이번 문장이 정한 값이 아니다)
     rewritten: set[str] = set()  # 그 가운데 표시가 목록을 다시 적어 풀 이름을 지운 필드(보류 결과의 기록용)
     if lifted:
@@ -650,6 +664,16 @@ def apply(previous: dict, marks: Marks, *, notice_code: str | None = None, chang
             changed.pop(f, None)
             replaced.discard(f)
         ignored.append(f"INVALID_RANGE:{stem}")
+    if context == "F" and any(note.startswith("INVALID_RANGE") for note in ignored):
+        # 변경 미적용 뒤 요청(F)에서 이번 문장이 정한 두 경계가 서로 뒤집혔다. 뜻이 서지 않는 값만 버리고 같은 문장의
+        # 다른 변경을 적용하면 요청의 일부만 적용된다. 이번 변경 전체를 보류한다(5.1절 "확실하지 않으면 풀지 않는다")
+        held = {"all": True}
+        new = _held_new(marks)
+        if new:
+            held["newConditions"] = new
+        return Revised(
+            copy.deepcopy(previous), {"held": held}, "held", "CONDITION_TARGET_UNSPECIFIED", [], ignored, explicit
+        )
     # 스칼라 슬롯을 풀고 같은 값으로 다시 지정하면(예: 지난 회차는 빼고 이번엔 9화로) 변화 없음
     for name in list(released):
         if name in SCALAR_FIELDS and name in added and released[name] == added[name]:

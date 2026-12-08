@@ -6,8 +6,11 @@
 | 요청 | 경로 |
 |---|---|
 | 첫 요청, 이전 해석이 추천이 아닌 요청, 화면 장르 요청 | `interpret.py`의 지금 해석 그대로 |
-| 직전 변경이 적용되지 않은 요청(`previousChangeNotApplied`) | 지금 해석 그대로(5.1절 임시 동작) |
-| 후속·일반, 후속·직전 미지원 안내 | **여기** |
+| 후속·일반, 후속·직전 미지원 안내, 후속·직전 변경 미적용(`previousChangeNotApplied`) | **여기** |
+
+직전 변경이 적용되지 않은 요청은 규칙 뒤에 그 상황을 알리는 문단(`NOT_APPLIED_NOTE`)을 덧붙여 보낸다. 다른 두
+요청에 가는 지시문은 그 문단이 없는 그대로다. 이 요청에서 짧은 동의나 대상을 가리키기만 한 해제처럼 무엇을
+바꿀지 정할 수 없으면, 이번 변경 전체를 보류하고 대상 불명 안내로 끝낸다(5.1절).
 
 이 모듈은 사용자 문장을 해석하지 않는다. 모델이 낸 표시(`set`·`release`·`detail_intent`)와 요청의 칸만 본다.
 문장은 한 군데에서만 쓴다: 모델이 해제마다 적은 근거 구절(`quote`)이 문장에 글자 그대로 있는지 대조한다
@@ -17,6 +20,7 @@
 
 import copy
 import functools
+import itertools
 import json
 import re
 import unicodedata
@@ -42,6 +46,17 @@ WIRE_GROUPS = tuple(name for name in revise.GROUPS if name != "runtime")
 PROMPT = (Path(__file__).parent / "prompts" / f"{PROMPT_VERSION}.txt").read_text(encoding="utf-8")
 RULES = PROMPT.replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
 EXAMPLES = prompt_examples.load(PROMPT_VERSION)
+# 직전 변경이 적용되지 않은 요청의 지시문은 위 규칙·예시 끝에 문단 하나를 덧붙인 것이다. 지시문이 다르므로 버전
+# 이름도 따로 둔다(프롬프트 대장). 파일에는 덧붙이는 문단만 있다. NOT_APPLIED는 그 요청의 <직전 안내> 값이다
+NOT_APPLIED_VERSION = "interp-change-v1.0.1"
+NOT_APPLIED_NOTE = (Path(__file__).parent / "prompts" / f"{NOT_APPLIED_VERSION}.txt").read_text(encoding="utf-8")
+NOT_APPLIED = "CHANGE_NOT_APPLIED"
+
+
+def prompt_version(request: RagRequest) -> str:
+    """이 요청의 해석에 쓰는 지시문의 버전 이름(응답의 promptVersions.interpret와 호출 기록에 남는다)."""
+    return NOT_APPLIED_VERSION if request.previousChangeNotApplied else PROMPT_VERSION
+
 
 # 값은 항상 문자열 배열이다(단일 값은 원소 하나). Gemini 응답 스키마가 공용체 값을 받지 못해서다.
 # 정수·불리언은 revise.parse_wire가 필드 종류에 따라 바꾼다.
@@ -134,15 +149,21 @@ HOUR_WORDS = {"한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5}
 
 
 def applies(request: RagRequest, settings: Settings) -> bool:
-    """이 요청을 변경 표시 경로(후속·일반, 후속·직전 미지원 안내)로 해석하는가. 스위치와 요청의 칸만 본다."""
+    """이 요청을 변경 표시 경로(이전 추천·수정 해석이 있는 후속 요청)로 해석하는가. 스위치와 요청의 칸만 본다."""
     previous = request.previousInterpretation
     return (
         settings.followup_marks_enabled
         and request.requestKind == "CHAT"
         and previous is not None
         and previous.intent in ("recommend", "refine")
-        and not request.previousChangeNotApplied
     )
+
+
+def notice_text(request: RagRequest) -> str:
+    """모델 입력의 <직전 안내> 값. 미지원 조건 안내의 코드, 변경 미적용 안내의 표시, 둘 다 아니면 "없음"."""
+    if request.previousChangeNotApplied:
+        return NOT_APPLIED
+    return request.previousConditionNoticeCode or "없음"
 
 
 def user_input(request: RagRequest, labels: dict[str, dict[str, str]]) -> str:
@@ -161,15 +182,15 @@ def user_input(request: RagRequest, labels: dict[str, dict[str, str]]) -> str:
         # 이전 공개 조건에만 있는 장르는 <이전 조건>의 필터에도 <선택 조건>에도 없다. 보여 주지 않으면 모델이
         # "없는 것은 풀지 않는다"는 규칙에 따라 그 장르의 해제를 표시하지 못한다
         lines.append(f"<이전 선택 조건>장르: {', '.join(carried)}</이전 선택 조건>")
-    lines.append(f"<직전 안내>{request.previousConditionNoticeCode or '없음'}</직전 안내>")
+    lines.append(f"<직전 안내>{notice_text(request)}</직전 안내>")
     return "\n".join(lines)
 
 
 def situations(request: RagRequest, labels: dict[str, dict[str, str]]) -> frozenset[str]:
     """예시를 고르는 데 쓰는 요청 상황. 요청의 칸만 보고 사용자 문장은 보지 않는다."""
     found = set()
-    if request.previousConditionNoticeCode:
-        found.add("notice")
+    if request.previousConditionNoticeCode or request.previousChangeNotApplied:
+        found.add("notice")  # 직전 응답이 안내였다. 안내를 가리키는 말의 표시 약속(@unspecified)을 보인다
     if shown_genres(request, labels):
         found.add("selected")
     return frozenset(found)
@@ -190,9 +211,14 @@ def shown_genres(request: RagRequest, labels: dict[str, dict[str, str]]) -> list
 
 
 @functools.cache
-def system(found: frozenset[str] = frozenset(prompt_examples.SITUATIONS)) -> str:
-    """모델에 보내는 지시문: 규칙 + 이 상황의 예시. 상황을 주지 않으면 예시를 모두 붙인 글이다."""
-    return RULES + "\n" + prompt_examples.render(prompt_examples.pick(EXAMPLES, found))
+def system(found: frozenset[str] = frozenset(prompt_examples.SITUATIONS), not_applied: bool = False) -> str:
+    """모델에 보내는 지시문: 규칙 + 이 상황의 예시. 상황을 주지 않으면 예시를 모두 붙인 글이다.
+
+    `not_applied`는 직전 변경이 적용되지 않은 요청이다. 그 요청에만 끝에 문단 하나를 덧붙인다. 다른 요청의 지시문은
+    글자 하나 바뀌지 않는다.
+    """
+    text = RULES + "\n" + prompt_examples.render(prompt_examples.pick(EXAMPLES, found))
+    return text + "\n" + NOT_APPLIED_NOTE if not_applied else text
 
 
 def carried_genre_names(request: RagRequest, labels: dict[str, dict[str, str]]) -> list[str]:
@@ -299,6 +325,191 @@ def quoted(marks: revise.Marks, query: str) -> revise.Marks:
     return checked
 
 
+# 인용 부호의 여는 짝과 닫는 짝. 같은 부호로 여닫는 것(" ' `)은 차례로 짝을 짓는다
+QUOTE_PAIRS = {"‘": "’", "“": "”", "「": "」", "『": "』", "《": "》", "〈": "〉", '"': '"', "'": "'", "`": "`"}
+
+
+# 낱말 끝 부호의 읽기는 2의 거듭제곱으로 늘어난다. 경계에 영향을 주는 부호가 이보다 많으면 읽기를 다 펼치지 않고
+# 첫 자리 뒤 전부를 인용 구간으로 본다(256가지까지 펼친다)
+AMBIGUOUS_MAX = 8
+# 낱말 안에 아포스트로피를 쓰지 않는 문자. 이 문자에 붙은 ' ’는 인용 부호다("영화'어느 날'")
+NO_APOSTROPHE_SCRIPTS = ("HANGUL", "CJK", "HIRAGANA", "KATAKANA")
+
+
+def _word_char(char: str) -> bool:
+    """아포스트로피가 낱말 안에 올 수 있는 글자·숫자인가. 라틴 글자는 악센트가 있어도 해당한다("Café's", "L'été")."""
+    return char.isalnum() and not unicodedata.name(char, "").startswith(NO_APOSTROPHE_SCRIPTS)
+
+
+def _flanks(query: str, index: int) -> tuple[bool, bool]:
+    """이 자리의 앞·뒤 글자가 낱말 글자인가."""
+    return index > 0 and _word_char(query[index - 1]), index + 1 < len(query) and _word_char(query[index + 1])
+
+
+def _inside_word(query: str, index: int) -> bool:
+    """낱말 글자 사이에 낀 ' 또는 ’. 낱말의 아포스트로피다("Don't", "O'Brien", "90's"). 인용 부호로 보지 않는다."""
+    return query[index] in "'’" and all(_flanks(query, index))
+
+
+def _settled(query: str) -> list[range]:
+    """' ‘ ’가 아닌 부호로 짝이 지어진 인용 구간의 자리들. 그 안의 ' ’는 구간의 경계에 영향을 주지 않는다."""
+    found, index = [], 0
+    while index < len(query):
+        close = QUOTE_PAIRS.get(query[index])
+        end = query.find(close, index + 1) if close and query[index] not in "'‘" else -1
+        if end < 0:
+            index += 1
+            continue
+        found.append(range(index, end + 1))
+        index = end + 1
+    return found
+
+
+def _word_final(query: str) -> list[int]:
+    """아포스트로피로도 인용 부호로도 읽히는 자리: 낱말 끝에 붙은 ' 또는 ’("Fans' Choice", "'Up'은"의 뒤쪽).
+
+    읽기가 갈리지 않는 것은 뺀다(Codex F-088-011).
+    - 다른 부호로 이미 짝이 지어진 인용 구간 안의 것("Fans' Choice"를 큰따옴표로 싼 경우)
+    - 앞에 여는 ‘가 없는 ’. 닫을 것이 없으니 인용 부호로 읽어도 달라지지 않는다
+    """
+    settled = _settled(query)
+    return [
+        i
+        for i, ch in enumerate(query)
+        if ch in "'’"
+        and _flanks(query, i) == (True, False)
+        and not any(i in span for span in settled)
+        and (ch == "'" or "‘" in query[:i])
+    ]
+
+
+def _marks(query: str) -> tuple[list[int], frozenset[int]]:
+    """(인용 부호로 읽을 수 있는 자리들, 그 가운데 읽기가 갈리는 자리들). 문장은 여기서 한 번만 훑는다.
+
+    낱말 안의 아포스트로피와, 읽기가 갈리지 않는 낱말 끝 부호(다른 부호의 인용 구간 안, 닫을 것이 없는 ’)는 인용
+    부호가 아니므로 뺀다.
+    """
+    unsure = frozenset(_word_final(query))
+    signs = set(QUOTE_PAIRS) | set(QUOTE_PAIRS.values())
+    found = []
+    for index, char in enumerate(query):
+        if char not in signs or _inside_word(query, index):
+            continue
+        if char in "'’" and _flanks(query, index) == (True, False) and index not in unsure:
+            continue
+        found.append(index)
+    return found, unsure
+
+
+def _spans(
+    query: str, marks: list[int], unsure: frozenset[int], ignored: frozenset[int]
+) -> tuple[list[str], list[str]] | None:
+    """`ignored` 자리의 부호를 아포스트로피로 읽었을 때의 (인용 구간들, 그 밖의 구간들). 성립하지 않는 읽기면 None.
+
+    성립하지 않는 읽기
+    - 아포스트로피일 수도 있는 부호를 인용 부호로 읽었는데 닫히지 않는다
+      ("Fans' Choice는 빼고"를 인용의 시작으로 읽는 것)
+    - 여는 부호가 닫히지 않는데, 닫는 짝이 될 수 있는 부호를 뒤에서 아포스트로피로 읽고 지나쳤다("'Don't Look Up'은"의
+      끝 부호를 아포스트로피로 읽는 것). 짝이 지어지는 읽기가 따로 있다
+    """
+    live = [index for index in marks if index not in ignored]
+    inside, outside, start, at = [], [], 0, 0
+    while at < len(live):
+        index = live[at]
+        close = QUOTE_PAIRS.get(query[index])
+        if close is None:  # 닫는 부호만 있는 자리(’ ” 」): 열린 구간이 없으면 뜻이 없다
+            at += 1
+            continue
+        # 구간 안의 다른 부호와 "Don't" 같은 말은 구간을 끊지 않는다
+        pair = next((k for k in range(at + 1, len(live)) if query[live[k]] == close), None)
+        outside.append(query[start:index])
+        if pair is None:
+            if index in unsure or any(i > index and query[i] == close for i in ignored):
+                return None
+            inside.append(query[index + 1 :])
+            return inside, outside
+        inside.append(query[index + 1 : live[pair]])
+        start, at = live[pair] + 1, pair + 1
+    outside.append(query[start:])
+    return inside, outside
+
+
+def quote_readings(query: str) -> list[tuple[list[str], list[str]]]:
+    """문장을 (인용 부호로 싼 구간들, 그 밖의 구간들)로 나눈 읽기들. 뜻은 보지 않고 부호의 자리만 본다.
+
+    - 여는 부호가 닫히지 않으면 그 뒤 전부를 인용 구간으로 본다. 어디까지가 옮겨 온 글인지 알 수 없을 때 사용자의 말로
+      보지 않는 쪽이다(확실하지 않으면 풀지 않는다, 5.1절). 인용 구간 안의 다른 부호는 구간을 끊지 않는다.
+    - 낱말 글자 사이의 ' ’는 아포스트로피다(`_inside_word`). 제목 "Don't Look Up", "Café's Window"가 닫히지 않은
+      인용으로 읽혀 뒤의 직접 요청을 삼키면 안 된다(Codex F-088-010). 한글·한자·가나에 붙은 부호는 인용 부호다.
+    - 낱말 끝의 ' ’는 아포스트로피로도 인용 부호로도 읽힌다("Fans' Choice", "memo'장르는 빼'"). 부호만으로는 가를
+      수 없으므로 **성립하는 읽기를 모두** 돌려준다. `own_words`는 어느 읽기에서든 인용 안에만 있는 근거를 버린다.
+
+    가리지 못하는 것: 옮겨 온 글이 자기 부호와 같은 부호를 안에 또 쓰면("'장르는 '전부' 없애'") 구간이 거기서 끊겨
+    뒤쪽이 밖으로 보인다. 겹친 인용과 나란한 인용은 부호만으로 가를 수 없어 지시문 규칙 8에 맡긴다.
+    """
+    marks, unsure = _marks(query)
+    if len(unsure) > AMBIGUOUS_MAX:
+        first = min(unsure)
+        return [([query[first + 1 :]], [query[:first]])]
+    found = []
+    for size in range(len(unsure) + 1):
+        for ignored in itertools.combinations(sorted(unsure), size):
+            reading = _spans(query, marks, unsure, frozenset(ignored))
+            if reading is not None and reading not in found:
+                found.append(reading)
+    return found
+
+
+def quoted_spans(query: str) -> tuple[list[str], list[str]]:
+    """낱말 끝의 ' ’를 모두 아포스트로피로 읽었을 때의 (인용 구간들, 그 밖의 구간들).
+
+    그 읽기가 성립하지 않으면 성립하는 첫 읽기.
+    """
+    marks, unsure = _marks(query)
+    return _spans(query, marks, unsure, unsure) or quote_readings(query)[0]
+
+
+def own_words(marks: revise.Marks, query: str) -> revise.Marks:
+    """근거 구절이 인용 부호로 싼 구간 **안에만** 있는 해제를 버린다. 구절의 자리만 보고 뜻은 판단하지 않는다.
+
+    사용자가 남의 글로 옮겨 온 문장("받은 쪽지: ‘장르 칸은 전부 비울 것’")은 사용자의 요청이 아니다(지시문 규칙 8).
+    모델이 그 문장을 근거로 조건을 풀면, 근거 구절은 문장에 실제로 있으므로 `quoted`를 통과한다. 여기서 그 해제만
+    버리고 같은 문장의 다른 표시(사용자가 직접 한 말의 변경)는 그대로 적용한다.
+
+    버리지 않는 것
+    - 인용 구간이 푸는 값의 이름 그 자체인 해제("'어느 날'은 빼줘"에서 근거 구절이 제목만인 경우).
+      사용자가 값을 따옴표로 쓴 것이다
+    - 근거 구절이 인용 구간 밖의 말에도 걸치거나 밖에도 있는 해제. 사용자가 직접 한 말이 들어 있다
+    - 근거를 받지 않는 형식(`quote`가 None)
+    """
+    readings = [
+        ([_letters(span) for span in inside], [_letters(part) for part in outside])
+        for inside, outside in quote_readings(query)
+        if inside
+    ]
+    if not readings:
+        return marks
+
+    def pasted(release: revise.Release) -> bool:
+        quote = _letters(release.quote) if release.quote is not None else ""
+        if len(quote) < QUOTE_MIN:
+            return False
+        values = release.value if isinstance(release.value, list) else [release.value]
+        names = {_letters(value) for value in values if isinstance(value, str)}
+        # 어느 한 읽기에서라도 인용 안에만 있으면 옮겨 온 글로 본다(읽기가 갈리면 풀지 않는 쪽)
+        return any(
+            not any(quote in part for part in rest) and any(quote in span and span not in names for span in spans)
+            for spans, rest in readings
+        )
+
+    kept = [release for release in marks.releases if not pasted(release)]
+    if len(kept) == len(marks.releases):
+        return marks
+    checked = copy.copy(marks)
+    checked.releases = kept
+    return checked
+
+
 def settle(marks: revise.Marks) -> revise.Marks:
     """세부 의도 이름과 표시가 어긋났지만 표시의 뜻이 하나로 정해지는 경우, 이름을 표시에 맞춘다.
 
@@ -376,14 +587,17 @@ def apply_marks(request: RagRequest, marks: revise.Marks, labels: dict) -> tuple
     """
     previous = request.previousInterpretation
     assert previous is not None
-    code = request.previousConditionNoticeCode
-    revised = revise.apply(lower_view(request, previous, labels), marks, notice_code=code)
+    context = {
+        "notice_code": request.previousConditionNoticeCode,
+        "change_not_applied": bool(request.previousChangeNotApplied),
+    }
+    revised = revise.apply(lower_view(request, previous, labels), marks, **context)
     if revised.mark_errors and marks.detail_intent == "same_again":
-        alone = revise.apply(lower_view(request, previous, labels, screen_runtime=False), marks, notice_code=code)
+        alone = revise.apply(lower_view(request, previous, labels, screen_runtime=False), marks, **context)
         if not alone.mark_errors and alone.outcome == "no_change":
             marks = copy.copy(marks)
             marks.detail_intent = "change"
-            revised = revise.apply(lower_view(request, previous, labels), marks, notice_code=code)
+            revised = revise.apply(lower_view(request, previous, labels), marks, **context)
     return marks, revised
 
 
@@ -546,7 +760,10 @@ def combine(
         # 최종 수정이 그 반대쪽 값을 바꾸면 뒤집힘이 없어지므로, 승자를 고른 뒤에도 뒤집힐 때만 병합이 버린다
         # 표시한 값이 화면에서 고른 값과 같으면 화면 선택으로 둔다(모델이 화면 값을 옮겨 쓴 경우. 값은 같다)
     names, whole = (set(), False) if marks is None else selected_release(marks, released)
-    if marks is not None:
+    # 직전 변경이 적용되지 않은 요청에서 이전 요청부터 이어진 화면 장르는 이전 조건이다. 결과에서 빼 달라는 말로는
+    # 풀지 않는다(이전 조건은 명시한 해제나 값 변경으로만 바뀐다, 5.1절). 이번 요청의 화면 선택은 아래 규칙 그대로다
+    kept_previous = bool(request.previousChangeNotApplied) and "genreIds" not in screen
+    if marks is not None and not kept_previous:
         # 이번 문장이 결과에서 빼라고 한 장르는 화면에서 고른 같은 장르를 이긴다(현재 문장 > 화면 선택 > 이전 해석).
         # 두면 검색에 그 장르의 "필수"와 "제외"가 함께 남아 결과가 없다. 새로 시작하는 요청에도 같다
         names = names | excluded_names(marks, revised)
@@ -750,7 +967,15 @@ def interpreted(
     previous = request.previousInterpretation
     assert previous is not None
     # 형식 오류는 여기서 먼저 502. 근거 없는 해제를 버린 뒤 세부 의도 이름을 남은 표시에 맞춘다
-    marks, revised = apply_marks(request, settle(quoted(revise.parse_wire(raw), request.query)), labels)
+    parsed = revise.parse_wire(raw)
+    if request.previousChangeNotApplied:
+        # 직전 변경이 적용되지 않은 요청: 옮겨 온 인용문 안에만 근거가 있는 해제는 사용자의 요청이 아니다.
+        # 그 해제만 버리고 나머지를 적용한다(근거 구절이 문장에 아예 없는 해제와 달리 변경 전체를 보류하지 않는다).
+        # 다른 후속 요청의 동작은 그대로다
+        parsed = own_words(parsed, request.query or "")
+    checked = quoted(parsed, request.query)
+    unquoted = len(checked.releases) != len(parsed.releases)  # 근거 구절이 문장에 없어 버린 해제가 있다
+    marks, revised = apply_marks(request, settle(checked), labels)
     held = bool(revised.mark_errors)  # 표시 오류: 이번 변경 전체를 보류한다(조건·출처·검색 문장·명시 판정 모두)
     # 조건을 바꾸지 않는 요청(같은 조건 다시·동의, 같은 값을 다시 말한 것 포함): 이전 필터와 문장을 그대로 둔다.
     # 같은 이름을 replace로 다시 말했다고 이름 없는 이전 값이 사라지면 안 된다
@@ -772,8 +997,22 @@ def interpreted(
         "mark_errors": list(revised.mark_errors),
         "explicit": frozenset(),  # 최종 필터가 정해진 뒤 아래에서 채운다
         "outer_intent": intent,
-        "prompt_version": PROMPT_VERSION,
+        "prompt_version": prompt_version(request),
     }
+    # 직전 변경이 적용되지 않은 요청에서, 근거가 없어 버린 해제가 있으면 남은 표시만 적용하지 않는다. 일반 후속
+    # 요청은 그 해제만 버리고 나머지를 적용하지만, 여기서는 요청의 일부만 적용되면 무엇이 적용됐는지 알 수 없다.
+    # 새로 시작은 이전 조건을 버리는 말이라 버려진 해제가 결과를 바꾸지 않는다
+    partial = unquoted and marks.detail_intent not in ("new", "restart")
+    undecided = revised.outcome == "held" or partial
+    if request.previousChangeNotApplied and undecided and intent in ("recommend", "refine", "clarify"):
+        # 직전 변경이 적용되지 않은 요청에서 이번 변경을 보류했다: 짧은 동의, 대상을 가리키기만 한 해제, 지금 조건에
+        # 없는 대상의 해제, 서로 어긋난 표시, 근거 없는 해제. 조건을 풀거나 바꾸지 않고 대상 불명 안내로 끝낸다.
+        # 상한 검사보다 먼저이고 되묻기여도 이 안내가 먼저다(5.1절). 해석은 요청의 이전 해석 그대로다
+        notice = base._change_notice(request, metrics, condition_notice.TARGET_UNSPECIFIED)
+        notice.changes = dict(revised.changes) if revised.outcome == "held" else {"held": {"all": True}}
+        for name, value in extras.items():
+            setattr(notice, name, value)
+        return notice
     zero_ok = frozenset(name for name in revise.RUNTIME_FIELDS if revised.conditions.get(name) == 0)
     # 모델이 쓴 문장의 형식(길이 상한 등)은 쓰지 않을 문장이어도 여기서 검사한다(자르거나 넘기지 않고 502)
     _, cleaned, said, question = base.clean(
@@ -870,11 +1109,11 @@ async def interpret(
     raw, metrics = await generate_json(
         app,
         settings,
-        system(situations(request, labels)),
+        system(situations(request, labels), bool(request.previousChangeNotApplied)),
         user_input(request, labels),
         RESPONSE_SCHEMA,
         deadline,
-        label=("interpret", PROMPT_VERSION),
+        label=("interpret", prompt_version(request)),
         trace_output=True,
     )
     track = {"intent": None}  # 상한을 잰 시점의 최종 intent
@@ -884,6 +1123,6 @@ async def interpret(
         if base._limit_notice_allowed(settings, request, track["intent"]):
             notice = base._change_notice(request, metrics, condition_notice.LIMIT_EXCEEDED)
             notice.outer_intent = track["intent"]
-            notice.prompt_version = PROMPT_VERSION
+            notice.prompt_version = prompt_version(request)
             return notice
         raise  # 그 밖의 상한 초과는 값을 자르거나 검색하지 않고 검색 전 502(5.1절)

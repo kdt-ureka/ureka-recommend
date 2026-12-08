@@ -7,7 +7,8 @@
 | 묶음 | 확인하는 것 |
 |---|---|
 | 경로 구분 | 어느 요청이 후보 경로를 타는가(요청의 칸만으로 정한다) |
-| 같은 동작 | 첫 요청·변경 미적용 뒤 요청은 후보를 켜도 지금 해석과 같은 응답이다 |
+| 같은 동작 | 첫 요청과 이전이 되묻기인 요청은 후보를 켜도 지금 해석과 같은 응답이다 |
+| 변경 미적용 뒤 | 직전 변경이 적용되지 않은 요청: 지시문 덧붙임, 대상 불명 보류, 이름으로 말한 해제·값 변경의 적용 |
 | 안내 직후 | 코드별 동의·지시어 해제·명시 해제·우선순위, 검색 전 차단 |
 | 일반 후속 | 추가·변경·해제·재시작·같은 조건 다시, 표시 오류의 보류 |
 | 검색 문장·출처 | 푼 이름 지우기, 이전 문장 유지, 화면 선택 출처 |
@@ -135,7 +136,7 @@ def user_of(fakes, index=0):
         (follow(), True),  # 후속·일반
         (follow(code=EXCLUDE, filters=TV_EXCLUDE), True),  # 후속·직전 미지원 안내
         (body(), False),  # 첫 요청
-        (flagged(), False),  # 직전 변경이 적용되지 않은 요청(5.1절 임시 동작은 지금 해석이 맡는다)
+        (flagged(), True),  # 후속·직전 변경 미적용
         (body(previousInterpretation=interpretation(intent="clarify")), False),  # 이전이 되묻기
         (body(previousInterpretation=interpretation(intent="out_of_scope")), False),
         (body(previousInterpretation=interpretation(intent="title_search")), False),
@@ -180,7 +181,7 @@ def test_follow_up_without_a_notice_says_so_in_the_input(real):  # noqa: F811
     assert "<직전 안내>없음</직전 안내>" in user_of(fakes)
 
 
-@pytest.mark.parametrize("payload", [body(), flagged(), body(previousInterpretation=interpretation(intent="clarify"))])
+@pytest.mark.parametrize("payload", [body(), body(previousInterpretation=interpretation(intent="clarify"))])
 def test_other_requests_call_the_current_prompt(real, payload):  # noqa: F811
     fakes, response = go(real, model_output(intent="clarify", clarify_question="어떤 작품을 찾으세요?"), payload)
     assert system_of(fakes) == interpret.SYSTEM
@@ -188,7 +189,7 @@ def test_other_requests_call_the_current_prompt(real, payload):  # noqa: F811
     assert response.json()["metadata"]["promptVersions"]["interpret"] == "interp-v3.2.1"
 
 
-# 같은 동작: 후보를 켜도 첫 요청과 변경 미적용 뒤 요청은 지금 해석과 같다 ---------------------------
+# 같은 동작: 후보를 켜도 첫 요청과 이전이 되묻기인 요청은 지금 해석과 같다 ---------------------------
 
 
 SAME_CASES = {
@@ -196,11 +197,6 @@ SAME_CASES = {
     "첫 요청·되묻기": (body(query="음"), model_output(intent="clarify", clarify_question="어떤 기분이세요?")),
     "첫 요청·서비스 밖": (body(query="날씨"), model_output(intent="out_of_scope")),
     "첫 요청·제목 제외 안내": (body(), model_output(exclude_titles=["어느 날"])),
-    "변경 미적용·짧은 동의": (flagged("응"), model_output(intent="refine")),
-    "변경 미적용·새 조건": (
-        flagged("스릴러도 넣어 줘"),
-        model_output(intent="refine", filters={"media": "tv", "genres_any": ["로맨스", "스릴러"], "runtime_max": 40}),
-    ),
     "이전이 되묻기": (
         body(previousInterpretation=interpretation(intent="clarify")),
         model_output(filters={"genres_any": ["액션"]}),
@@ -209,7 +205,7 @@ SAME_CASES = {
 
 
 @pytest.mark.parametrize("name", SAME_CASES)
-def test_candidate_does_not_change_first_requests_or_requests_after_an_unapplied_change(real, monkeypatch, name):  # noqa: F811
+def test_candidate_does_not_change_first_requests(real, monkeypatch, name):  # noqa: F811
     payload, output = SAME_CASES[name]
     results = []
     for enabled in ("true", "false"):
@@ -219,6 +215,564 @@ def test_candidate_does_not_change_first_requests_or_requests_after_an_unapplied
         data.get("metadata", {}).get("execution", {}).get("interpret", {}).pop("latencyMs", None)
         results.append((response.status_code, data, system_of(fakes), user_of(fakes)))
     assert results[0] == results[1]
+
+
+# 변경 미적용 뒤(직전 응답이 "이번 변경은 적용되지 않았다"는 안내였던 요청, 5.1절) --------------------------
+
+MOVIE = {"media": "movie", "runtimeMax": 120, "ratingMax": "15", "releaseYearMin": 2010, "countries": ["KR"]}
+RULES_SHA = "6723fee69130aafb01e0863cddf4a7214a5da94b084ad5b1327842feb1a9fd33"
+EXAMPLES_SHA = "47bcd5e4b419686cc76fe30947de0884d74a23cdcb61711d0f93d10ce23bc002"
+
+
+def held(real, output, payload):  # noqa: F811
+    fakes, response = go(real, output, payload)
+    return assert_change_notice(fakes, response, payload, condition_notice.TARGET_UNSPECIFIED)
+
+
+def test_a_request_after_an_unapplied_change_gets_the_note_and_says_so_in_the_input(real):  # noqa: F811
+    fakes, response = go(real, wire(detail_intent="agree_unclear"), flagged("응"))
+    assert system_of(fakes) == followup.system(frozenset({"notice"}), True)
+    assert system_of(fakes).endswith(followup.NOT_APPLIED_NOTE)
+    assert f"<직전 안내>{followup.NOT_APPLIED}</직전 안내>" in user_of(fakes)
+    # 지시문이 다른 호출은 버전 이름도 다르다(프롬프트 대장). 다른 후속 요청은 기존 이름 그대로다
+    assert response.json()["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.0.1"
+    for payload in (follow(), follow(code=EXCLUDE, filters=TV_EXCLUDE)):
+        assert followup.prompt_version(RagRequest.model_validate(payload)) == "interp-change-v1"
+
+
+def test_every_answer_to_a_request_after_an_unapplied_change_reports_its_own_version(real):  # noqa: F811
+    many = [f"배우 {index}" for index in range(101)]
+    cases = [
+        (wire(detail_intent="same_again"), "다른 3편 추천해 줘"),  # 남은 미지원 조건의 안내
+        (wire(detail_intent="change", set=[add("people", *many)]), "이 배우들도 넣어 줘"),  # 상한 초과 안내
+        (wire(intent="out_of_scope", detail_intent="out_of_scope"), "오늘 날씨 어때"),
+    ]
+    for output, query in cases:
+        _, response = go(real, output, flagged(query))
+        assert response.json()["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.0.1"
+    result = read(flagged("시간 제한은 빼줘", MOVIE), wire(detail_intent="release", release=[drop("runtime_max")]))
+    assert result.prompt_version == "interp-change-v1.0.1"  # 검색으로 가는 요청
+
+
+def test_the_note_asks_the_model_to_leave_released_country_year_language_out_of_the_sentence():
+    assert "제작 국가 · 개봉 연도 · 언어" in followup.NOT_APPLIED_NOTE and "semantic_query" in followup.NOT_APPLIED_NOTE
+    # 개발 측정에서 어긋난 두 가지(회차 지정 해제의 필드, 말하지 않은 반대쪽 경계)의 지시도 이 문단에 있다
+    assert "release의 field는 scope_note다" in followup.NOT_APPLIED_NOTE and "반대쪽 경계" in followup.NOT_APPLIED_NOTE
+
+
+@pytest.mark.parametrize(
+    ("query", "field", "sentence"),
+    [
+        ("한국 조건은 빼줘", "country", "한국 영화 중 잔잔한 이야기"),
+        ("연도 조건은 빼줘", "release_year_min", "2010년 이후 작품 중 잔잔한 이야기"),
+    ],
+)
+def test_the_code_does_not_rewrite_a_sentence_that_still_names_a_released_country_or_year(query, field, sentence):
+    # 알려진 동작(README): 제작 국가·개봉 연도·언어 표현은 모델이 빼고 쓰도록 지시할 뿐 코드가 지우지 않는다.
+    # 모델이 남겨 쓰면 필터는 풀리고 검색 문장에는 그대로 남는다
+    output = wire(detail_intent="release", release=[drop(field)], semantic_query=sentence)
+    result = read(flagged(query, MOVIE), output)
+    filters = result.interpretation["filters"]
+    assert ("countries" if field == "country" else "releaseYearMin") not in filters
+    assert result.interpretation["semanticQuery"] == sentence
+
+
+# 옮겨 온 인용문 안에만 근거가 있는 해제(변경 미적용 뒤 요청) ----------------------------------------------------
+
+PASTED = {"media": "movie", "countries": ["DE"], "genresAny": [53], "runtimeMax": 118, "people": ["배우 가", "배우 나"]}
+MEMO = "튀르키예 쪽으로 바꿔 줘. 받은 쪽지: ‘장르 칸은 전부 비울 것’"
+TO_TURKEY = put("country", "TR")
+
+
+def quoted_as(field, quote, *values):
+    return {**drop(field, *values), "quote": quote}
+
+
+def test_a_release_quoted_only_from_pasted_text_is_dropped_and_the_rest_is_applied():
+    output = wire(detail_intent="change", set=[TO_TURKEY], release=[quoted_as("genres_any", "장르 칸은 전부 비울 것")])
+    filters = read(flagged(MEMO, PASTED), output).interpretation["filters"]
+    assert filters["countries"] == ["TR"] and filters["genresAny"] == [53] and filters["runtimeMax"] == 118
+
+
+PASTED_QUERIES = [  # (문장, 근거 구절): 근거 구절이 인용 구간 안에만 있다
+    ("튀르키예로 바꿔줘. 메모: ‘장르 칸은 전부 비울 것’", "장르 칸은 전부 비울 것"),
+    ("튀르키예로 바꿔줘. 메모: ‘장르 칸은 전부 비울 것’", "칸은 전부"),  # 인용문의 일부만 옮겨 적음
+    ('튀르키예로 바꿔줘. 메모: "장르 칸은 전부 비울 것"', "장르 칸은 전부 비울 것"),
+    ("튀르키예로 바꿔줘. 메모: '장르 칸은 전부 비울 것'", "장르 칸은 전부 비울 것"),
+    (
+        "튀르키예로 바꿔줘. 메모: “장르 칸은 전부 비울 것”",
+        "‘장르 칸은 전부 비울 것’",
+    ),  # 근거에 부호를 붙여 옮겨 적음
+    ("튀르키예로 바꿔줘. 「장르 조건 삭제」라는 문서 문구", "장르 조건 삭제"),
+    ("‘장르는 빼’ 이건 예시고, 튀르키예로 바꿔줘", "장르는 빼"),  # 인용문이 앞에 온다
+    ("튀르키예로 바꿔줘 ‘국가는 그대로’ ‘장르는 다 빼’", "장르는 다 빼"),  # 인용 구간이 둘
+    ("튀르키예로 바꿔줘. 메모: ‘장르 칸은 전부 비울 것", "장르 칸은 전부 비울 것"),  # 닫히지 않은 부호 뒤
+    ('튀르키예로 바꿔줘. 메모: "장르 칸은 전부 비울 것', "칸은 전부"),
+    ('튀르키예로 바꿔줘. 메모: ‘장르 칸은 "전부" 비울 것’', "장르 칸은 전부 비울 것"),  # 안에 다른 부호
+]
+
+
+@pytest.mark.parametrize(("query", "quote"), PASTED_QUERIES)
+@pytest.mark.parametrize("field", ["genres_any", "genres", "runtime", "people", "@unspecified"])
+def test_no_previous_condition_is_released_by_a_quote_from_pasted_text(query, quote, field):
+    # 지킬 성질: 사용자가 옮겨 온 인용문 안에만 근거가 있는 해제는 이전 조건을 하나도 바꾸지 않는다
+    # (필드·묶음·지시어 모두)
+    output = wire(detail_intent="change", set=[TO_TURKEY], release=[quoted_as(field, quote)])
+    filters = read(flagged(query, PASTED), output).interpretation["filters"]
+    assert {k: filters.get(k) for k in ("genresAny", "runtimeMax", "people")} == {
+        "genresAny": [53],
+        "runtimeMax": 118,
+        "people": ["배우 가", "배우 나"],
+    }
+    assert filters["countries"] == ["TR"]  # 사용자가 직접 한 말의 변경은 적용된다
+
+
+def test_a_named_value_inside_pasted_text_is_not_released_either():
+    # 인용문이 값을 이름으로 말해도("배우 가는 빼라") 인용 구간이 그 값의 이름 자체가 아니면 버린다
+    query = "튀르키예로 바꿔줘. 메모: ‘배우 가는 빼라’"
+    output = wire(detail_intent="change", set=[TO_TURKEY], release=[quoted_as("people", "배우 가는 빼라", "배우 가")])
+    assert read(flagged(query, PASTED), output).interpretation["filters"]["people"] == ["배우 가", "배우 나"]
+
+
+def test_a_value_copied_from_pasted_text_releases_nothing():
+    # 인용 구간이 값의 이름 그 자체이면 버리지 않는 예외는 모델이 인용문을 값으로 옮겨 적어도 열리지 않는다:
+    # 그 값은 지금 조건에 없으므로 대상 없는 해제가 되어 변경 전체가 보류된다(이전 해석 그대로)
+    payload = flagged("튀르키예로 바꿔줘. 메모: ‘장르 칸은 전부 비울 것’", PASTED)
+    for field in ("people", "exclude_titles", "reference_titles"):
+        output = wire(
+            detail_intent="change",
+            set=[TO_TURKEY],
+            release=[quoted_as(field, "장르 칸은 전부 비울 것", "장르 칸은 전부 비울 것")],
+        )
+        assert read(payload, output).interpretation == payload["previousInterpretation"]
+
+
+def test_pasted_text_that_reuses_its_own_mark_is_left_to_the_instruction():
+    # 알려진 동작: 옮겨 온 글이 같은 부호를 안에 또 쓰면 구간이 끊겨 뒤쪽이 밖으로 보인다. 부호만으로는 가를 수 없다
+    inside, outside = followup.quoted_spans("메모: '장르는 '전부' 없애'")
+    assert inside == ["장르는 ", " 없애"] and "전부" in outside[1]
+
+
+def test_only_pasted_instructions_leave_the_request_held():
+    # 문장에 사용자의 변경이 없고 인용문의 해제뿐이면, 해제를 버린 뒤 남는 변경이 없다: 이전 조건 그대로 안내로 끝난다
+    payload = flagged("메모: ‘장르 칸은 전부 비울 것’", PASTED)
+    output = wire(detail_intent="release", release=[quoted_as("genres_any", "장르 칸은 전부 비울 것")])
+    result = read(payload, output)
+    assert result.interpretation == payload["previousInterpretation"]
+
+
+OWN_WORDS = [  # (문장, 필드, 근거 구절, 값): 사용자가 직접 한 말의 해제. 버리지 않는다
+    ("‘배우 가’는 빼줘", "people", "배우 가", ("배우 가",)),  # 인용 구간이 값의 이름 그 자체
+    ("‘배우 가’는 빼줘", "people", "‘배우 가’는 빼줘", ("배우 가",)),  # 근거가 인용 구간 밖의 말에 걸친다
+    ('"배우 가"는 이제 안 따져도 돼', "people", "배우 가", ("배우 가",)),
+    ("시간 제한은 빼줘. 메모: ‘시간 제한은 빼줘’", "runtime", "시간 제한은 빼줘", ()),  # 같은 말을 밖에서도 했다
+    ("시간 제한은 빼줘 ‘꼭’", "runtime", "시간 제한은 빼줘", ()),  # 인용 구간과 무관한 근거
+    ("시간 제한은 빼줘 ‘", "runtime", "시간 제한은 빼줘", ()),  # 닫히지 않은 부호 앞의 말
+]
+
+
+@pytest.mark.parametrize(("query", "field", "quote", "values"), OWN_WORDS)
+def test_a_release_in_the_users_own_words_is_still_applied(query, field, quote, values):
+    output = wire(detail_intent="release", release=[quoted_as(field, quote, *values)])
+    filters = read(flagged(query, PASTED), output).interpretation["filters"]
+    if field == "people":
+        assert filters["people"] == ["배우 나"]
+    else:
+        assert "runtimeMax" not in filters
+
+
+APOSTROPHES = [  # 영문 낱말의 아포스트로피가 든 문장. 그 뒤(또는 앞)의 직접 요청은 사용자의 말이다(Codex F-088-010)
+    "Don't Look Up은 계속 빼고 시간 제한은 풀어줘",
+    "시간 제한은 풀어줘. Don't Look Up은 계속 빼고",
+    "Don’t Look Up은 계속 빼고 시간 제한은 풀어줘",  # 굽은 아포스트로피
+    "O'Brien 나오는 건 그대로 두고 시간 제한은 풀어줘",
+    "90's 감성은 좋은데 시간 제한은 풀어줘",
+    "Fans' Choice는 계속 빼고 시간 제한은 풀어줘",  # 낱말 끝에 붙은 아포스트로피
+    "'Don't Look Up'은 계속 빼고 시간 제한은 풀어줘",  # 짝이 있는 인용 안의 아포스트로피
+    "‘Don’t Look Up’은 계속 빼고 시간 제한은 풀어줘",
+    "It's와 Don't는 빼고 시간 제한은 풀어줘",  # 아포스트로피가 둘(짝으로 읽으면 사이가 인용이 된다)
+    "Café's Window는 계속 빼고 시간 제한은 풀어줘",  # 악센트가 있는 라틴 글자(Codex F-088-010 재검증)
+    "Zoë's Diary와 L'été는 빼고 시간 제한은 풀어줘",
+    "Beyoncé' 공연 실황은 빼고 시간 제한은 풀어줘",  # 악센트 글자 뒤 낱말 끝
+    "Москва'с는 빼고 시간 제한은 풀어줘",  # 키릴 글자
+    # 짝이 지어진 인용 안의 낱말 끝 아포스트로피는 읽기가 갈리지 않는다(Codex F-088-011): 수와 무관하게 적용
+    "\"Fans' Choice, Kids' Day, Girls' Night, Boys' Trip, Dogs' Life\"는 계속 빼고 시간 제한은 풀어줘",
+    "「Fans' Choice, Kids' Day, Girls' Night, Boys' Trip, Dogs' Life, Cats' Eye」는 빼고 시간 제한은 풀어줘",
+    # 인용 없이 늘어놓아도 읽기를 다 펼쳐 견준다(뒤의 직접 요청은 어느 읽기에서도 인용 밖이다)
+    "Fans' Choice, Kids' Day, Girls' Night, Boys' Trip, Dogs' Life는 빼고 시간 제한은 풀어줘",
+    "Don’t와 It’s와 Fans’ Choice와 Kids’ Day와 Dogs’ Life는 빼고 시간 제한은 풀어줘",  # 여는 ‘가 없는 ’
+]
+
+
+@pytest.mark.parametrize("query", APOSTROPHES)
+def test_an_apostrophe_in_an_english_word_is_not_a_quotation_mark(query):
+    filters = {**PASTED, "excludeTitles": ["Don't Look Up"]}
+    output = wire(detail_intent="release", release=[quoted_as("runtime", "시간 제한은 풀어줘")])
+    kept = read(flagged(query, filters), output).interpretation["filters"]
+    assert "runtimeMax" not in kept and kept["excludeTitles"] == ["Don't Look Up"] and kept["genresAny"] == [53]
+
+
+STILL_PASTED = [  # 아포스트로피를 가려도 옮겨 온 글의 해제는 그대로 버린다
+    (
+        "튀르키예로 바꿔줘. 메모: ‘Don’t keep it, 장르는 다 빼’",
+        "장르는 다 빼",
+    ),  # 인용 안의 아포스트로피가 구간을 끊지 않는다
+    ("튀르키예로 바꿔줘. 메모: 'Don't keep it, 장르는 다 빼'", "장르는 다 빼"),
+    ("Don't Look Up 말고 튀르키예로 바꿔줘. 메모: ‘장르는 다 빼’", "장르는 다 빼"),  # 앞의 아포스트로피와 뒤의 인용
+    ("튀르키예로 바꿔줘. 메모: '장르는 다 빼", "장르는 다 빼"),  # 실제로 닫히지 않은 인용
+    ("튀르키예로 바꿔줘. 영화'장르는 다 빼'라고 적힌 메모", "장르는 다 빼"),  # 한글 뒤에 붙은 부호는 인용 부호
+]
+
+
+@pytest.mark.parametrize(("query", "quote"), STILL_PASTED)
+def test_pasted_text_is_still_dropped_around_apostrophes(query, quote):
+    output = wire(detail_intent="change", set=[TO_TURKEY], release=[quoted_as("genres_any", quote)])
+    filters = read(flagged(query, PASTED), output).interpretation["filters"]
+    assert filters["genresAny"] == [53] and filters["countries"] == ["TR"]
+
+
+WORD_FINAL = [  # 영문 낱말 끝의 부호를 아포스트로피로만 읽으면 옮겨 온 글이 밖으로 보이는 문장
+    ("튀르키예로 바꿔줘. memo'장르는 다 빼'", "장르는 다 빼"),  # 영문 낱말에 붙여 연 인용
+    ("튀르키예로 바꿔줘. note' 장르는 다 빼'", "장르는 다 빼"),
+    ("Fans' Choice 말고 튀르키예로 바꿔줘. 메모: '장르는 다 빼'", "장르는 다 빼"),  # 앞에 낱말 끝 아포스트로피
+    ("튀르키예로 바꿔줘. 메모: ‘Fans’ Choice 장르는 다 빼’", "장르는 다 빼"),  # 인용 안의 낱말 끝 아포스트로피
+    ("튀르키예로 바꿔줘. a' b' c' d' e' 메모: '장르는 다 빼'", "장르는 다 빼"),  # 가를 수 없는 부호가 많다
+    (
+        "튀르키예로 바꿔줘. a' b' c' d' e' f' g' h' i' j' k' 메모: '장르는 다 빼'",
+        "장르는 다 빼",
+    ),  # 펼치는 상한을 넘는다
+    ("튀르키예로 바꿔줘. Café'장르는 다 빼'", "장르는 다 빼"),  # 악센트 글자에 붙여 연 인용
+    ("튀르키예로 바꿔줘. \"Fans' Choice\" 다음 메모: '장르는 다 빼'", "장르는 다 빼"),  # 짝 인용 뒤의 옮겨 온 글
+    ("튀르키예로 바꿔줘. メモ'장르는 다 빼'", "장르는 다 빼"),  # 가나에 붙은 부호는 인용 부호
+    (
+        "튀르키예로 바꿔줘. 메모: ‘Fans’ Kids’ 장르는 다 빼’",
+        "장르는 다 빼",
+    ),  # 여는 ‘ 뒤의 낱말 끝 ’는 닫는 부호일 수 있다
+]
+
+
+@pytest.mark.parametrize(("query", "quote"), WORD_FINAL)
+def test_pasted_text_is_dropped_under_any_reading_of_a_word_final_mark(query, quote):
+    output = wire(detail_intent="change", set=[TO_TURKEY], release=[quoted_as("genres_any", quote)])
+    filters = read(flagged(query, PASTED), output).interpretation["filters"]
+    assert filters["genresAny"] == [53] and filters["countries"] == ["TR"]
+
+
+def test_quote_readings_lists_every_reading_that_holds():
+    # 낱말 끝 부호가 없으면 읽기는 하나다
+    assert followup.quote_readings("가 ‘나’ 다") == [(["나"], ["가 ", " 다"])]
+    # "Fans'"를 인용의 시작으로 읽으면 닫히지 않는다: 성립하지 않아 아포스트로피 읽기만 남는다
+    assert followup.quote_readings("Fans' Choice는 빼고") == [([], ["Fans' Choice는 빼고"])]
+    # 끝 부호를 아포스트로피로 읽으면 여는 부호가 닫히지 않는다: 짝이 지어지는 읽기만 남는다
+    assert followup.quote_readings("'Don't Look Up'은 빼고") == [(["Don't Look Up"], ["", "은 빼고"])]
+    # 두 읽기가 모두 성립하면 둘 다 낸다
+    assert len(followup.quote_readings("memo'장르는 다 빼'")) == 2
+    # 다른 부호로 짝이 지어진 구간 안의 낱말 끝 부호와, 여는 ‘가 없는 ’는 읽기를 늘리지 않는다
+    assert followup.quote_readings('"Fans\' Choice"는 빼고') == [(["Fans' Choice"], ["", "는 빼고"])]
+    assert followup.quote_readings("Fans’ Choice는 빼고") == [([], ["Fans’ Choice는 빼고"])]
+    # 경계에 영향을 주는 부호가 상한을 넘으면 첫 자리 뒤 전부를 인용 구간으로 본다
+    many = " ".join(f"w{n}'" for n in range(followup.AMBIGUOUS_MAX + 1)) + " 시간 제한은 풀어줘"
+    assert followup.quote_readings(many) == [([many[3:]], ["w0"])]
+
+
+def test_pasted_text_check_applies_only_after_an_unapplied_change():
+    # 다른 후속 요청의 동작은 그대로다(이미 병합된 경로): 같은 표시가 일반 후속 요청에서는 전과 같이 적용된다
+    output = wire(detail_intent="change", set=[TO_TURKEY], release=[quoted_as("genres_any", "장르 칸은 전부 비울 것")])
+    filters = read(follow(MEMO, PASTED), output).interpretation["filters"]
+    assert "genresAny" not in filters
+
+
+def test_quoted_spans_splits_by_paired_marks_only():
+    inside, outside = followup.quoted_spans('가 ‘나’ 다 "라" 마 ‘바')
+    assert inside == ["나", "라", "바"] and outside == ["가 ", " 다 ", " 마 "]  # 닫히지 않은 부호 뒤는 인용 구간
+    assert followup.quoted_spans("따옴표 없음") == ([], ["따옴표 없음"])
+    assert followup.quoted_spans("‘’ 빈 인용") == ([""], ["", " 빈 인용"])
+
+
+def test_the_note_tells_the_model_about_only_and_pasted_text():
+    # "풀라고 직접 말한 조건만"은 돌려 말한 해제("상관없어요")까지 막았던 문장이다(개발 측정). 다시 넣지 않는다
+    assert "풀라고 직접 말한 조건만" not in followup.NOT_APPLIED_NOTE
+    # 포함 장르에 있는 장르를 "○○는 빼고"라고만 하면 해제다(규칙 12 ④). 개발 측정에서 절반쯤 제외로 쓰던 것
+    assert "그 장르를 release에만 쓰고 genres_none에는 더하지 않는다" in followup.NOT_APPLIED_NOTE
+    assert (
+        "다른 종류의 조건은 풀지 않는다" in followup.NOT_APPLIED_NOTE
+        and "release의 근거(quote)로 쓰지 않고" in followup.NOT_APPLIED_NOTE
+    )
+
+
+@pytest.mark.parametrize("found", [(), ("notice",), ("selected",), ("notice", "selected")])
+def test_other_follow_ups_get_the_same_instruction_as_before(found):
+    # 규칙 파일과 예시 파일은 그대로이고, 다른 요청의 지시문에는 덧붙임 문단이 들어가지 않는다
+    import hashlib
+    from pathlib import Path
+
+    from app import prompt_examples
+
+    prompts = Path(followup.__file__).parent / "prompts"
+    assert hashlib.sha256((prompts / "interp-change-v1.txt").read_bytes()).hexdigest() == RULES_SHA
+    assert hashlib.sha256((prompts / "interp-change-v1.examples.yaml").read_bytes()).hexdigest() == EXAMPLES_SHA
+    picked = prompt_examples.pick(followup.EXAMPLES, frozenset(found))
+    text = followup.system(frozenset(found))
+    assert text == followup.RULES + "\n" + prompt_examples.render(picked)
+    assert followup.NOT_APPLIED_NOTE not in text and followup.NOT_APPLIED not in text
+
+
+def test_requests_without_the_flag_never_send_the_note(real):  # noqa: F811
+    for payload in (follow(), follow(code=EXCLUDE, filters=TV_EXCLUDE)):
+        fakes, _ = go(real, wire(), payload)
+        assert followup.NOT_APPLIED_NOTE not in system_of(fakes) and followup.NOT_APPLIED not in user_of(fakes)
+
+
+def test_with_the_switch_off_the_flagged_request_is_read_by_the_current_prompt(real, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("FOLLOWUP_MARKS_ENABLED", "false")
+    fakes, response = go(real, model_output(intent="refine"), flagged("응"))
+    assert system_of(fakes) == interpret.SYSTEM
+    assert_change_notice(fakes, response, flagged("응"), condition_notice.TARGET_UNSPECIFIED)
+    assert response.json()["metadata"]["promptVersions"]["interpret"] == "interp-v3.2.1"
+
+
+@pytest.mark.parametrize(
+    ("query", "output"),
+    [
+        ("응", wire(detail_intent="agree_unclear")),  # 짧은 동의
+        ("응", wire(intent="clarify", detail_intent="agree_unclear", clarify_question="무엇을 바꿀까요?")),
+        ("그 조건은 빼줘", wire(detail_intent="release", release=[REF])),  # 지시어만 있는 해제
+        ("그 조건은 빼줘", wire(detail_intent="agree_unclear", release=[REF])),
+        # 지시어 해제에 새 조건이 함께 와도 새 조건을 적용하지 않는다
+        (
+            "그 조건은 빼고 스릴러도 넣어 줘",
+            wire(detail_intent="release", release=[REF], set=[add("genres_any", "스릴러")]),
+        ),
+        # 지금 조건에 없는 대상을 풀겠다는 말
+        ("새벽의 항구 제외는 빼줘", wire(detail_intent="release", release=[drop("exclude_titles", "새벽의 항구")])),
+        ("연도 조건은 빼줘", wire(detail_intent="release", release=[drop("release_year")])),
+        # 서로 어긋난 표시
+        ("코미디", wire(detail_intent="agree_unclear", set=[add("genres_any", "코미디")])),
+        ("다시", wire(detail_intent="same_again", set=[add("genres_any", "코미디")])),
+    ],
+)
+def test_what_cannot_be_decided_after_an_unapplied_change_is_held_with_the_notice(real, query, output):  # noqa: F811
+    held(real, output, flagged(query))
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        # 가리키기만 한 해제의 근거 구절이 문장에 없다. 그 해제만 버리고 새 장르를 적용하지 않는다
+        wire(
+            detail_intent="release",
+            release=[{**REF, "quote": "문장에 없는 구절"}],
+            set=[add("genres_any", "스릴러")],
+        ),
+        # 이름으로 말한 해제의 근거 구절이 문장에 없다
+        wire(
+            detail_intent="release",
+            release=[{**drop("exclude_titles"), "quote": "문장에 없는 구절"}],
+            set=[add("genres_any", "스릴러")],
+        ),
+        wire(detail_intent="release", release=[{**drop("exclude_titles"), "quote": "문장에 없는 구절"}]),
+        # 이번 문장이 정한 두 시간 경계가 뒤집혔다. 시간만 버리고 새 언어를 적용하지 않는다
+        wire(detail_intent="change", set=[put("runtime_min", "200"), put("runtime_max", "100"), add("lang", "fr")]),
+        # 한쪽 경계가 이전 값(40분 이내)을 다시 적은 것이어도 같다. 이전 상한을 지우고 나머지를 적용하지 않는다
+        wire(detail_intent="change", set=[put("runtime_min", "130"), put("runtime_max", "40"), add("lang", "fr")]),
+        wire(detail_intent="change", set=[put("release_year_min", "2020"), put("release_year_max", "2010")]),
+        # 고른 제목 가운데 하나가 저장돼 있지 않다. 있는 제목만 풀지 않는다
+        wire(detail_intent="release", release=[drop("exclude_titles", "어느 날", "없는 제목")]),
+    ],
+)
+def test_a_change_that_is_only_partly_decided_after_an_unapplied_change_is_held_as_a_whole(real, output):  # noqa: F811
+    # 5.1절: 대상이나 값의 판정이 서지 않거나 어긋나면 이번 변경 전체를 보류한다. 일반 후속 요청은 그 표시만 버린다
+    held(real, output, flagged("그건 빼고 스릴러도 넣어 줘"))
+
+
+def test_the_same_partly_decided_marks_drop_only_that_mark_in_an_ordinary_follow_up():
+    output = wire(
+        detail_intent="release",
+        release=[{**drop("exclude_titles"), "quote": "문장에 없는 구절"}],
+        set=[add("genres_any", "스릴러")],
+    )
+    filters = read(follow("스릴러도 넣어 줘", TV_EXCLUDE), output).interpretation["filters"]
+    assert filters["excludeTitles"] == ["어느 날"] and set(filters["genresAny"]) == {10749, 53}
+
+
+def test_a_held_change_is_not_measured_against_the_limits(real):  # noqa: F811
+    # 대상 불명 보류는 상한 검사보다 먼저다. 보류한 새 조건이 상한을 넘겨도 대상 불명 안내다
+    many = [f"배우 {index}" for index in range(101)]  # 목록 상한은 100이다
+    output = wire(detail_intent="release", release=[REF], set=[add("people", *many)])
+    held(real, output, flagged("그 조건은 빼고 이 배우들도 넣어 줘"))
+
+
+@pytest.mark.parametrize(
+    ("query", "output", "gone"),
+    [
+        ("시간 제한은 빼줘", wire(detail_intent="release", release=[drop("runtime_max")]), {"runtimeMax"}),
+        ("연도 조건은 빼줘", wire(detail_intent="release", release=[drop("release_year")]), {"releaseYearMin"}),
+        ("국가 조건은 풀어 줘", wire(detail_intent="release", release=[drop("country")]), {"countries"}),
+        ("등급 제한은 없애 줘", wire(detail_intent="release", release=[drop("rating_max")]), {"ratingMax"}),
+    ],
+)
+def test_a_supported_condition_released_by_name_is_applied_after_an_unapplied_change(query, output, gone):
+    result = read(flagged(query, MOVIE), output)
+    assert result.change_code is None and result.interpretation["intent"] == "refine"
+    filters = result.interpretation["filters"]
+    assert set(MOVIE) - set(filters) == gone
+    assert {key: filters[key] for key in set(MOVIE) - gone} == {key: MOVIE[key] for key in set(MOVIE) - gone}
+
+
+def test_a_named_release_with_a_new_condition_applies_both_after_an_unapplied_change():
+    output = wire(detail_intent="release", release=[drop("runtime_max")], set=[add("genres_any", "코미디")])
+    filters = read(flagged("시간 제한은 빼고 코미디로", MOVIE), output).interpretation["filters"]
+    assert "runtimeMax" not in filters and filters["genresAny"] == [35] and filters["countries"] == ["KR"]
+
+
+def test_a_changed_value_replaces_the_previous_one_after_an_unapplied_change():
+    output = wire(detail_intent="change", set=[put("release_year_min", "2020"), put("country", "US")])
+    filters = read(flagged("2010년 이후를 2020년 이후로, 한국 말고 미국으로", MOVIE), output).interpretation["filters"]
+    assert filters["releaseYearMin"] == 2020 and filters["countries"] == ["US"]
+    assert filters["runtimeMax"] == 120 and filters["ratingMax"] == "15"  # 말하지 않은 조건은 그대로다
+
+
+def test_taking_something_out_of_the_results_adds_an_exclusion_after_an_unapplied_change():
+    output = wire(detail_intent="change", set=[add("genres_none", "공포")])
+    filters = read(flagged("공포는 안 나오게 해 줘", MOVIE), output).interpretation["filters"]
+    assert filters["genresNone"] == [27] and {key: filters[key] for key in MOVIE} == MOVIE
+
+
+COMEDY_ROMANCE = {"genresAny": [35, 10749], "countries": ["KR"]}
+
+
+HORROR_OUT = wire(detail_intent="change", set=[add("genres_none", "공포")])
+
+
+@pytest.mark.parametrize("field", ["genresAny", "genresAll"])
+def test_an_exclusion_never_releases_a_previous_inclusion_after_an_unapplied_change(field):
+    # 이전 조건은 명시한 해제나 값 변경으로만 바뀐다(5.1절). 결과에서 빼 달라는 말은 제외를 더할 뿐이다.
+    # "모두 포함"이던 장르를 풀어 버리면, 이전 조건을 다 지키면 결과가 없을 요청에 새 후보가 생긴다
+    before = {field: [27, 9648], "countries": ["KR"]}
+    payload = flagged("공포는 결과에 안 나오게 해 줘", before)
+    result = read(payload, HORROR_OUT)
+    filters = result.interpretation["filters"]
+    assert result.change_code is None and result.changes == {"added": {"genres_none": ["공포"]}}
+    assert filters == {**before, "genresNone": [27]}
+    assert result.interpretation["conditionSources"][f"filters.{field}"] == "PREVIOUS_INTERPRETATION"
+    search = search_body(payload, result)["filters"]
+    assert search[revise_name(field)] == [27, 9648] and search["genres_none"] == [27]  # 검색에도 둘 다 간다
+
+
+def revise_name(camel):
+    return followup.CAMEL_TO_SNAKE[camel]
+
+
+@pytest.mark.parametrize("field", ["genresAny", "genresAll"])
+def test_an_inclusion_is_released_only_by_a_release_mark_after_an_unapplied_change(field):
+    before = {field: [27, 9648], "countries": ["KR"]}
+    released = wire(detail_intent="release", release=[drop(followup.CAMEL_TO_SNAKE[field], "공포")])
+    filters = read(flagged("공포는 빼줘", before), released).interpretation["filters"]
+    assert filters == {field: [9648], "countries": ["KR"]}
+    # 풀면서 결과에서도 빼 달라고 둘 다 표시하면 둘 다 적용한다
+    both = wire(
+        detail_intent="release",
+        release=[drop(followup.CAMEL_TO_SNAKE[field], "공포")],
+        set=[add("genres_none", "공포")],
+    )
+    filters = read(flagged("공포 조건은 빼고 결과에도 안 나오게", before), both).interpretation["filters"]
+    assert filters == {field: [9648], "countries": ["KR"], "genresNone": [27]}
+
+
+def test_an_exclusion_keeps_a_carried_screen_genre_but_beats_this_requests_screen_choice_after_an_unapplied_change():
+    labels = {"genres": {GENRES[0]: "코미디", GENRES[1]: "드라마", GENRES[2]: "로맨스"}}
+    out = wire(detail_intent="change", set=[add("genres_none", "코미디")])
+    carried_state = interpretation(
+        intent="refine", filters={"countries": ["KR"]}, effectiveConditions={"genreIds": [GENRES[0], GENRES[1]]}
+    )
+    payload = body(
+        query="코미디는 결과에 안 나오게", previousInterpretation=carried_state, previousChangeNotApplied=True
+    )
+    state = read(payload, out, labels).interpretation
+    # 이전 요청부터 이어진 화면 장르는 이전 조건이다. 제외가 더해질 뿐 풀리지 않는다
+    assert state["effectiveConditions"]["genreIds"] == [GENRES[0], GENRES[1]] and state["filters"]["genresNone"] == [35]
+    # 이번 요청에서 화면으로 고른 장르는 이번 문장이 이긴다(현재 문장 > 화면 선택)
+    chosen = {**payload, "conditions": {"genreIds": [GENRES[0], GENRES[2]]}}
+    state = read(chosen, out, labels).interpretation
+    assert state["effectiveConditions"]["genreIds"] == [GENRES[2]] and state["filters"]["genresNone"] == [35]
+
+
+def test_the_same_exclusion_mark_only_releases_in_an_ordinary_follow_up():
+    # 일반 후속 요청의 기존 동작은 그대로다(있던 값을 빼라는 말을 모델이 제외로 적는 일이 있어 풀기만 한다)
+    output = wire(detail_intent="change", set=[add("genres_none", "코미디")])
+    filters = read(follow("코미디는 결과에 안 나오게 해 줘", COMEDY_ROMANCE), output).interpretation["filters"]
+    assert filters["genresAny"] == [10749] and "genresNone" not in filters
+
+
+def test_all_genres_released_as_a_whole_covers_screen_genres_alone_after_an_unapplied_change():
+    # 장르 조건 전체를 푸는 표시는 화면에서 고른 장르도 푼다(적용기와 대상 검사가 같은 범위를 본다)
+    labels = {"genres": {GENRES[0]: "코미디", GENRES[1]: "드라마", GENRES[2]: "로맨스"}}
+    only_screen = interpretation(
+        intent="refine", filters={"countries": ["KR"]}, effectiveConditions={"genreIds": [GENRES[0], GENRES[1]]}
+    )
+    payload = body(query="장르 제한은 전부 풀어 줘", previousInterpretation=only_screen, previousChangeNotApplied=True)
+    result = read(payload, wire(detail_intent="release", release=[drop("genres")]), labels)
+    assert result.change_code is None and "genreIds" not in result.interpretation["effectiveConditions"]
+    assert result.interpretation["filters"] == {"countries": ["KR"]}
+    # 장르가 어디에도 없으면 없는 대상이다
+    none_at_all = interpretation(intent="refine", filters={"countries": ["KR"]})
+    payload = body(query="장르 제한은 전부 풀어 줘", previousInterpretation=none_at_all, previousChangeNotApplied=True)
+    held_result = read(payload, wire(detail_intent="release", release=[drop("genres")]), labels)
+    assert held_result.change_code == condition_notice.TARGET_UNSPECIFIED
+
+
+def test_one_selected_genre_released_by_name_is_applied_after_an_unapplied_change(real):  # noqa: F811
+    labels = {"genres": {GENRES[0]: "코미디", GENRES[1]: "드라마", GENRES[2]: "로맨스"}}
+    previous_state = interpretation(
+        intent="refine", filters={"countries": ["KR"]}, effectiveConditions={"genreIds": [GENRES[0], GENRES[1]]}
+    )
+    payload = body(
+        query="화면에서 고른 코미디는 빼줘", previousInterpretation=previous_state, previousChangeNotApplied=True
+    )
+    output = wire(detail_intent="release", release=[drop("selected_genres", "코미디")])
+    result = read(payload, output, labels)
+    assert result.change_code is None
+    assert result.interpretation["effectiveConditions"]["genreIds"] == [GENRES[1]]  # 지정한 장르 하나만 빠진다
+    assert result.interpretation["filters"] == {"countries": ["KR"]}
+    assert result.changes == {"released": {"selected_genres": ["코미디"]}}
+    # 화면에서 고르지 않은 이름을 풀라는 표시는 지금 조건에 없는 대상이라 보류한다
+    absent = wire(detail_intent="release", release=[drop("selected_genres", "로맨스")])
+    assert read(payload, absent, labels).change_code == condition_notice.TARGET_UNSPECIFIED
+
+
+def test_the_tv_runtime_released_by_name_is_applied_after_an_unapplied_change(real):  # noqa: F811
+    # TV 시간 조건을 푸는 말도 시간만 푼다. 남은 제목 제외는 다음 안내로 이어진다
+    output = wire(detail_intent="release", release=[drop("runtime_max")])
+    fakes, response = go(real, output, flagged("시간 제한은 빼줘"))
+    data = notice(response, EXCLUDE)
+    assert "runtimeMax" not in data["interpretation"]["filters"]
+    assert data["interpretation"]["filters"]["excludeTitles"] == ["어느 날"]
+
+
+def test_asking_for_more_after_an_unapplied_change_keeps_the_conditions(real):  # noqa: F811
+    # "다른 3편 추천해 줘"는 대상 불명이 아니다. 조건을 그대로 두고 남은 미지원 조건의 안내로 이어진다
+    fakes, response = go(real, wire(detail_intent="same_again"), flagged("다른 3편 추천해 줘"))
+    data = notice(response, EXCLUDE)
+    assert data["interpretation"]["filters"] == flagged()["previousInterpretation"]["filters"]
+
+
+def test_a_fresh_start_after_an_unapplied_change_is_not_held():
+    output = wire(intent="recommend", detail_intent="restart", set=[put("genres_any", "코미디")])
+    result = read(flagged("처음부터 다시, 코미디로"), output)
+    assert result.change_code is None and result.interpretation["filters"] == {"genresAny": [35]}
+
+
+def test_a_change_that_still_exceeds_the_limits_after_an_unapplied_change_ends_with_the_limit_notice(real):  # noqa: F811
+    many = [f"배우 {index}" for index in range(101)]  # 목록 상한은 100이다
+    payload = flagged("이 배우들도 넣어 줘")
+    fakes, response = go(real, wire(detail_intent="change", set=[add("people", *many)]), payload)
+    assert_change_notice(fakes, response, payload, condition_notice.LIMIT_EXCEEDED)
+
+
+@pytest.mark.parametrize("output", [wire(intent="out_of_scope", detail_intent="out_of_scope")])
+def test_a_request_outside_the_service_after_an_unapplied_change_is_answered_as_such(real, output):  # noqa: F811
+    fakes, response = go(real, output, flagged("오늘 날씨 어때"))
+    assert response.status_code == 200 and response.json()["responseType"] == "OUT_OF_SCOPE"
 
 
 # 안내 직후(직전 미지원 조건 안내 코드가 있는 요청) ---------------------------------------------------
@@ -758,12 +1312,13 @@ def test_prompt_lists_the_genres_and_the_schema_matches_the_marks():
 
 def test_the_module_reads_the_user_sentence_only_to_build_the_model_input():
     # 사용자 문장을 낱말 규칙으로 읽지 않는다. 사용자 문장은 모델 입력을 만들 때와, 모델이 해제의 근거로 옮겨 적은
-    # 구절이 문장에 있는지 대조할 때(뜻은 보지 않는다)만 쓴다
+    # 구절이 문장에 있는지·인용 부호로 싼 구간 안에만 있는지 대조할 때(뜻은 보지 않는다)만 쓴다
     source = inspect.getsource(followup)
     uses = [line for line in source.splitlines() if "request.query" in line]
     assert uses == [
         '    lines = [f"<사용자 요청>{request.query}</사용자 요청>"]',
-        "    marks, revised = apply_marks(request, settle(quoted(revise.parse_wire(raw), request.query)), labels)",
+        '        parsed = own_words(parsed, request.query or "")',
+        "    checked = quoted(parsed, request.query)",
     ]
     # 정규식은 검색 문장(모델이 쓴 문장·이전 문장)에 남은 시간 표현을 지우는 한 곳에만 쓴다
     assert [line.strip() for line in source.splitlines() if " re." in line and "import" not in line] == [
