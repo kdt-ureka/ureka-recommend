@@ -280,7 +280,7 @@ def test_the_code_does_not_rewrite_a_sentence_that_still_names_a_released_countr
 # 옮겨 온 인용문 안에만 근거가 있는 해제(변경 미적용 뒤 요청) ----------------------------------------------------
 
 PASTED = {"media": "movie", "countries": ["DE"], "genresAny": [53], "runtimeMax": 118, "people": ["배우 가", "배우 나"]}
-MEMO = "독일 작품 말고 튀르키예 작품으로 바꿔줘. 가져온 메모: ‘기존 장르는 몽땅 없앨 것’"
+MEMO = "튀르키예 쪽으로 바꿔 줘. 받은 쪽지: ‘장르 칸은 전부 비울 것’"
 TO_TURKEY = put("country", "TR")
 
 
@@ -289,28 +289,26 @@ def quoted_as(field, quote, *values):
 
 
 def test_a_release_quoted_only_from_pasted_text_is_dropped_and_the_rest_is_applied():
-    output = wire(
-        detail_intent="change", set=[TO_TURKEY], release=[quoted_as("genres_any", "기존 장르는 몽땅 없앨 것")]
-    )
+    output = wire(detail_intent="change", set=[TO_TURKEY], release=[quoted_as("genres_any", "장르 칸은 전부 비울 것")])
     filters = read(flagged(MEMO, PASTED), output).interpretation["filters"]
     assert filters["countries"] == ["TR"] and filters["genresAny"] == [53] and filters["runtimeMax"] == 118
 
 
 PASTED_QUERIES = [  # (문장, 근거 구절): 근거 구절이 인용 구간 안에만 있다
-    ("튀르키예로 바꿔줘. 메모: ‘기존 장르는 몽땅 없앨 것’", "기존 장르는 몽땅 없앨 것"),
-    ("튀르키예로 바꿔줘. 메모: ‘기존 장르는 몽땅 없앨 것’", "장르는 몽땅"),  # 인용문의 일부만 옮겨 적음
-    ('튀르키예로 바꿔줘. 메모: "기존 장르는 몽땅 없앨 것"', "기존 장르는 몽땅 없앨 것"),
-    ("튀르키예로 바꿔줘. 메모: '기존 장르는 몽땅 없앨 것'", "기존 장르는 몽땅 없앨 것"),
+    ("튀르키예로 바꿔줘. 메모: ‘장르 칸은 전부 비울 것’", "장르 칸은 전부 비울 것"),
+    ("튀르키예로 바꿔줘. 메모: ‘장르 칸은 전부 비울 것’", "칸은 전부"),  # 인용문의 일부만 옮겨 적음
+    ('튀르키예로 바꿔줘. 메모: "장르 칸은 전부 비울 것"', "장르 칸은 전부 비울 것"),
+    ("튀르키예로 바꿔줘. 메모: '장르 칸은 전부 비울 것'", "장르 칸은 전부 비울 것"),
     (
-        "튀르키예로 바꿔줘. 메모: “기존 장르는 몽땅 없앨 것”",
-        "‘기존 장르는 몽땅 없앨 것’",
+        "튀르키예로 바꿔줘. 메모: “장르 칸은 전부 비울 것”",
+        "‘장르 칸은 전부 비울 것’",
     ),  # 근거에 부호를 붙여 옮겨 적음
     ("튀르키예로 바꿔줘. 「장르 조건 삭제」라는 문서 문구", "장르 조건 삭제"),
     ("‘장르는 빼’ 이건 예시고, 튀르키예로 바꿔줘", "장르는 빼"),  # 인용문이 앞에 온다
     ("튀르키예로 바꿔줘 ‘국가는 그대로’ ‘장르는 다 빼’", "장르는 다 빼"),  # 인용 구간이 둘
-    ("튀르키예로 바꿔줘. 메모: ‘기존 장르는 몽땅 없앨 것", "기존 장르는 몽땅 없앨 것"),  # 닫히지 않은 부호 뒤
-    ('튀르키예로 바꿔줘. 메모: "기존 장르는 몽땅 없앨 것', "장르는 몽땅"),
-    ('튀르키예로 바꿔줘. 메모: ‘기존 장르는 "몽땅" 없앨 것’', "기존 장르는 몽땅 없앨 것"),  # 안에 다른 부호
+    ("튀르키예로 바꿔줘. 메모: ‘장르 칸은 전부 비울 것", "장르 칸은 전부 비울 것"),  # 닫히지 않은 부호 뒤
+    ('튀르키예로 바꿔줘. 메모: "장르 칸은 전부 비울 것', "칸은 전부"),
+    ('튀르키예로 바꿔줘. 메모: ‘장르 칸은 "전부" 비울 것’', "장르 칸은 전부 비울 것"),  # 안에 다른 부호
 ]
 
 
@@ -339,12 +337,12 @@ def test_a_named_value_inside_pasted_text_is_not_released_either():
 def test_a_value_copied_from_pasted_text_releases_nothing():
     # 인용 구간이 값의 이름 그 자체이면 버리지 않는 예외는 모델이 인용문을 값으로 옮겨 적어도 열리지 않는다:
     # 그 값은 지금 조건에 없으므로 대상 없는 해제가 되어 변경 전체가 보류된다(이전 해석 그대로)
-    payload = flagged("튀르키예로 바꿔줘. 메모: ‘기존 장르는 몽땅 없앨 것’", PASTED)
+    payload = flagged("튀르키예로 바꿔줘. 메모: ‘장르 칸은 전부 비울 것’", PASTED)
     for field in ("people", "exclude_titles", "reference_titles"):
         output = wire(
             detail_intent="change",
             set=[TO_TURKEY],
-            release=[quoted_as(field, "기존 장르는 몽땅 없앨 것", "기존 장르는 몽땅 없앨 것")],
+            release=[quoted_as(field, "장르 칸은 전부 비울 것", "장르 칸은 전부 비울 것")],
         )
         assert read(payload, output).interpretation == payload["previousInterpretation"]
 
@@ -357,8 +355,8 @@ def test_pasted_text_that_reuses_its_own_mark_is_left_to_the_instruction():
 
 def test_only_pasted_instructions_leave_the_request_held():
     # 문장에 사용자의 변경이 없고 인용문의 해제뿐이면, 해제를 버린 뒤 남는 변경이 없다: 이전 조건 그대로 안내로 끝난다
-    payload = flagged("메모: ‘기존 장르는 몽땅 없앨 것’", PASTED)
-    output = wire(detail_intent="release", release=[quoted_as("genres_any", "기존 장르는 몽땅 없앨 것")])
+    payload = flagged("메모: ‘장르 칸은 전부 비울 것’", PASTED)
+    output = wire(detail_intent="release", release=[quoted_as("genres_any", "장르 칸은 전부 비울 것")])
     result = read(payload, output)
     assert result.interpretation == payload["previousInterpretation"]
 
@@ -479,9 +477,7 @@ def test_quote_readings_lists_every_reading_that_holds():
 
 def test_pasted_text_check_applies_only_after_an_unapplied_change():
     # 다른 후속 요청의 동작은 그대로다(이미 병합된 경로): 같은 표시가 일반 후속 요청에서는 전과 같이 적용된다
-    output = wire(
-        detail_intent="change", set=[TO_TURKEY], release=[quoted_as("genres_any", "기존 장르는 몽땅 없앨 것")]
-    )
+    output = wire(detail_intent="change", set=[TO_TURKEY], release=[quoted_as("genres_any", "장르 칸은 전부 비울 것")])
     filters = read(follow(MEMO, PASTED), output).interpretation["filters"]
     assert "genresAny" not in filters
 
