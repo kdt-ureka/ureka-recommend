@@ -131,8 +131,8 @@ def test_prompt_versions_follow_the_switch():
 
 
 def test_first_request_puts_excluded_countries_in_the_exclusion_field():
-    state = read_a(req(), out(country=[], countries_none=["jp", " JP", "JPN", "일본"], lang_none=["zh", "CN"]))
-    assert state["filters"] == {"countriesNone": ["JP"], "languagesNone": ["zh", "cn"]}
+    state = read_a(req(), out(country=[], countries_none=["jp", " JP", "JPN", "일본"], lang_none=["CN", "zh"]))
+    assert state["filters"] == {"countriesNone": ["JP"], "languagesNone": ["cn", "zh"]}
     assert state["conditionSources"]["filters.countriesNone"] == "CURRENT_TEXT"
     assert "filters.countries" not in state["conditionSources"]
 
@@ -326,3 +326,31 @@ def test_marked_path_call_uses_the_exclusion_prompt_when_both_switches_are_on(re
     assert call["systemInstruction"]["parts"][0]["text"].startswith(followup.EXCLUSION_RULES)
     assert '"countries_none":["JP"]' in call["contents"][0]["parts"][0]["text"]
     assert data["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.1"
+
+
+# 광둥어 --------------------------------------------------------------------------------------------
+
+
+def test_excluding_chinese_also_excludes_cantonese_when_newly_said():
+    state = read_a(req("중국어로 된 건 빼 줘"), out(lang_none=["zh"]))
+    assert state["filters"]["languagesNone"] == ["zh", "cn"]
+    result = read_b(
+        req("중국어로 된 건 빼 줘", prev=previous()), wire(detail_intent="change", set=[add("lang_none", "zh")])
+    )
+    assert result.interpretation["filters"]["languagesNone"] == ["zh", "cn"]
+
+
+def test_cantonese_is_not_added_back_once_released():
+    # 이전부터 zh가 있던 대화에서 광둥어만 풀었으면 다시 더하지 않는다
+    request = req("광둥어 작품은 괜찮아", prev=previous(languagesNone=["zh", "cn"]))
+    raw = wire(detail_intent="release", release=[{**drop("lang_none", "cn"), "quote": "광둥어 작품은 괜찮아"}])
+    assert read_b(request, raw).interpretation["filters"]["languagesNone"] == ["zh"]
+    state = read_a(
+        req("좀 더 짧게", prev=previous(languagesNone=["zh"])), out("refine", lang_none=["zh"], runtime_max=90)
+    )
+    assert state["filters"]["languagesNone"] == ["zh"]
+
+
+def test_cantonese_rule_only_touches_the_exclusion_field():
+    state = read_a(req("중국어 영화로 추천해 줘"), out(lang=["zh"]))
+    assert state["filters"] == {"languages": ["zh"]}

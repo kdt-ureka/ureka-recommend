@@ -14,6 +14,9 @@ PAIRS = (("countries", "countriesNone"), ("languages", "languagesNone"))
 FIELDS = tuple(excluded for _, excluded in PAIRS)
 # 모델 출력의 이름(snake_case) → 계약의 이름. 두 프롬프트가 같은 이름을 쓴다
 WIRE = {"countries_none": "countriesNone", "lang_none": "languagesNone"}
+# 중국어를 빼면 광둥어도 뺀다. 작품 표의 원어 코드는 광둥어가 cn이라(검색 가능 작품 434편) zh만 빼면 광둥어 작품이
+# 남는다(공통 스키마 3절: 어떤 코드를 넣을지는 recommend가 정한다). 진단에서 모델은 1/3 경로에서만 cn을 함께 냈다
+CHINESE, CANTONESE = "zh", "cn"
 
 
 def codes(values: object, upper: bool) -> list[str]:
@@ -53,8 +56,15 @@ def resolve(filters: dict, previous_filters: dict) -> dict:
     ("일본 건 빼고" 다음 "일본 영화로 바꿔 줘"). 그 밖에는 제외 쪽이 남는다: 이번 질문이 새로 뺀 것("일본 건 빼고"에
     이전 포함 JP), 한 질문 안에서 양쪽에 나온 것, 둘 다 이전부터 있던 것.
     새로 시작한 요청은 `previous_filters`에 빈 사전을 넘긴다(이전 조건은 버려졌다).
+
+    이번 질문이 원어 제외에 zh를 새로 넣으면 cn(광둥어)을 함께 넣는다. 이전부터 zh가 있던 대화에서는 더하지 않는다
+    (사용자가 광둥어만 풀었으면 그대로 둔다).
     """
     out = dict(filters)
+    languages_out = list(out.get("languagesNone") or [])
+    newly_chinese = CHINESE in languages_out and CHINESE not in (previous_filters.get("languagesNone") or [])
+    if newly_chinese and CANTONESE not in languages_out:
+        out["languagesNone"] = [*languages_out, CANTONESE]
     for included, excluded in PAIRS:
         inc = list(out.get(included) or [])
         exc = list(out.get(excluded) or [])
