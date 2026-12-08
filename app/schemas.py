@@ -30,6 +30,9 @@ Source = Literal["FINAL_OVERRIDE", "CURRENT_TEXT", "SCREEN_SELECTION", "PREVIOUS
 Stage = Literal["interpret", "embedding", "search", "generate", "backfill"]
 INTERPRETATION_MAX_BYTES = 32768
 EXCLUSION_MAX = 1000
+CLICK_MAX = 30  # 클릭 취향 요약의 상한(ureka-docs 클릭 취향 계약 INT-CONTENT-005)
+IGNORED_MAX = 200
+COMPUTED_AT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")  # UTC, 초 단위, Z로 끝남
 # timezone 있는 ISO8601 날짜·시각 문자열(예: 2026-11-16T12:00:12.5+09:00, 2026-11-16T03:00:12Z)
 ISO_DATETIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})")
 
@@ -164,6 +167,54 @@ class Interpretation(StrictModel):
         return self
 
 
+class Click(StrictModel):
+    contentId: str
+    weight: StrictInt = Field(ge=1, le=100)  # 지금 오는 값은 1과 3. 상한은 검색 함수 v3과 같다
+
+    @field_validator("contentId")
+    @classmethod
+    def canonical_id(cls, value: str) -> str:
+        return canonical_ids([value])[0]
+
+
+class ClickPreference(StrictModel):
+    """chat이 content(INT-CONTENT-005)에서 받아 그대로 넘기는 클릭 취향 요약(공통 스키마 2절, 이슈 #91).
+
+    받고 형식만 검사한다. 검색 함수 v3이 서버에 반영되기 전에는 추천에 쓰지 않는다. 회원의 행동 기록이라
+    저장하거나 로그·추적에 남기지 않는다(ureka-docs 클릭 취향 계약 "chat의 전달").
+    """
+
+    version: Literal["click-pref-v1"]
+    clicks: list[Click] = Field(max_length=CLICK_MAX)
+    ignoredContentIds: list[str] = Field(max_length=IGNORED_MAX)
+    computedAt: str
+
+    @field_validator("ignoredContentIds")
+    @classmethod
+    def ignored_ids(cls, values: list[str]) -> list[str]:
+        return canonical_ids(values)
+
+    @field_validator("computedAt")
+    @classmethod
+    def utc_seconds(cls, value: str) -> str:
+        if not COMPUTED_AT.fullmatch(value):
+            raise ValueError("computedAt must be YYYY-MM-DDTHH:MM:SSZ")
+        datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")  # 없는 날짜·시각(2026-02-30 등)은 여기서 거절한다
+        return value
+
+    @model_validator(mode="after")
+    def summary_rules(self) -> Self:
+        clicked = [click.contentId for click in self.clicks]
+        if len(clicked) != len(set(clicked)):
+            raise ValueError("Duplicate clicked content")
+        if set(clicked) & set(self.ignoredContentIds):
+            raise ValueError("Content is both clicked and ignored")
+        if not clicked and not self.ignoredContentIds:
+            # chat은 두 목록이 모두 비면 필드를 생략한다(계약). 빈 요약은 chat의 오류로 보고 받지 않는다
+            raise ValueError("Empty click preference must be omitted")
+        return self
+
+
 class RagRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     contractVersion: Literal["recommend-rag-v1"]
@@ -185,6 +236,9 @@ class RagRequest(BaseModel):
     excludedContentIds: list[str] = Field(max_length=EXCLUSION_MAX)
     # 선택 필드(docs#55): 시청 이력으로 조건부 제외할 작품. 생략하면 빈 배열이다.
     watchedContentIds: list[str] = Field(default_factory=list, max_length=EXCLUSION_MAX)
+    # 선택 필드(ureka-docs#155, 이슈 #91): 채팅 추천의 클릭 취향 요약. 생략은 허용하고 명시 null은 거절한다.
+    # 검색 함수 v3 전에는 받기만 하고 쓰지 않는다.
+    clickPreference: ClickPreference = None  # type: ignore[assignment]
     targetCount: StrictInt
 
     @field_validator("deadlineAt", mode="before")
@@ -220,6 +274,8 @@ class RagRequest(BaseModel):
         if self.targetCount != 3:
             raise ValueError("targetCount is fixed to 3")
         if self.requestKind == "GENRE":
+            if "clickPreference" in self.model_fields_set:
+                raise ValueError("GENRE has no click preference")
             if self.query is not None:
                 raise ValueError("GENRE has no query")
             if len(self.conditions.genreIds) < 3:
