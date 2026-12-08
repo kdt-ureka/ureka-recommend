@@ -422,6 +422,7 @@ def clicks(count, weight=1):
         summary(),
         summary(clicks=[]),  # 관심 없음만 있어도 보낸다(계약)
         summary(ignoredContentIds=[]),
+        summary(clicks=[], ignoredContentIds=[]),  # 빈 요약은 받고 생략과 같게 본다(PR #92 리뷰)
         summary(clicks=clicks(30), ignoredContentIds=uuids(200, 9000)),  # 두 상한
         summary(clicks=[{"contentId": CLICKED, "weight": 1}, {"contentId": IDS[0], "weight": 100}]),
     ],
@@ -436,7 +437,6 @@ def test_click_preference_accepted(client, value):
         None,  # 명시 null
         {},
         summary(version="click-pref-v2"),
-        summary(clicks=[], ignoredContentIds=[]),  # 빈 요약은 chat이 생략한다
         summary(clicks=clicks(31)),
         summary(ignoredContentIds=uuids(201, 9000)),
         summary(clicks=[{"contentId": CLICKED, "weight": 0}]),
@@ -478,6 +478,13 @@ def test_click_preference_is_not_used_yet(client):
     without = ok(client, body())
     with_summary = ok(client, body(clickPreference=summary(clicks=clicks(30, weight=3))))
     assert with_summary == without
+
+
+def test_empty_click_preference_is_same_as_omitted(client):
+    """형식이 맞는 빈 요약은 필드를 생략한 요청과 같은 결과다(PR #92 리뷰 합의)."""
+    without = ok(client, body())
+    empty = ok(client, body(clickPreference=summary(clicks=[], ignoredContentIds=[])))
+    assert empty == without
 
 
 def test_click_preference_is_not_echoed_or_logged(client, caplog):

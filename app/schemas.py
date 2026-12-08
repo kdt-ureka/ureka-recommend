@@ -209,9 +209,7 @@ class ClickPreference(StrictModel):
             raise ValueError("Duplicate clicked content")
         if set(clicked) & set(self.ignoredContentIds):
             raise ValueError("Content is both clicked and ignored")
-        if not clicked and not self.ignoredContentIds:
-            # chat은 두 목록이 모두 비면 필드를 생략한다(계약). 빈 요약은 chat의 오류로 보고 받지 않는다
-            raise ValueError("Empty click preference must be omitted")
+        # 두 목록이 모두 빈 요약은 받고 생략과 같게 본다(PR #92 리뷰 합의). chat은 이때 필드를 생략한다
         return self
 
 

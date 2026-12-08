@@ -27,7 +27,7 @@
 ## 클릭 취향 요약 받기 (이슈 #91, 공통 스키마 2절 `clickPreference`)
 
 - **요청 필드 `clickPreference`(선택):** chat이 채팅 추천에서 content의 클릭 취향 요약을 그대로 담아 보냅니다(ureka-docs `api/회원별_클릭_취향_계약.md`). **지금은 받고 형식만 검사하며 추천에는 쓰지 않습니다.** 검색 함수 v3이 서버에 반영된 뒤 v3 호출과 함께 씁니다.
-- 검사: `version`은 `click-pref-v1`, `clicks`는 0~30개(소문자 UUID `contentId`, `weight` 1~100 정수, 작품 중복 없음), `ignoredContentIds`는 0~200개(소문자 UUID, 중복 없음, `clicks`와 겹치지 않음), `computedAt`은 `YYYY-MM-DDTHH:MM:SSZ`입니다. 생략은 받고, 명시 null·두 목록이 모두 빈 요약·장르 추천(`GENRE`)에 온 요약은 400 `COMMON_INVALID_INPUT`입니다(chat은 빈 요약이면 필드를 생략합니다).
+- 검사: `version`은 `click-pref-v1`, `clicks`는 0~30개(소문자 UUID `contentId`, `weight` 1~100 정수, 작품 중복 없음), `ignoredContentIds`는 0~200개(소문자 UUID, 중복 없음, `clicks`와 겹치지 않음), `computedAt`은 `YYYY-MM-DDTHH:MM:SSZ`입니다. 생략은 받고, 두 목록이 모두 빈 요약도 받아 생략과 같게 봅니다(chat은 이때 필드를 생략합니다). 명시 null과 장르 추천(`GENRE`)에 온 요약은 400 `COMMON_INVALID_INPUT`입니다.
 - 회원의 행동 기록이라 응답·로그·추적 어디에도 싣지 않습니다.
 - 배포 순서: 이 변경이 있는 recommend를 먼저 배포하고 환경마다 확인한 뒤에 chat이 보내기 시작합니다. 그 전의 recommend는 모르는 필드라 요청 전체를 400으로 거절합니다.
 
