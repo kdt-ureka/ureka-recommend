@@ -1404,3 +1404,10 @@ def test_a_top_level_era_filter_is_never_produced_by_the_assembler():
     body = build(make_spec(eras=[ERA_A], filters={"releaseYearMin": 2000}))
     assert "release_date_ranges" not in body and body["filters"]["release_year_min"] == 2000
     assert body["preference"]["release_date_ranges"]  # 취향 가산점의 시대는 그대로 지원한다
+
+
+def test_country_preference_is_not_sent_to_v2():
+    """선호 국가(이슈 #94)는 받기만 한다. v2 검색 입력은 국가가 있든 없든 같다."""
+    with_countries = make_spec()
+    with_countries.preferences = Preferences(genreIds=[], ottProviderIds=[], eraIds=[], countryCodes=["KR", "JP"])
+    assert build(with_countries) == build(make_spec())

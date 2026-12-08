@@ -507,3 +507,72 @@ def test_computed_at_pattern_is_fast_on_long_input():
         started = time.perf_counter()
         assert COMPUTED_AT.fullmatch(text) is None
         assert time.perf_counter() - started < 0.1
+
+
+# 선호 국가(preferences.countryCodes, ureka-docs#159, 이슈 #94): 형식만 검사하고 아직 쓰지 않는다.
+EIGHT = ["KR", "US", "JP", "CN", "GB", "FR", "CA", "HK"]
+
+
+def countries(value):
+    return {"genreIds": [], "ottProviderIds": [], "eraIds": [], "countryCodes": value}
+
+
+def codes(count):
+    return [f"{chr(65 + n // 26)}{chr(65 + n % 26)}" for n in range(count)]
+
+
+@pytest.mark.parametrize("value", [[], ["KR"], EIGHT, codes(100)])
+def test_country_codes_accepted(client, value):
+    ok(client, body(preferences=countries(value)))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,  # 명시 null
+        "KR",  # 배열이 아님
+        ["kr"],
+        ["KOR"],
+        ["K"],
+        ["K1"],
+        ["12"],
+        [""],
+        ["KR "],
+        ["KR\n"],  # 끝 줄바꿈
+        ["ＫＲ"],  # 전각 문자
+        [410],
+        ["KR", "KR"],
+        codes(101),
+    ],
+)
+def test_country_codes_rejected(client, value):
+    response = post(client, body(preferences=countries(value)))
+    assert response.status_code == 400, value
+    assert response.json()["error"]["code"] == "COMMON_INVALID_INPUT"
+
+
+def test_country_codes_omitted_is_empty():
+    from app.schemas import Preferences
+
+    assert Preferences.model_validate({"genreIds": [], "ottProviderIds": [], "eraIds": []}).countryCodes == []
+
+
+def test_country_codes_accepted_for_genre(client):
+    genre = body(requestKind="GENRE", query=None, conditions={"genreIds": GENRES})
+    ok(client, {**genre, "preferences": countries(["KR"])})
+
+
+def test_country_codes_are_not_used_yet(client):
+    """검색 함수 v3 전에는 받기만 한다: 같은 요청의 응답이 선호 국가 유무와 관계없이 같다."""
+    assert ok(client, body(preferences=countries(EIGHT))) == ok(client, body())
+
+
+def test_country_code_pattern_is_fast_on_long_input(client):
+    """새 형식 검사가 긴 적대적 입력에서도 바로 끝난다(2026-11-22 ReDoS 실수 기록)."""
+    import time
+
+    for text in ("K" * 2000, "KR" * 1000, "K\n" * 1000):
+        started = time.perf_counter()
+        response = post(client, body(preferences=countries([text])))
+        assert response.status_code == 400
+        assert time.perf_counter() - started < 1
