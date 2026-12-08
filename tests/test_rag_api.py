@@ -395,3 +395,115 @@ def test_genre_ignores_previous_interpretation(client):
     assert returned(final) == IDS
     kept = ok(client, body(**{**genre, "requestKind": "CHAT", "query": "영화"}, watchedContentIds=IDS[:2]))
     assert returned(kept) == [IDS[2]]
+
+
+# 클릭 취향 요약(clickPreference, ureka-docs#155, 이슈 #91): 받고 형식만 검사하며 아직 쓰지 않는다.
+CLICKED = "00000000-0000-4000-8000-0000000000c1"
+IGNORED = "00000000-0000-4000-8000-0000000000d1"
+
+
+def summary(**changes):
+    return {
+        "version": "click-pref-v1",
+        "clicks": [{"contentId": CLICKED, "weight": 3}],
+        "ignoredContentIds": [IGNORED],
+        "computedAt": "2026-12-07T09:00:00Z",
+        **changes,
+    }
+
+
+def clicks(count, weight=1):
+    return [{"contentId": cid, "weight": weight} for cid in uuids(count, 5000)]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        summary(),
+        summary(clicks=[]),  # 관심 없음만 있어도 보낸다(계약)
+        summary(ignoredContentIds=[]),
+        summary(clicks=[], ignoredContentIds=[]),  # 빈 요약은 받고 생략과 같게 본다(PR #92 리뷰)
+        summary(clicks=clicks(30), ignoredContentIds=uuids(200, 9000)),  # 두 상한
+        summary(clicks=[{"contentId": CLICKED, "weight": 1}, {"contentId": IDS[0], "weight": 100}]),
+    ],
+)
+def test_click_preference_accepted(client, value):
+    ok(client, body(clickPreference=value))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,  # 명시 null
+        {},
+        summary(version="click-pref-v2"),
+        summary(clicks=clicks(31)),
+        summary(ignoredContentIds=uuids(201, 9000)),
+        summary(clicks=[{"contentId": CLICKED, "weight": 0}]),
+        summary(clicks=[{"contentId": CLICKED, "weight": 101}]),
+        summary(clicks=[{"contentId": CLICKED, "weight": 1.5}]),
+        summary(clicks=[{"contentId": CLICKED, "weight": "3"}]),
+        summary(clicks=[{"contentId": CLICKED, "weight": True}]),
+        summary(clicks=[{"contentId": CLICKED}]),
+        summary(clicks=[{"contentId": CLICKED, "weight": 1, "screen": "HOME"}]),
+        summary(clicks=[{"contentId": UPPER, "weight": 1}]),
+        summary(clicks=[{"contentId": "bad", "weight": 1}]),
+        summary(clicks=[{"contentId": CLICKED, "weight": 1}, {"contentId": CLICKED, "weight": 3}]),
+        summary(ignoredContentIds=[IGNORED, IGNORED]),
+        summary(ignoredContentIds=[UPPER]),
+        summary(ignoredContentIds=[CLICKED]),  # 두 목록에 같은 작품
+        summary(computedAt="2026-12-07T09:00:00"),
+        summary(computedAt="2026-12-07T09:00:00.5Z"),
+        summary(computedAt="2026-12-07T18:00:00+09:00"),
+        summary(computedAt="2026-02-30T09:00:00Z"),
+        summary(computedAt=1796634000),
+        summary(extra=True),
+    ],
+)
+def test_click_preference_rejected(client, value):
+    response = post(client, body(clickPreference=value))
+    assert response.status_code == 400, value
+    assert response.json()["error"]["code"] == "COMMON_INVALID_INPUT"
+
+
+def test_click_preference_rejected_for_genre(client):
+    genre = body(requestKind="GENRE", query=None, conditions={"genreIds": GENRES})
+    ok(client, genre)
+    response = post(client, {**genre, "clickPreference": summary()})
+    assert response.status_code == 400
+
+
+def test_click_preference_is_not_used_yet(client):
+    """검색 함수 v3 전에는 받기만 한다: 같은 요청의 응답이 요약 유무와 관계없이 같다."""
+    without = ok(client, body())
+    with_summary = ok(client, body(clickPreference=summary(clicks=clicks(30, weight=3))))
+    assert with_summary == without
+
+
+def test_empty_click_preference_is_same_as_omitted(client):
+    """형식이 맞는 빈 요약은 필드를 생략한 요청과 같은 결과다(PR #92 리뷰 합의)."""
+    without = ok(client, body())
+    empty = ok(client, body(clickPreference=summary(clicks=[], ignoredContentIds=[])))
+    assert empty == without
+
+
+def test_click_preference_is_not_echoed_or_logged(client, caplog):
+    """회원의 행동 기록이라 응답·오류 응답·로그 어디에도 작품 ID가 실리지 않는다."""
+    caplog.set_level("DEBUG")
+    accepted = post(client, body(clickPreference=summary()))
+    rejected = post(client, body(clickPreference=summary(ignoredContentIds=[CLICKED])))
+    assert rejected.status_code == 400
+    for text in (accepted.text, rejected.text, caplog.text):
+        assert CLICKED not in text and IGNORED not in text
+
+
+def test_computed_at_pattern_is_fast_on_long_input():
+    """새 정규식(COMPUTED_AT)이 긴 적대적 입력에서도 바로 끝난다(2026-11-22 ReDoS 실수 기록)."""
+    import time
+
+    from app.schemas import COMPUTED_AT
+
+    for text in ("1" * 2000, "2026-12-07T09:00:00" * 105, "2026-" * 400 + "Z"):
+        started = time.perf_counter()
+        assert COMPUTED_AT.fullmatch(text) is None
+        assert time.perf_counter() - started < 0.1
