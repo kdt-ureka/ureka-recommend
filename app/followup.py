@@ -52,14 +52,15 @@ NOT_APPLIED_VERSION = "interp-change-v1.0.1"
 NOT_APPLIED_NOTE = (Path(__file__).parent / "prompts" / f"{NOT_APPLIED_VERSION}.txt").read_text(encoding="utf-8")
 NOT_APPLIED = "CHANGE_NOT_APPLIED"
 # 제외 칸(countries_none · lang_none)이 있는 규칙. EXCLUSION_FILTERS_ENABLED가 켜졌을 때만 쓴다(이슈 #90).
+# v1.2는 v1.1에 제외 대상을 바꾸는 말("중국 말고 일본 걸 빼 줘")의 표시를 더했다(L-263).
 # 예시(`interp-change-v1.examples.yaml`)와 덧붙이는 문단(`interp-change-v1.0.1.txt`)은 v1의 것을 그대로 쓴다
-EXCLUSION_PROMPT_VERSION = "interp-change-v1.1"
+EXCLUSION_PROMPT_VERSION = "interp-change-v1.2"
 EXCLUSION_RULES = (
     (Path(__file__).parent / "prompts" / f"{EXCLUSION_PROMPT_VERSION}.txt")
     .read_text(encoding="utf-8")
     .replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
 )
-EXCLUSION_NOT_APPLIED_VERSION = "interp-change-v1.1.1"  # v1.1의 규칙·예시 + v1.0.1의 문단
+EXCLUSION_NOT_APPLIED_VERSION = "interp-change-v1.2.1"  # v1.2의 규칙·예시 + v1.0.1의 문단
 
 
 def prompt_version(request: RagRequest, with_exclusions: bool = False) -> str:

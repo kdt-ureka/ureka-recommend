@@ -118,6 +118,11 @@ def test_new_prompts_only_add_the_exclusion_lines():
 
     assert len(added("interp-v3.2.1.txt", "interp-v3.3.txt")) == 2
     assert len(added("interp-change-v1.txt", "interp-change-v1.1.txt")) == 1
+    # v1.2는 v1.1의 제외 칸 설명 한 줄에 제외 대상을 바꾸는 말의 표시를 덧붙였다(L-263). 다른 줄은 같다
+    old = (PROMPTS / "interp-change-v1.1.txt").read_text(encoding="utf-8").splitlines()
+    new = (PROMPTS / "interp-change-v1.2.txt").read_text(encoding="utf-8").splitlines()
+    changed = [(a, b) for a, b in zip(old, new, strict=True) if a != b]
+    assert len(changed) == 1 and changed[0][1].startswith(changed[0][0]) and "release하고 새 값을 add" in changed[0][1]
     # 예시와 직전 변경 미적용 문단은 v1의 것을 그대로 쓴다
     assert followup.system(with_exclusions=True).startswith(followup.EXCLUSION_RULES)
     assert followup.system(with_exclusions=True).removeprefix(
@@ -130,8 +135,8 @@ def test_prompt_versions_follow_the_switch():
     flagged = req(prev=previous(countries=["KR"]), previousChangeNotApplied=True)
     plain = req(prev=previous(countries=["KR"]))
     assert interpret.prompt_parts(True)[0] == "interp-v3.3"
-    assert followup.prompt_version(plain, True) == "interp-change-v1.1"
-    assert followup.prompt_version(flagged, True) == "interp-change-v1.1.1"
+    assert followup.prompt_version(plain, True) == "interp-change-v1.2"
+    assert followup.prompt_version(flagged, True) == "interp-change-v1.2.1"
     assert followup.prompt_version(plain) == "interp-change-v1"
     assert followup.prompt_version(flagged) == "interp-change-v1.0.1"
 
@@ -379,7 +384,7 @@ def test_marked_path_call_uses_the_exclusion_prompt_when_both_switches_are_on(re
     call = fakes.gemini_calls[0]
     assert call["systemInstruction"]["parts"][0]["text"].startswith(followup.EXCLUSION_RULES)
     assert '"countries_none":["JP"]' in call["contents"][0]["parts"][0]["text"]
-    assert data["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.1"
+    assert data["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.2"
 
 
 # 광둥어 --------------------------------------------------------------------------------------------
