@@ -536,7 +536,9 @@ def split_exclusions(raw: object, query: str) -> tuple[object, dict, dict, bool]
 
     제외 칸 표시는 `revise`를 거치지 않고 코드가 따로 적용한다.
 
-    - set의 add는 더하기, replace는 그 칸을 모두 풀고 더하기다(값은 `exclusions.codes`로 정리).
+    - set은 add·replace 모두 더하기다(값은 `exclusions.codes`로 정리). replace도 이전 제외를 지우지 않는다: 이전 제외는
+      근거 구절을 통과한 release로만 풀린다(L-262). replace는 근거 구절이 없어 "일본은 빼고 미국도 빼줘"에서 모델이
+      `replace [US]`만 내면 사용자가 풀지 않은 일본 제외가 사라졌다(Codex 재검토 F-97-006).
     - release는 근거 구절이 사용자 문장에 있을 때만 적용한다(`quoted`와 같은 대조). 값이 빈 배열이면 그 칸 전체를 푼다.
       근거가 없어 버린 해제가 있었는지 넷째 값으로 돌려준다. 직전 변경이 적용되지 않은 요청에서는 다른 칸의 근거 없는
       해제와 같이 변경 전체를 보류한다(`interpreted`의 `partial`, 공통 스키마 5.1절). 다른 후속 요청은 그 해제만 버린다.
@@ -564,9 +566,6 @@ def split_exclusions(raw: object, query: str) -> tuple[object, dict, dict, bool]
         if set(item) != {"field", "op", "value"} or item["op"] not in revise.OPS or not strings(item["value"]):
             raise bad()
         name = exclusions.WIRE[item["field"]]
-        if item["op"] == "replace":
-            released[name] = None
-            added[name] = []
         values = exclusions.codes(item["value"], upper=name == "countriesNone")
         added[name] = list(dict.fromkeys([*added.get(name, []), *values]))
     for item in raw["release"]:

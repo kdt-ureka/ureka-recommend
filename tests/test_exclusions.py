@@ -242,15 +242,53 @@ def test_marked_release_removes_the_exclusion_only_with_a_quote_from_the_sentenc
     assert "countriesNone" not in read_b(request, raw).interpretation["filters"]
 
 
-def test_replace_releases_the_whole_field_then_adds():
+def test_replace_on_an_exclusion_field_only_adds():
+    # 재검토 F-97-006·L-262: 제외 칸의 replace는 근거 구절이 없어 이전 제외를 지우지 않는다(더하기와 같다).
+    # 이전 제외는 근거를 통과한 release로만 풀린다
     request = req("중국 말고 일본 걸 빼 줘", prev=previous(countriesNone=["CN"]))
     raw = wire(detail_intent="change", set=[put("countries_none", "JP")])
+    assert read_b(request, raw).interpretation["filters"] == {"countriesNone": ["CN", "JP"]}
+    raw = wire(
+        detail_intent="change",
+        set=[put("countries_none", "JP")],
+        release=[{**drop("countries_none", "CN"), "quote": "중국 말고"}],
+    )
     assert read_b(request, raw).interpretation["filters"] == {"countriesNone": ["JP"]}
+
+
+def test_changing_the_excluded_country_keeps_both_without_a_release():
+    # 실제 모델 응답(cx5 X5-001·X5-002, 각 3회 모두 같음): 더하기만 내고 이전 제외는 풀지 않는다.
+    # 고치기 전에도 같은 결과다(모델이 replace를 쓰지 않음). 원한 것보다 더 빠지는 쪽이다(L-262)
+    request = req("중국 말고 일본 걸 빼 줘", prev=previous(countriesNone=["CN"]))
+    raw = wire(detail_intent="change", set=[add("countries_none", "JP")])
+    assert read_b(request, raw).interpretation["filters"] == {"countriesNone": ["CN", "JP"]}
+    request = req("중국어 말고 일본어로 된 걸 빼 줘", prev=previous(languagesNone=["zh", "cn"]))
+    raw = wire(detail_intent="change", set=[add("lang_none", "ja")])
+    assert read_b(request, raw).interpretation["filters"] == {"languagesNone": ["zh", "cn", "ja"]}
+
+
+def test_replace_does_not_lift_a_previous_exclusion_without_a_quote():
+    # 재검토 F-97-006 재현: "일본은 빼고 미국도 빼줘"에서 모델이 제외를 [US]로 통째로 바꾸고 포함에 일본을 넣으면
+    # 고치기 전에는 일본 제외가 사라져 {"countries": ["KR", "JP"], "countriesNone": ["US"]}가 됐다
+    request = req("한국과 일본 영화 중 일본은 빼고 미국도 빼줘", prev=previous(countriesNone=["JP"]))
+    raw = wire(detail_intent="change", set=[put("country", "KR", "JP"), put("countries_none", "US")])
+    expected = {"countries": ["KR"], "countriesNone": ["JP", "US"]}
+    assert read_b(request, raw).interpretation["filters"] == expected
+    # 근거가 문장에 없는 해제를 함께 내도 같다
+    raw["release"] = [{**drop("countries_none", "JP"), "quote": "일본은 이제 괜찮아"}]
+    assert read_b(request, raw).interpretation["filters"] == expected
+    # 원어도 같다
+    request = req("일본어랑 영어 중에 일본어는 빼고 프랑스어도 빼줘", prev=previous(languagesNone=["ja"]))
+    raw = wire(detail_intent="change", set=[put("lang", "en", "ja"), put("lang_none", "fr")])
+    assert read_b(request, raw).interpretation["filters"] == {"languages": ["en"], "languagesNone": ["ja", "fr"]}
 
 
 def test_restart_drops_previous_exclusions():
     request = req("처음부터 다시, 미국 건 빼고", prev=previous(countriesNone=["JP"], genresAny=[10749]))
     raw = wire(intent="recommend", detail_intent="restart", set=[add("countries_none", "US")])
+    assert read_b(request, raw).interpretation["filters"] == {"countriesNone": ["US"]}
+    # replace로 표시해도 같다(새로 시작은 이전 조건을 버린다)
+    raw = wire(intent="recommend", detail_intent="restart", set=[put("countries_none", "US")])
     assert read_b(request, raw).interpretation["filters"] == {"countriesNone": ["US"]}
 
 
