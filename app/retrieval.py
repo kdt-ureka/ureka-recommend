@@ -200,6 +200,7 @@ def build_spec(
         # 검색과 보충(recommend())이 같은 함수·같은 입력으로 만든 하나의 제외 목록을 쓴다(docs#55)
         excluded_ids=conditions.exclusion_ids(request.excludedContentIds, request.watchedContentIds, effective),
         preferences=request.preferences,
+        click_preference=request.clickPreference,  # 검색 함수 v3만 쓴다(이슈 #96). v2는 받기만 한다
         genre_explicit=genre_explicit,
         era_explicit=era_explicit,
         trace=request.requestId,

@@ -15,7 +15,7 @@ from typing import Literal, Protocol
 
 from pydantic import Field, field_validator, model_validator
 
-from app.schemas import Nonblank, Preferences, StrictModel, canonical_ids
+from app.schemas import ClickPreference, Nonblank, Preferences, StrictModel, canonical_ids
 
 CONTENT_KEY = re.compile(r"^(movie|tv):[0-9]+$")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -108,6 +108,9 @@ class SearchSpec(StrictModel):
     # 거짓이면 두 조건이 남은 요청은 지금처럼 검색하지 않는다. 넘길 때는 섞는 비율도 함께 정한다.
     send_titles: bool = False
     reference_weight: float | None = None
+    # 회원의 클릭 취향 요약(공통 스키마 2절). 검색 함수 v3 입력에만 쓴다(이슈 #96). v2는 받기만 하고 쓰지 않는다.
+    # 회원의 행동 기록이라 repr·로그·추적에 나가지 않게 숨긴다
+    click_preference: ClickPreference | None = Field(default=None, repr=False)
 
 
 class CandidateSet(StrictModel):

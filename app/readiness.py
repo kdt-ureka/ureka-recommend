@@ -28,10 +28,10 @@ from fastapi import FastAPI
 
 from app.candidates import SearchSpec
 from app.config import Settings
-from app.database import search_v2
+from app.database import search_v2, search_v3
 from app.errors import SearchError
 from app.mapping import load_rules
-from app.search_v2 import FILTER_FIELDS, build_search_spec, parse_result, validate_body
+from app.search_v2 import FILTER_FIELDS, build_search_spec, contract_for, parse_result, validate_body
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +85,10 @@ SEEN_CAPABILITIES: set[str] = set()
 
 
 async def probe(settings: Settings, rules: dict | None = None) -> str:
-    """v2 검색 함수를 최소 한도로 한 번 호출해 지원 여부를 확인한다. OK·TRANSIENT·FATAL 중 하나를 돌려준다.
+    """설정이 고른 검색 함수(v2·v3)를 최소 한도로 한 번 호출해 지원 여부를 확인한다. OK·TRANSIENT·FATAL 중 하나.
+
+    실제 추천과 같은 함수·버전·정책·응답 검사를 쓴다(이슈 #96). 함수 없음·권한 없음·정책 불일치(꺼진 정책,
+    다른 식의 정책, 빈 기준 비율 표의 POLICY_VERSION_UNAVAILABLE)는 FATAL이다. 다른 함수로 자동 전환하지 않는다.
 
     rules는 실제 검색이 쓰는 매핑 스냅샷이다(monitor가 넘긴다). 없으면 파일을 읽는다. 실패 사유는 코드만 기록한다.
     성공하면 함수가 알려 준 지원 조건 이름을 SEEN_CAPABILITIES에 채운다."""
@@ -93,14 +96,17 @@ async def probe(settings: Settings, rules: dict | None = None) -> str:
         if not config_valid(settings, rules):
             logger.warning("Search readiness probe skipped: CONFIG_INVALID")
             return FATAL
+        contract = contract_for(settings)
         body = build_search_spec(
             SearchSpec(query="probe", filters={}, conditions={}, excluded_ids=[]),
             rules if rules is not None else load_rules(settings),
+            contract,
         )
         body["relevance_limit"], body["famous_limit"] = 1, 0
-        validate_body(body)
+        validate_body(body, contract)
         deadline = datetime.now(UTC) + timedelta(seconds=PROBE_TIMEOUT_SECONDS)
-        raw = await search_v2(settings, [1.0] + [0.0] * 1023, body, deadline)
+        function = search_v2 if contract.version == 2 else search_v3
+        raw = await function(settings, [1.0] + [0.0] * 1023, body, deadline)
         parse_result(raw, body)  # 버전·정책·프로필·매핑 버전과 결과 형식. 필터 없는 정상 0건도 유효하다
         if not REQUIRED_CAPABILITIES <= set(raw["metadata"]["capabilities"]["filters"]):
             logger.warning("Search readiness probe failed: CAPABILITIES_MISSING")

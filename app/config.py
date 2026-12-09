@@ -1,6 +1,7 @@
 import logging
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -50,6 +51,18 @@ class Settings(BaseSettings):
     # 판정). 꺼져 있으면 그 요청은 5.1절 "구현 전 동작"대로다. 첫 요청은 이 스위치와 상관없이 지금 해석이다.
     # 켜면 후속 요청의 해석 입력 토큰이 늘어난다(평가에서 약 2.7배). 되돌릴 때는 이 스위치만 끈다.
     followup_marks_enabled: bool = False
+    # 부를 검색 함수(이슈 #96, v3 정의서 7절). v2는 rag.search_contents_v2와 정책 rag-rerank-v2, v3은
+    # rag.search_contents_v3과 아래 정책이다. 실제 추천과 준비 점검이 같은 함수를 쓴다. 기본은 v2라 병합해도 동작이
+    # 같다. 켜는 순서: 그 환경 DB에 v3 함수·정책·기준 비율과 실행 권한 → 이 값을 v3로 바꿔 재시작 → 준비 점검 통과
+    # 확인 → chat의 클릭 요약 전송. 되돌릴 때는 chat 전송을 먼저 끄고 이 값을 v2로 바꾼다(v2는 클릭 요약을 받기만 한다).
+    # 준비 점검이 실패해도 v2로 자동 전환하지 않는다
+    search_function: Literal["v2", "v3"] = "v2"
+    # v3 검색에 보낼 정책 이름(v3 정의서 1·4.4절). 정책 이름은 고정하지 않는다(#154 시험에서 바꿔 쓴다). 여기서는 계약의
+    # 형식(공백만은 안 됨, 100자 이하, V28과 같음)만 보고 값은 바꾸지 않는다(DB가 이름을 그대로 대조한다). 양끝 공백은
+    # 거절한다: 응답의 정책 이름(Nonblank)이 양끝 공백을 지워 기본 정책과 같은 이름으로 기록될 수 있다(F-96-001). 정책이
+    # 있는지·활성인지·v3 식인지는 준비 점검이 확인한다. 기본 정책이 아니면 점수 합 검사만 건너뛴다(L-253)
+    # v2를 고른 환경은 이 값을 쓰지 않으므로 검사하지 않는다(v3에서 v2로 되돌릴 때 이 값 때문에 시작이 막히지 않게)
+    search_policy_v3: str = "rag-rerank-v3"
     # 질문에서 뺀 나라·원어를 해석의 제외 칸(countriesNone·languagesNone)에 담는다(이슈 #90, 공통 스키마 3절).
     # 켜면 첫 요청은 interp-v3.3, 후속 요청은 FOLLOWUP_MARKS_ENABLED가 켜져 있을 때 interp-change-v1.1을 쓴다.
     # 그 스위치가 꺼져 있으면 후속 요청은 interp-v3.2.1 그대로다(안전장치). FOLLOWUP_MARKS_ENABLED가 켜진 환경에서
@@ -85,6 +98,17 @@ class Settings(BaseSettings):
     legacy_internal_token: SecretStr = Field(
         default=SecretStr(""), validation_alias="INTERNAL_TOKEN", exclude=True, repr=False
     )
+
+    @model_validator(mode="after")
+    def v3_policy_name(self) -> "Settings":
+        if self.search_function != "v3":
+            return self
+        value = self.search_policy_v3
+        if not value.strip() or len(value) > 100:
+            raise ValueError("SEARCH_POLICY_V3 must be 1-100 characters and not blank")
+        if value != value.strip():
+            raise ValueError("SEARCH_POLICY_V3 must not start or end with whitespace")
+        return self
 
     @model_validator(mode="after")
     def use_legacy_internal_token(self) -> "Settings":

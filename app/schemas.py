@@ -59,7 +59,7 @@ class Preferences(StrictModel):
     ottProviderIds: list[str] = Field(max_length=100)
     eraIds: list[str] = Field(max_length=100)
     # 선호 국가(ureka-docs#159). 생략은 []와 같다. 형식만 보고, 선택지에 있는지는 chat이 카탈로그로 검사한다.
-    # 검색 함수 v3 전에는 받기만 하고 쓰지 않는다(이슈 #94)
+    # 검색 함수 v3을 부를 때만 preference.country_codes로 넘긴다(이슈 #96). v2는 받기만 한다
     countryCodes: list[CountryCode] = Field(default_factory=list, max_length=100)
 
     @field_validator("genreIds", "ottProviderIds", "eraIds")
@@ -201,7 +201,7 @@ class Click(StrictModel):
 class ClickPreference(StrictModel):
     """chat이 content(INT-CONTENT-005)에서 받아 그대로 넘기는 클릭 취향 요약(공통 스키마 2절, 이슈 #91).
 
-    받고 형식만 검사한다. 검색 함수 v3이 서버에 반영되기 전에는 추천에 쓰지 않는다. 회원의 행동 기록이라
+    받고 형식만 검사한다. 검색 함수 v3을 부를 때만 그 입력에 넣고(이슈 #96) v2에서는 쓰지 않는다. 회원의 행동 기록이라
     저장하거나 로그·추적에 남기지 않는다(ureka-docs 클릭 취향 계약 "chat의 전달").
     """
 
