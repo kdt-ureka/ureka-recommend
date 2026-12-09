@@ -67,6 +67,11 @@ FILTER_FIELDS = {
     "episodesMax": "episodes_max",
     "people": "people",
 }
+# v3에만 있는 제외 조건(v3 정의서 3.3·3.4절, 이슈 #90). v2 함수는 모른다(UNSUPPORTED_FILTER). 준비 점검의 필수 이름
+# (readiness.REQUIRED_CAPABILITIES는 FILTER_FIELDS로 만든다)에 넣지 않으려고 따로 둔다. 그 환경의 함수가 이름을
+# 알린 칸만 retrieval이 넘기고(`exclusions_sendable`), 아니면 해석에만 남는다(공통 스키마 3절의 알려진 한계)
+EXCLUSION_FIELDS = {"countriesNone": "countries_none", "languagesNone": "languages_none"}
+EXCLUSION_FILTERS = tuple(EXCLUSION_FIELDS.values())
 # v2가 받지 않는 조건. 값이 남아 있으면 검색하지 않는다(조건을 임의로 빼지 않는다).
 # 정상 경로에서는 해석 단계가 먼저 거른다.
 UNSUPPORTED_FIELDS = ("referenceTitles", "excludeTitles", "scopeNote")
@@ -96,13 +101,16 @@ RANGE_PAIRS = (
     ("episodes_min", "episodes_max"),
 )
 GENRE_FILTERS = ("genres_any", "genres_all", "genres_none")
-LIST_FILTERS = (*GENRE_FILTERS, "countries", "languages", "people")  # 빈 배열이면 조건이 없는 것으로 보고 생략한다
+# 빈 배열이면 조건이 없는 것으로 보고 생략한다
+LIST_FILTERS = (*GENRE_FILTERS, "countries", "languages", "people", *EXCLUSION_FILTERS)
 MEDIA_VALUES = ("movie", "tv", "series", "variety")
 UUID_FORMAT = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 DATE_FORMAT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 COUNTRY_FORMAT = re.compile(r"[A-Z]{2}")
 LANGUAGE_FORMAT = re.compile(r"[a-z]{2}")
-SNAKE_FILTERS = frozenset(FILTER_FIELDS.values())
+# (제외 조건, 짝인 포함 조건, 코드 형식). 같은 코드가 양쪽에 있으면 함수가 거절한다(v3 정의서 3.3절)
+EXCLUSION_PAIRS = (("countries_none", "countries", COUNTRY_FORMAT), ("languages_none", "languages", LANGUAGE_FORMAT))
+SNAKE_FILTERS = frozenset(FILTER_FIELDS.values()) | frozenset(EXCLUSION_FILTERS)
 TV_MEDIA = ("tv", "series", "variety")
 RATING_RANK = {"ALL": 0, "12": 1, "15": 2, "19": 3}
 ROW_KEYS = frozenset(
@@ -195,7 +203,7 @@ def build_filters(spec: SearchSpec) -> dict:
         value = source.get(name)
         if value is not None and value != []:
             raise violation("UNSUPPORTED_CONDITION_PRESENT")
-    unknown = set(source) - set(FILTER_FIELDS) - set(UNSUPPORTED_FIELDS)
+    unknown = set(source) - set(FILTER_FIELDS) - set(EXCLUSION_FIELDS) - set(UNSUPPORTED_FIELDS)
     if unknown:
         raise violation("UNKNOWN_FILTER_KEY")
 
@@ -217,7 +225,7 @@ def build_filters(spec: SearchSpec) -> dict:
         raise violation("TV_RUNTIME_PRESENT")
 
     filters: dict = {}
-    for camel, snake in FILTER_FIELDS.items():
+    for camel, snake in {**FILTER_FIELDS, **EXCLUSION_FIELDS}.items():
         if camel not in source:
             continue
         value = source[camel]
@@ -407,6 +415,15 @@ def validate_body(body: dict, contract: Contract = V2) -> None:
         raise violation("LANGUAGE_FILTER")
     if "people" in f and not valid_strings(f["people"], 100, max_length=100):
         raise violation("PEOPLE_FILTER")
+    if contract.version != 3 and any(key in f for key in EXCLUSION_FILTERS):
+        raise violation("EXCLUSION_ON_V2")  # v2 함수는 제외 조건을 모른다. 넘길지는 retrieval이 정한다
+    for excluded, included, form in EXCLUSION_PAIRS:
+        if excluded not in f:
+            continue
+        if not valid_strings(f[excluded], 100, form):
+            raise violation("EXCLUSION_FILTER")
+        if set(f[excluded]) & set(f.get(included) or []):
+            raise violation("EXCLUSION_OVERLAP")  # 함수가 거절하는 해석이다. 부르기 전에 끝낸다(3.3절)
 
     groups = body["filter_groups"]
     if not isinstance(groups, list) or len(groups) > 20:
@@ -739,8 +756,8 @@ def check_evidence(key: str, value: object, row: dict, body: dict) -> bool:
         return int_list(value) and bool(value) and set(value) <= set(f[key])
     if key == "genres_all":
         return int_list(value) and sorted(value) == sorted(f[key])
-    if key == "genres_none":
-        return value == []
+    if key in ("genres_none", *EXCLUSION_FILTERS):
+        return value == []  # 빼는 조건을 통과한 작품은 일치한 값이 없다(v3 정의서 3.3·3.4절)
     if key in ("runtime_min", "runtime_max"):
         return is_int(value) and value == row["runtime_minutes"] and _bound(key, value, f[key])
     if key in ("seasons_min", "seasons_max"):

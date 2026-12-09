@@ -375,8 +375,8 @@ def evidence_for(body: dict, row: dict) -> dict:
             ev[key] = row["tv_kind"] if f[key] in ("series", "variety") else row["media_type"]
         elif key in ("genres_any", "genres_all"):
             ev[key] = [f[key][0]]
-        elif key == "genres_none":
-            ev[key] = []
+        elif key in ("genres_none", "countries_none", "languages_none"):
+            ev[key] = []  # 빼는 조건을 통과한 작품은 일치한 값이 없다
         elif key.startswith("runtime"):
             ev[key] = row["runtime_minutes"]
         elif key.startswith("seasons"):
