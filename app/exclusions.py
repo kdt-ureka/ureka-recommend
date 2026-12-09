@@ -89,22 +89,3 @@ def resolve(filters: dict, previous_filters: dict, *, model_sees_exclusions: boo
             else:
                 out.pop(name, None)
     return out
-
-
-def apply_marks(filters: dict, added: dict, released: dict) -> dict:
-    """변경 표시 경로의 제외 칸 표시를 적용한다. 해제가 먼저, 그다음 더하기(`revise.apply`와 같은 순서).
-
-    `released`의 값이 None이면 그 칸 전체를 푼다.
-    """
-    out = dict(filters)
-    for name in FIELDS:
-        value = list(out.get(name) or [])
-        if name in released:
-            gone = released[name]
-            value = [] if gone is None else [code for code in value if code not in gone]
-        value = list(dict.fromkeys([*value, *added.get(name, [])]))
-        if value:
-            out[name] = value
-        else:
-            out.pop(name, None)
-    return out

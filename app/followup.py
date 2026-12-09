@@ -72,6 +72,8 @@ def prompt_version(request: RagRequest, with_exclusions: bool = False) -> str:
 # 값은 항상 문자열 배열이다(단일 값은 원소 하나). Gemini 응답 스키마가 공용체 값을 받지 못해서다.
 # 정수·불리언은 revise.parse_wire가 필드 종류에 따라 바꾼다.
 _STRINGS = {"type": "ARRAY", "items": {"type": "STRING"}}
+# 스위치가 꺼진 응답 형식의 필드 이름(제외 칸 두 이름은 `EXCLUSION_RESPONSE_SCHEMA`에서만 더한다)
+_FIELDS = [name for name in revise.ALL_FIELDS if name not in revise.EXCLUSION_FIELDS]
 RESPONSE_SCHEMA = {
     "type": "OBJECT",
     "properties": {
@@ -82,7 +84,7 @@ RESPONSE_SCHEMA = {
             "items": {
                 "type": "OBJECT",
                 "properties": {
-                    "field": {"type": "STRING", "enum": list(revise.ALL_FIELDS)},
+                    "field": {"type": "STRING", "enum": list(_FIELDS)},
                     "op": {"type": "STRING", "enum": list(revise.OPS)},
                     "value": _STRINGS,
                 },
@@ -96,7 +98,7 @@ RESPONSE_SCHEMA = {
                 "properties": {
                     "field": {
                         "type": "STRING",
-                        "enum": [*revise.ALL_FIELDS, *revise.RELEASE_ONLY_FIELDS, *WIRE_GROUPS, revise.WIRE_REF],
+                        "enum": [*_FIELDS, *revise.RELEASE_ONLY_FIELDS, *WIRE_GROUPS, revise.WIRE_REF],
                     },
                     "value": _STRINGS,
                     "quote": {"type": "STRING"},
@@ -126,6 +128,8 @@ CAMEL_TO_SNAKE = {
     "ratingMax": "rating_max",
     "countries": "country",
     "languages": "lang",
+    "countriesNone": "countries_none",
+    "languagesNone": "lang_none",
     "people": "people",
     "referenceTitles": "reference_titles",
     "excludeTitles": "exclude_titles",
@@ -301,8 +305,12 @@ def selected_names(request: RagRequest, labels: dict) -> list[str]:
 
 
 def previous_flat(previous: Interpretation) -> dict:
-    """이전 해석을 표시 필드 이름의 평탄 조건(장르는 이름)으로. `<이전 조건>` 입력과 같은 변환을 쓴다."""
-    state = json.loads(previous_text(previous))
+    """이전 해석을 표시 필드 이름의 평탄 조건(장르는 이름)으로. `<이전 조건>` 입력과 같은 변환을 쓴다.
+
+    제외 칸은 값이 있으면 넣는다(스위치와 무관). 스위치가 꺼져 있으면 제외 칸 표시가 형식 오류라 손대지 않고, 이전
+    값은 표시하지 않은 필드로 이어받는다(`carry_filters`).
+    """
+    state = json.loads(previous_text(previous, with_exclusions=True))
     flat = dict(state["filters"])
     for key in ("reference_titles", "exclude_titles", "people"):
         flat[key] = state.get(key, [])
@@ -516,7 +524,10 @@ def own_words(marks: revise.Marks, query: str) -> revise.Marks:
         if len(quote) < QUOTE_MIN:
             return False
         values = release.value if isinstance(release.value, list) else [release.value]
-        names = {_letters(value) for value in values if isinstance(value, str)}
+        # 제외 칸은 값 이름 예외를 쓰지 않는다: 값이 코드라 메모 속 `‘JP’`를 근거로 낸 해제가 이 예외로 통과한다.
+        # 따옴표 안 나라 이름·코드만 근거로 적은 해제는 버려져 제외가 남는다(더 빠지는 쪽, L-260)
+        own_name = release.field not in revise.EXCLUSION_FIELDS
+        names = {_letters(value) for value in values if isinstance(value, str)} if own_name else set()
         # 어느 한 읽기에서라도 인용 안에만 있으면 옮겨 온 글로 본다(읽기가 갈리면 풀지 않는 쪽)
         return any(
             not any(quote in part for part in rest) and any(quote in span and span not in names for span in spans)
@@ -531,70 +542,15 @@ def own_words(marks: revise.Marks, query: str) -> revise.Marks:
     return checked
 
 
-def split_exclusions(raw: object, query: str) -> tuple[object, dict, dict, bool]:
-    """(제외 칸 표시를 뺀 응답, 더한 코드, 푼 코드, 근거 없어 버린 해제가 있는가).
-
-    제외 칸 표시는 `revise`를 거치지 않고 코드가 따로 적용한다.
-
-    - set은 add·replace 모두 더하기다(값은 `exclusions.codes`로 정리). replace도 이전 제외를 지우지 않는다: 이전 제외는
-      근거 구절을 통과한 release로만 풀린다(L-262). replace는 근거 구절이 없어 "일본은 빼고 미국도 빼줘"에서 모델이
-      `replace [US]`만 내면 사용자가 풀지 않은 일본 제외가 사라졌다(Codex 재검토 F-97-006).
-    - release는 근거 구절이 사용자 문장에 있을 때만 적용한다(`quoted`와 같은 대조). 값이 빈 배열이면 그 칸 전체를 푼다.
-      근거가 없어 버린 해제가 있었는지 넷째 값으로 돌려준다. 직전 변경이 적용되지 않은 요청에서는 다른 칸의 근거 없는
-      해제와 같이 변경 전체를 보류한다(`interpreted`의 `partial`, 공통 스키마 5.1절). 다른 후속 요청은 그 해제만 버린다.
-    - 형식이 어긋나면 502(`revise.parse_wire`와 같다). 응답 전체의 형식 검사는 `parse_wire`가 이어서 한다.
-    - 해제 표시가 제외 칸뿐이었으면 세부 의도 release를 change로 읽는다(남은 해제가 없어 표시 오류로 보류되지 않게).
-    """
-    if not isinstance(raw, dict) or not isinstance(raw.get("set"), list) or not isinstance(raw.get("release"), list):
-        return raw, {}, {}, False  # parse_wire가 형식 오류로 끝낸다
-
-    def strings(value: object) -> bool:
-        return isinstance(value, list) and all(isinstance(item, str) for item in value)
-
-    def bad() -> SearchError:
-        return SearchError(502, "AI_UPSTREAM_ERROR")
-
-    added: dict[str, list[str]] = {}
-    released: dict[str, list[str] | None] = {}
-    dropped = False
-    sets, releases = [], []
-    sentence = _letters(query)
-    for item in raw["set"]:
-        if not isinstance(item, dict) or item.get("field") not in exclusions.WIRE:
-            sets.append(item)
-            continue
-        if set(item) != {"field", "op", "value"} or item["op"] not in revise.OPS or not strings(item["value"]):
-            raise bad()
-        name = exclusions.WIRE[item["field"]]
-        values = exclusions.codes(item["value"], upper=name == "countriesNone")
-        added[name] = list(dict.fromkeys([*added.get(name, []), *values]))
-    for item in raw["release"]:
-        if not isinstance(item, dict) or item.get("field") not in exclusions.WIRE:
-            releases.append(item)
-            continue
-        if set(item) != {"field", "value", "quote"} or not isinstance(item["quote"], str) or not strings(item["value"]):
-            raise bad()
-        quote = _letters(item["quote"])
-        if len(quote) < QUOTE_MIN or quote not in sentence:
-            dropped = True
-            continue  # 근거 구절이 문장에 없는 해제는 버린다. 이전 값이 남는다
-        name = exclusions.WIRE[item["field"]]
-        if not item["value"]:
-            released[name] = None
-        elif released.get(name, []) is not None:
-            values = exclusions.codes(item["value"], upper=name == "countriesNone")
-            released[name] = list(dict.fromkeys([*(released.get(name) or []), *values]))
-    if len(sets) == len(raw["set"]) and len(releases) == len(raw["release"]):
-        return raw, added, released, dropped
-    out = {**raw, "set": sets, "release": releases}
-    if out.get("detail_intent") == "release" and not releases and len(releases) != len(raw["release"]):
-        out["detail_intent"] = "change"
-    return out, added, released, dropped
-
-
 def record_exclusions(changes: dict, before: dict, after: dict) -> None:
-    """제외 칸이 실제로 바뀐 것을 변경 기록에 남긴다(평가·추적용, 응답에는 싣지 않는다). 표시 필드 이름으로 적는다."""
+    """제외 칸의 변경 기록을 최종 필터와의 차이로 맞춘다(평가·추적용, 응답에는 싣지 않는다). 표시 필드 이름으로 적는다.
+
+    판정은 `revise`가 했다. 기록만 겹침 정리·광둥어 보완(`exclusions.resolve`)까지 끝난 결과로 다시 적는다:
+    중국어를 빼면 더해지는 광둥어(cn)도 기록에 남는다(옛 기록과 같다).
+    """
     for wire, name in exclusions.WIRE.items():
+        for part in ("added", "released"):
+            changes.get(part, {}).pop(wire, None)
         old, new = before.get(name) or [], after.get(name) or []
         more = [code for code in new if code not in old]
         gone = [code for code in old if code not in new]
@@ -602,6 +558,50 @@ def record_exclusions(changes: dict, before: dict, after: dict) -> None:
             changes.setdefault("added", {})[wire] = more
         if gone:
             changes.setdefault("released", {})[wire] = gone
+    for part in ("added", "released"):
+        if part in changes and not changes[part]:
+            changes.pop(part)
+
+
+def ignore_absent_exclusions(marks: revise.Marks, previous: dict, *, dropped: bool = False) -> revise.Marks:
+    """직전 변경이 적용되지 않은 요청에서, 이전 제외에 없는 코드의 제외 칸 해제를 표시에서 뺀다(L-265).
+
+    다른 칸은 같은 경우를 대상 불명으로 보류한다(`revise.apply`의 F 문맥). 제외 칸은 무시한다: 실제 모델이 포함 나라의
+    해제를 제외 칸에 잘못 적는 일이 있다("독일 작품 말고 튀르키예 작품으로 바꿔줘"에서 `country replace [TR]`와
+    `countries_none` 해제 [DE], 평가 x90-f88 U4-012 3회 모두). 보류하면 맞던 변경이 안내로 끝난다.
+    세부 의도를 정하기(`settle`) 전에 빼므로, 무시한 해제는 다른 변경의 근거가 되지 않는다(짧은 동의·same_again에
+    붙은 시간 변경은 다른 칸처럼 보류된다). 일부 코드만 있으면 있는 코드만 남긴다. 무시한 해제만 있던 release는
+    변경 없는 요청이다(검색 문장이 있으면 change, 없으면 same_again). `dropped`(근거가 없거나 인용문 안이라 앞에서 버린
+    해제가 있다)면 이름을 바꾸지 않는다: 남은 변경이 없는 release로 다른 칸처럼 보류된다(F-90-001).
+    """
+    kept: list[revise.Release] = []
+    ignored = False
+    for release in marks.releases:
+        if release.field not in revise.EXCLUSION_FIELDS:
+            kept.append(release)
+            continue
+        current = previous.get(release.field) or []
+        if release.value is None:
+            present = bool(current)
+            value = None
+        else:
+            values = release.value if isinstance(release.value, list) else [release.value]
+            value = [code for code in values if code in current]
+            present = bool(value)
+        if not present:
+            ignored = True
+        elif release.value is not None and value != release.value:
+            kept.append(revise.Release(release.field, value, release.quote))  # 있는 코드만 남긴다
+            ignored = True
+        else:
+            kept.append(release)
+    if not ignored:
+        return marks
+    out = copy.copy(marks)
+    out.releases = kept
+    if out.detail_intent == "release" and not kept and not out.sets and not dropped:
+        out.detail_intent = "change" if out.semantic_query else "same_again"
+    return out
 
 
 def settle(marks: revise.Marks) -> revise.Marks:
@@ -634,7 +634,10 @@ def _raw_from_flat(flat: dict, intent: str, semantic: str, question: str) -> dic
     """평탄 조건을 `interpret.clean`이 받는 형식으로(값의 정리·허용 목록 검사는 `clean`이 한다)."""
     filters = {
         "media": flat.get("media") or "",
-        **{name: list(flat.get(name) or []) for name in ("genres_any", "genres_all", "genres_none", "country", "lang")},
+        **{
+            name: list(flat.get(name) or [])
+            for name in ("genres_any", "genres_all", "genres_none", "country", "lang", *revise.EXCLUSION_FIELDS)
+        },
         **{name: flat.get(name) for name in base.INT_FIELDS},
         "kids_safe": flat.get("kids_safe") is True,
         "rating_max": flat.get("rating_max"),
@@ -1055,6 +1058,14 @@ def _semantic(
     return semantic
 
 
+def _names_exclusions(raw: object) -> bool:
+    """모델 응답의 set·release에 제외 칸 이름이 있는가(스위치가 꺼진 요청에서는 형식 오류)."""
+    if not isinstance(raw, dict):
+        return False
+    items = [item for part in ("set", "release") if isinstance(raw.get(part), list) for item in raw[part]]
+    return any(isinstance(item, dict) and item.get("field") in revise.EXCLUSION_FIELDS for item in items)
+
+
 def interpreted(
     request: RagRequest,
     raw: dict,
@@ -1066,14 +1077,12 @@ def interpreted(
 ) -> base.Interpreted:
     previous = request.previousInterpretation
     assert previous is not None
-    added_out: dict = {}
-    released_out: dict = {}
-    dropped_out = False  # 근거 구절이 문장에 없어 버린 제외 칸 해제가 있다
-    if with_exclusions:
-        # 제외 칸 표시는 따로 떼어 아래에서 적용한다. 스위치가 꺼져 있으면 두 이름은 형식 오류다(응답 형식에 없다)
-        raw, added_out, released_out, dropped_out = split_exclusions(raw, request.query or "")
-    # 형식 오류는 여기서 먼저 502. 근거 없는 해제를 버린 뒤 세부 의도 이름을 남은 표시에 맞춘다
+    if not with_exclusions and _names_exclusions(raw):
+        raise SearchError(502, "AI_UPSTREAM_ERROR")  # 스위치가 꺼져 있으면 제외 칸 이름은 응답 형식에 없다
+    # 형식 오류는 여기서 먼저 502. 근거 없는 해제를 버린 뒤 세부 의도 이름을 남은 표시에 맞춘다.
+    # 제외 칸(이슈 #90)도 다른 칸과 같은 표시로 파싱·검사·적용한다(L-267)
     parsed = revise.parse_wire(raw)
+    first = parsed
     if request.previousChangeNotApplied:
         # 직전 변경이 적용되지 않은 요청: 옮겨 온 인용문 안에만 근거가 있는 해제는 사용자의 요청이 아니다.
         # 그 해제만 버리고 나머지를 적용한다(근거 구절이 문장에 아예 없는 해제와 달리 변경 전체를 보류하지 않는다).
@@ -1081,7 +1090,10 @@ def interpreted(
         parsed = own_words(parsed, request.query or "")
     checked = quoted(parsed, request.query)
     # 근거 구절이 문장에 없어 버린 해제가 있다(제외 칸 해제 포함, 리뷰 F-97-001)
-    unquoted = len(checked.releases) != len(parsed.releases) or dropped_out
+    unquoted = len(checked.releases) != len(parsed.releases)
+    if request.previousChangeNotApplied:
+        dropped = len(checked.releases) != len(first.releases)  # 근거가 없거나 인용문 안이라 버린 해제가 있다
+        checked = ignore_absent_exclusions(checked, previous_flat(previous), dropped=dropped)
     marks, revised = apply_marks(request, settle(checked), labels)
     held = bool(revised.mark_errors)  # 표시 오류: 이번 변경 전체를 보류한다(조건·출처·검색 문장·명시 판정 모두)
     # 조건을 바꾸지 않는 요청(같은 조건 다시·동의, 같은 값을 다시 말한 것 포함): 이전 필터와 문장을 그대로 둔다.
@@ -1132,11 +1144,8 @@ def interpreted(
     else:
         filters = kept if unchanged else carry_filters(kept, cleaned, revised, marks)
     before_filters = previous.filters.model_dump(exclude_unset=True)
-    if not held:
-        # 제외 칸: 이전 값은 위에서 이어받았다(표시하지 않은 필드). 새로 시작이면 이전 값은 버려졌다
-        filters = exclusions.apply_marks(filters, added_out, released_out)
     # 겹침 정리와 빈 칸 생략(5.1절 처리 순서 ②). 새로 시작한 요청은 이전 조건이 없는 것으로 본다.
-    # 제외 칸을 보는 프롬프트면 이전 제외는 모델의 해제 표시로만 풀린다(위 apply_marks). 남은 겹침은 제외가 이긴다
+    # 제외 칸을 보는 프롬프트면 이전 제외는 모델의 해제 표시로만 풀린다(`revise`). 남은 겹침은 제외가 이긴다
     filters = exclusions.resolve(filters, {} if restart else before_filters, model_sees_exclusions=with_exclusions)
     confirmed = final_genre_numbers(request, rules)
     filters, effective, sources, ignored = combine(
