@@ -898,7 +898,11 @@ def _keep_supported(request: RagRequest, before: dict, effective: dict, held: di
     장르·인물 이름 해제와 미지원 조건 종류는 hold_unsupported·restore_dropped가 앞에서 처리했다.
     """
     # 이번 질문이 제외 칸에 새로 넣은 코드는 포함 목록에 다시 합치지 않는다(공통 스키마 5.1절, docs #160).
-    # 제외 칸 자체도 지원 조건이라 이전 값을 원소 단위로 보존한다
+    # 제외 칸 자체도 지원 조건이라 이전 값을 원소 단위로 보존한다.
+    # 지금은 실행되지 않는 방어 코드다(리뷰 F-97-003): 이 함수는 이전 해석이 있는 요청에서만 돌고, 그런 요청은
+    # 제외 칸이 있는 프롬프트를 쓰지 않는다(`uses_exclusion_prompt`). 그래서 모델 출력에 이번 질문의 제외 칸이 없고,
+    # 이전 제외 칸은 `_interpreted`의 `exclusions.carry`가 붙인다.
+    # 이 경로에도 제외 칸 프롬프트를 쓰게 되면 그때 동작한다
     said_out = {
         included: {code for code in held.get(excluded, []) if code not in (before.get(excluded) or [])}
         for included, excluded in exclusions.PAIRS

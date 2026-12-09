@@ -1318,7 +1318,7 @@ def test_the_module_reads_the_user_sentence_only_to_build_the_model_input():
     uses = [line for line in source.splitlines() if "request.query" in line]
     assert uses == [
         '    lines = [f"<사용자 요청>{request.query}</사용자 요청>"]',
-        '        raw, added_out, released_out = split_exclusions(raw, request.query or "")',
+        '        raw, added_out, released_out, dropped_out = split_exclusions(raw, request.query or "")',
         '        parsed = own_words(parsed, request.query or "")',
         "    checked = quoted(parsed, request.query)",
     ]

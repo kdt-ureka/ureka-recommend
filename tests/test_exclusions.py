@@ -387,3 +387,47 @@ def test_follow_up_without_marks_keeps_the_current_prompt_and_carries_exclusions
     # 이 경로의 refine은 코드가 이전 제외 칸을 이어받는다
     state = read_a(request, out("refine", country=["KR"]), with_exclusions=False)
     assert state["filters"]["countriesNone"] == ["JP"]
+
+
+# 리뷰 F-97-001: 근거 없는 제외 칸 해제는 다른 칸의 근거 없는 해제와 같게 다룬다 ------------------------------------
+
+
+def unquoted_exclusion_release(**changes):
+    request = req("100분 이하로 해줘", prev=previous(countriesNone=["JP"]), **changes)
+    raw = wire(
+        detail_intent="change",
+        set=[put("runtime_max", "100")],
+        release=[{**drop("countries_none", "JP"), "quote": "일본도 괜찮아"}],  # 문장에 없는 근거
+    )
+    return read_b(request, raw)
+
+
+def test_unquoted_exclusion_release_after_change_not_applied_holds_the_whole_change():
+    # 직전 변경이 적용되지 않은 요청: 일부만 적용하면 무엇이 적용됐는지 알 수 없어 대상 불명 안내로 끝낸다(5.1절).
+    # 같은 상황의 근거 없는 country 해제와 결과가 같아야 한다
+    result = unquoted_exclusion_release(previousChangeNotApplied=True)
+    assert result.change_code == "CONDITION_TARGET_UNSPECIFIED"
+    assert result.changes == {"held": {"all": True}}
+    assert result.interpretation["filters"] == {"countriesNone": ["JP"]}  # 이전 해석 그대로
+    country = read_b(
+        req("100분 이하로 해줘", prev=previous(countries=["JP"]), previousChangeNotApplied=True),
+        wire(
+            detail_intent="change",
+            set=[put("runtime_max", "100")],
+            release=[{**drop("country", "JP"), "quote": "일본도 괜찮아"}],
+        ),
+    )
+    assert (country.change_code, country.changes) == (result.change_code, result.changes)
+
+
+def test_unquoted_exclusion_release_in_an_ordinary_follow_up_drops_only_that_release():
+    result = unquoted_exclusion_release()
+    assert result.change_code is None
+    assert result.interpretation["filters"] == {"countriesNone": ["JP"], "runtimeMax": 100}
+
+
+def test_split_exclusions_reports_dropped_releases():
+    raw = wire(release=[{**drop("countries_none", "JP"), "quote": "없는 말"}])
+    assert followup.split_exclusions(raw, "100분 이하로 해줘")[3] is True
+    raw = wire(release=[{**drop("countries_none", "JP"), "quote": "일본도 괜찮아"}])
+    assert followup.split_exclusions(raw, "일본도 괜찮아")[3] is False

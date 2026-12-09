@@ -531,16 +531,20 @@ def own_words(marks: revise.Marks, query: str) -> revise.Marks:
     return checked
 
 
-def split_exclusions(raw: object, query: str) -> tuple[object, dict, dict]:
-    """(제외 칸 표시를 뺀 응답, 더한 코드, 푼 코드). 제외 칸 표시는 `revise`를 거치지 않고 코드가 따로 적용한다.
+def split_exclusions(raw: object, query: str) -> tuple[object, dict, dict, bool]:
+    """(제외 칸 표시를 뺀 응답, 더한 코드, 푼 코드, 근거 없어 버린 해제가 있는가).
+
+    제외 칸 표시는 `revise`를 거치지 않고 코드가 따로 적용한다.
 
     - set의 add는 더하기, replace는 그 칸을 모두 풀고 더하기다(값은 `exclusions.codes`로 정리).
     - release는 근거 구절이 사용자 문장에 있을 때만 적용한다(`quoted`와 같은 대조). 값이 빈 배열이면 그 칸 전체를 푼다.
+      근거가 없어 버린 해제가 있었는지 넷째 값으로 돌려준다. 직전 변경이 적용되지 않은 요청에서는 다른 칸의 근거 없는
+      해제와 같이 변경 전체를 보류한다(`interpreted`의 `partial`, 공통 스키마 5.1절). 다른 후속 요청은 그 해제만 버린다.
     - 형식이 어긋나면 502(`revise.parse_wire`와 같다). 응답 전체의 형식 검사는 `parse_wire`가 이어서 한다.
     - 해제 표시가 제외 칸뿐이었으면 세부 의도 release를 change로 읽는다(남은 해제가 없어 표시 오류로 보류되지 않게).
     """
     if not isinstance(raw, dict) or not isinstance(raw.get("set"), list) or not isinstance(raw.get("release"), list):
-        return raw, {}, {}  # parse_wire가 형식 오류로 끝낸다
+        return raw, {}, {}, False  # parse_wire가 형식 오류로 끝낸다
 
     def strings(value: object) -> bool:
         return isinstance(value, list) and all(isinstance(item, str) for item in value)
@@ -550,6 +554,7 @@ def split_exclusions(raw: object, query: str) -> tuple[object, dict, dict]:
 
     added: dict[str, list[str]] = {}
     released: dict[str, list[str] | None] = {}
+    dropped = False
     sets, releases = [], []
     sentence = _letters(query)
     for item in raw["set"]:
@@ -572,6 +577,7 @@ def split_exclusions(raw: object, query: str) -> tuple[object, dict, dict]:
             raise bad()
         quote = _letters(item["quote"])
         if len(quote) < QUOTE_MIN or quote not in sentence:
+            dropped = True
             continue  # 근거 구절이 문장에 없는 해제는 버린다. 이전 값이 남는다
         name = exclusions.WIRE[item["field"]]
         if not item["value"]:
@@ -580,11 +586,11 @@ def split_exclusions(raw: object, query: str) -> tuple[object, dict, dict]:
             values = exclusions.codes(item["value"], upper=name == "countriesNone")
             released[name] = list(dict.fromkeys([*(released.get(name) or []), *values]))
     if len(sets) == len(raw["set"]) and len(releases) == len(raw["release"]):
-        return raw, added, released
+        return raw, added, released, dropped
     out = {**raw, "set": sets, "release": releases}
     if out.get("detail_intent") == "release" and not releases and len(releases) != len(raw["release"]):
         out["detail_intent"] = "change"
-    return out, added, released
+    return out, added, released, dropped
 
 
 def record_exclusions(changes: dict, before: dict, after: dict) -> None:
@@ -1063,9 +1069,10 @@ def interpreted(
     assert previous is not None
     added_out: dict = {}
     released_out: dict = {}
+    dropped_out = False  # 근거 구절이 문장에 없어 버린 제외 칸 해제가 있다
     if with_exclusions:
         # 제외 칸 표시는 따로 떼어 아래에서 적용한다. 스위치가 꺼져 있으면 두 이름은 형식 오류다(응답 형식에 없다)
-        raw, added_out, released_out = split_exclusions(raw, request.query or "")
+        raw, added_out, released_out, dropped_out = split_exclusions(raw, request.query or "")
     # 형식 오류는 여기서 먼저 502. 근거 없는 해제를 버린 뒤 세부 의도 이름을 남은 표시에 맞춘다
     parsed = revise.parse_wire(raw)
     if request.previousChangeNotApplied:
@@ -1074,7 +1081,8 @@ def interpreted(
         # 다른 후속 요청의 동작은 그대로다
         parsed = own_words(parsed, request.query or "")
     checked = quoted(parsed, request.query)
-    unquoted = len(checked.releases) != len(parsed.releases)  # 근거 구절이 문장에 없어 버린 해제가 있다
+    # 근거 구절이 문장에 없어 버린 해제가 있다(제외 칸 해제 포함, 리뷰 F-97-001)
+    unquoted = len(checked.releases) != len(parsed.releases) or dropped_out
     marks, revised = apply_marks(request, settle(checked), labels)
     held = bool(revised.mark_errors)  # 표시 오류: 이번 변경 전체를 보류한다(조건·출처·검색 문장·명시 판정 모두)
     # 조건을 바꾸지 않는 요청(같은 조건 다시·동의, 같은 값을 다시 말한 것 포함): 이전 필터와 문장을 그대로 둔다.
