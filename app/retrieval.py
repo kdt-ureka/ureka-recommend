@@ -252,13 +252,7 @@ async def search_and_recommend(
         reference_weight=settings.reference_weight,
         send_exclusions=send_exclusions,
     )
-    candidates = await SearchV2Source(app, settings).fetch(spec, deadline)
-    held = [
-        key for key in exclusions.FIELDS if key in interpreted.interpretation["filters"] and key not in send_exclusions
-    ]
-    if held and candidates.search_record is not None:
-        # 해석에 있지만 이 환경에서 넘기지 못한 제외 칸(알려진 한계가 실제로 생긴 요청). 값은 남기지 않는다
-        candidates = candidates.model_copy(
-            update={"search_record": {**candidates.search_record, "held_exclusions": held}}
-        )
+    candidates = await SearchV2Source(app, settings).fetch(
+        spec, deadline, exclusions_now=lambda: exclusions_sendable(app, settings)
+    )
     return await recommend(app, settings, request, interpreted, candidates, deadline, labels)

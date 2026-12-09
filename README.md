@@ -47,7 +47,7 @@
   - 보내기 전에 상한(국가 100, 클릭 30, `weight` 1~100, 관심 없음 200)과 클릭 작품 중복·두 목록 겹침을 검사해, 맞지 않으면 임베딩·DB 전에 503으로 끝냅니다.
 - **v3 응답 검사**: v2 검사에 더해 `metadata.preference_basis`(누른 작품 수 0~보낸 수, 신뢰도 0~1, 기준 비율 시각 `YYYY-MM-DDTHH:MM:SSZ`)와 취향 값(0~1, 장르·국가가 모두 꺼지면 0)을 봅니다. DB가 알려 온 계약 위반(`INVALID_SEARCH_INPUT`·`UNSUPPORTED_FILTER`)은 v2처럼 503입니다.
 - 클릭 요약의 작품 ID는 검색 입력에만 들어가고 응답·오류·로그·Langfuse 추적·모델 입력에 실리지 않습니다(시험으로 고정). `preference_basis`는 개수·비율이라 내부 검색 기록에 남깁니다.
-- 질문에서 뺀 나라·원어(`countriesNone`·`languagesNone`)는 v3이고 그 환경의 함수가 `capabilities.filters`에 `countries_none`·`languages_none`을 알렸을 때만(`/readyz` 점검이 유효할 때, 칸마다 따로) `filters.countries_none`·`languages_none`으로 넘깁니다(v3 정의서 3.3·3.4절, #90 후속). 넘기지 못한 칸은 해석에만 남고 안내하지 않으며, 검색 기록의 `held_exclusions`에 칸 이름만 남습니다.
+- 질문에서 뺀 나라·원어(`countriesNone`·`languagesNone`)는 v3이고 그 환경의 함수가 `capabilities.filters`에 `countries_none`·`languages_none`을 알렸을 때만(`/readyz` 점검이 유효할 때, 칸마다 따로) `filters.countries_none`·`languages_none`으로 넘깁니다(v3 정의서 3.3·3.4절, #90 후속). 넘기지 못한 칸은 해석에만 남고 안내하지 않습니다. 임베딩하는 동안 점검이 무효가 되면 함수를 부르기 직전에 그 칸을 뺍니다.
 - **환경별 전환 순서**: ① content가 그 환경 DB에 v3 함수·정책·기준 비율을 반영하고 recommend DB 계정에 v3 실행 권한을 줍니다 → ② 같은 이미지에 `SEARCH_FUNCTION=v3`로 재시작하고 `/readyz` 통과와, 클릭 없는 요청이 v2와 같은 장르 항으로 계산되는지 확인합니다 → ③ chat이 클릭 요약 보내기를 켭니다 → ④ dev에서 먼저 확인하고, ureka-docs#154의 "클릭이 없는 사용자의 v2 대 v3 비교" 결과를 검토한 뒤 prod도 같은 순서로 바꿉니다.
 - **되돌리기**: chat 전송 중지 → `SEARCH_FUNCTION=v2`로 재시작 → 필요하면 그 환경 DB에서 v3 삭제. recommend가 먼저 v2로 돌아가도 클릭 요약을 받기만 하고 무시하므로 추천은 실패하지 않습니다.
 

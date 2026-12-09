@@ -6,6 +6,7 @@
 - 통과한 작품의 근거는 늘 빈 배열이다.
 """
 
+import asyncio
 import copy
 
 import pytest
@@ -112,6 +113,23 @@ def test_evidence_that_names_an_excluded_code_is_a_violation(key):
     rejected(lambda: parse_result(raw, built))
 
 
+@pytest.mark.parametrize("slot", ["relevance", "famous"])
+@pytest.mark.parametrize("language", ["zh", "cn"])
+def test_candidate_whose_original_language_was_excluded_is_a_violation(slot, language):
+    # 함수가 조건을 적용했다며 빈 근거를 붙여도, 후보의 원어가 제외 목록에 있으면 모순이다(F-90-V3-001)
+    built = v3_body_with(EXCLUDING)
+    raw = v3_result(built)
+    raw[slot][0]["original_language"] = language
+    rejected(lambda: parse_result(raw, built))
+
+
+def test_candidate_without_an_original_language_passes_the_language_exclusion():
+    built = v3_body_with(EXCLUDING)
+    raw = v3_result(built)
+    raw["relevance"][0]["original_language"] = None  # 원어가 없는 작품은 통과한다(3.4절)
+    assert parse_result(raw, built).relevance
+
+
 def test_function_that_does_not_announce_the_sent_name_is_a_violation():
     built = v3_body_with(EXCLUDING)
     raw = v3_result(built)
@@ -126,6 +144,91 @@ def test_function_that_did_not_apply_the_sent_exclusion_is_a_violation():
     for row in raw["relevance"] + raw["famous"]:
         row["filter_evidence"].pop("countries_none")
     rejected(lambda: parse_result(raw, built))
+
+
+# ------------------------------------------------------------------ 임베딩하는 동안 점검이 바뀔 때 (F-90-V3-002)
+
+
+def v3_source(tmp_path, monkeypatch, during_embedding=None):
+    """v3 공급자. during_embedding은 임베딩 요청을 받는 순간 한 번 불린다(그 사이 점검 상태가 바뀌는 상황)."""
+    import httpx
+
+    from tests.test_search_v2 import source_fixture
+
+    source, calls = source_fixture(tmp_path, monkeypatch)
+    source.settings = source.settings.model_copy(update={"search_function": "v3"})
+
+    def respond(request):
+        calls["embed"] += 1
+        if during_embedding:
+            during_embedding()
+        return httpx.Response(200, json={"embedding": {"values": [1] + [0] * 1023}})
+
+    source.app.state.embedding_transport = httpx.MockTransport(respond)
+
+    async def fake_v3(settings, vector, body, deadline):
+        calls["db"].append((vector, body))
+        return v3_result(body)
+
+    monkeypatch.setattr("app.search_v2.search_v3", fake_v3)
+    return source, calls
+
+
+def fetch_with(source, spec, exclusions_now):
+    from datetime import UTC, datetime, timedelta
+
+    return asyncio.run(source.fetch(spec, datetime.now(UTC) + timedelta(seconds=10), exclusions_now=exclusions_now))
+
+
+def excluding_spec():
+    spec = v3_spec()
+    return spec.model_copy(update={"filters": {**spec.filters, **EXCLUDING}})
+
+
+def test_exclusion_that_lost_support_during_embedding_is_not_sent(tmp_path, monkeypatch):
+    allowed = {"now": frozenset({"countriesNone", "languagesNone"})}
+    source, calls = v3_source(tmp_path, monkeypatch, lambda: allowed.update(now=frozenset({"countriesNone"})))
+    result = fetch_with(source, excluding_spec(), lambda: allowed["now"])
+    ((_, sent),) = calls["db"]
+    assert sent["filters"]["countries_none"] == ["JP"] and "languages_none" not in sent["filters"]
+    assert calls["embed"] == 1 and result.relevance  # 다시 임베딩하지 않고 검색한다
+
+
+def test_probe_that_became_invalid_during_embedding_sends_no_exclusion(tmp_path, monkeypatch):
+    allowed = {"now": frozenset({"countriesNone", "languagesNone"})}
+    source, calls = v3_source(tmp_path, monkeypatch, lambda: allowed.update(now=frozenset()))
+    fetch_with(source, excluding_spec(), lambda: allowed["now"])
+    ((_, sent),) = calls["db"]
+    assert "countries_none" not in sent["filters"] and "languages_none" not in sent["filters"]
+
+
+def test_recheck_never_adds_a_column_that_was_not_chosen(tmp_path, monkeypatch):
+    source, calls = v3_source(tmp_path, monkeypatch)
+    spec = v3_spec()
+    spec = spec.model_copy(update={"filters": {**spec.filters, "countriesNone": ["JP"]}})
+    fetch_with(source, spec, lambda: frozenset({"countriesNone", "languagesNone"}))
+    ((_, sent),) = calls["db"]
+    assert sent["filters"]["countries_none"] == ["JP"] and "languages_none" not in sent["filters"]
+
+
+def test_the_request_path_rechecks_with_the_live_probe(world_v3, monkeypatch):  # noqa: F811
+    # 실제 요청 경로가 임베딩 뒤 다시 묻는 함수로 지금의 준비 점검을 쓴다
+    from app.main import app
+
+    fake, client = world_v3([model_output(intent="refine"), search_picks()])
+    probe(monkeypatch, BOTH)
+    real_fetch = retrieval.SearchV2Source.fetch
+
+    async def fetch_after_probe_failed(self, spec, deadline, exclusions_now=None):
+        app.state.search_probe.fatal = True  # 임베딩 전에 고른 뒤 점검이 위반을 확인함
+        return await real_fetch(self, spec, deadline, exclusions_now=exclusions_now)
+
+    monkeypatch.setattr(retrieval.SearchV2Source, "fetch", fetch_after_probe_failed)
+    data = valid(post(client, body(query="더 보여 줘", previousInterpretation=previous_excluding())))
+    sent = fake.db_calls[0]["filters"]
+    assert "countries_none" not in sent and "languages_none" not in sent
+    assert data["interpretation"]["filters"]["countriesNone"] == ["JP"]  # 해석과 출처는 그대로 남는다
+    assert "filters.countriesNone" in data["interpretation"]["conditionSources"]
 
 
 # ------------------------------------------------------------------ 끝까지 연결 (요청 → 해석 → 검색)
@@ -144,47 +247,29 @@ def probe(monkeypatch, capabilities):
     monkeypatch.setattr(app.state, "search_probe", probed(capabilities), raising=False)
 
 
-def capture_candidates(monkeypatch) -> list:
-    seen = []
-    real = retrieval.recommend
-
-    async def spy(app, settings, request, interpreted, candidates, *rest):
-        seen.append(candidates)
-        return await real(app, settings, request, interpreted, candidates, *rest)
-
-    monkeypatch.setattr(retrieval, "recommend", spy)
-    return seen
-
-
 def test_carried_exclusions_reach_v3_when_the_function_supports_them(world_v3, monkeypatch):  # noqa: F811
     fake, client = world_v3([model_output(intent="refine"), search_picks()])
     probe(monkeypatch, BOTH)
-    seen = capture_candidates(monkeypatch)
     data = valid(post(client, body(query="더 보여 줘", previousInterpretation=previous_excluding())))
     sent = fake.db_calls[0]["filters"]
     assert sent["countries_none"] == ["JP"] and sent["languages_none"] == ["zh", "cn"]
     assert data["interpretation"]["filters"]["countriesNone"] == ["JP"]  # 해석에도 그대로 남는다
-    assert "held_exclusions" not in seen[0].search_record
 
 
 def test_only_the_announced_exclusion_reaches_v3(world_v3, monkeypatch):  # noqa: F811
     fake, client = world_v3([model_output(intent="refine"), search_picks()])
     probe(monkeypatch, {"countries_none"})
-    seen = capture_candidates(monkeypatch)
     data = valid(post(client, body(query="더 보여 줘", previousInterpretation=previous_excluding())))
     sent = fake.db_calls[0]["filters"]
     assert sent["countries_none"] == ["JP"] and "languages_none" not in sent
     assert data["interpretation"]["filters"]["languagesNone"] == ["zh", "cn"]  # 넘기지 못해도 해석에는 남는다
-    assert seen[0].search_record["held_exclusions"] == ["languagesNone"]  # 값은 남기지 않는다
     assert data["responseType"] == "RECOMMEND"  # 안내하지 않는다
 
 
 def test_v2_keeps_exclusions_in_the_interpretation_only(world_v3, monkeypatch):  # noqa: F811
     fake, client = world_v3([model_output(intent="refine"), search_picks()], search_function="v2")
     probe(monkeypatch, BOTH)
-    seen = capture_candidates(monkeypatch)
     data = valid(post(client, body(query="더 보여 줘", previousInterpretation=previous_excluding())))
     sent = fake.db_calls[0]["filters"]
     assert "countries_none" not in sent and "languages_none" not in sent
     assert data["interpretation"]["filters"]["countriesNone"] == ["JP"]
-    assert seen[0].search_record["held_exclusions"] == ["countriesNone", "languagesNone"]

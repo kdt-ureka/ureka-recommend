@@ -21,6 +21,7 @@ import logging
 import math
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 
@@ -756,8 +757,11 @@ def check_evidence(key: str, value: object, row: dict, body: dict) -> bool:
         return int_list(value) and bool(value) and set(value) <= set(f[key])
     if key == "genres_all":
         return int_list(value) and sorted(value) == sorted(f[key])
-    if key in ("genres_none", *EXCLUSION_FILTERS):
-        return value == []  # 빼는 조건을 통과한 작품은 일치한 값이 없다(v3 정의서 3.3·3.4절)
+    if key in ("genres_none", "countries_none"):
+        return value == []  # 빼는 조건을 통과한 작품은 일치한 값이 없다(v3 정의서 3.3절). 국가 목록은 후보에 없다
+    if key == "languages_none":
+        # 후보의 원어로 직접 대조할 수 있다(3.4절). 원어가 없는 작품(null)은 통과한다
+        return value == [] and row["original_language"] not in f[key]
     if key in ("runtime_min", "runtime_max"):
         return is_int(value) and value == row["runtime_minutes"] and _bound(key, value, f[key])
     if key in ("seasons_min", "seasons_max"):
@@ -1077,12 +1081,26 @@ class SearchV2Source:
         """readiness 점검이 고정한 매핑 스냅샷이 있으면 그것을, 없으면 파일을 읽는다."""
         return getattr(self.app.state, "mapping_rules", None) or load_rules(self.settings)
 
-    async def fetch(self, spec: SearchSpec, deadline: datetime) -> CandidateSet:
+    async def fetch(
+        self, spec: SearchSpec, deadline: datetime, exclusions_now: Callable[[], frozenset[str]] | None = None
+    ) -> CandidateSet:
+        """exclusions_now는 지금 넘겨도 되는 제외 칸(retrieval.exclusions_sendable)을 다시 묻는 함수다.
+
+        넘길 칸은 임베딩 전에 정하지만, 그 사이 준비 점검이 실패하거나 오래되면 더는 넘기지 않는다. 함수를 부르기
+        직전에 다시 물어 빠진 칸만 입력에서 뺀다(새로 더하지 않는다). 질의 문장은 같아 다시 임베딩하지 않는다.
+        """
         remaining(deadline)  # 이미 지났으면 504
-        body = build_search_spec(spec, self.rules(), contract_for(self.settings))  # 맞지 않으면 임베딩·DB 전에 끝난다
+        rules, contract = self.rules(), contract_for(self.settings)
+        body = build_search_spec(spec, rules, contract)  # 맞지 않으면 임베딩·DB 전에 끝난다
         started = time.monotonic()
         vector, attempts = await embed(self.app, self.settings, spec.query, deadline, spec.trace)
         embedding = stage(started, attempts)
+        if exclusions_now is not None:
+            allowed = exclusions_now()
+            stale = [camel for camel in EXCLUSION_FIELDS if camel in spec.filters and camel not in allowed]
+            if stale:
+                kept = {key: value for key, value in spec.filters.items() if key not in stale}
+                body = build_search_spec(spec.model_copy(update={"filters": kept}), rules, contract)
         started = time.monotonic()
         raw = await call_function(self.settings, vector, body, deadline)
         searched = stage(started, 1)
