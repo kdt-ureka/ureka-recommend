@@ -208,6 +208,10 @@ def parse(raw: dict) -> Marks:
             value = _norm_list(value) if isinstance(value, list) else value
             if not isinstance(value, list):
                 raise _bad()
+            if name in EXCLUSION_FIELDS:
+                # 해제 값과 같은 규칙으로 먼저 정리한다: 표기만 다른 코드끼리 충돌을 보고(F-90-008), 남는 코드가
+                # 없으면 빈 값으로 보류한다(F-90-004)
+                value = codes(name, value)
         elif isinstance(value, (list, dict)):
             raise _bad()
         else:

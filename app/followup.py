@@ -576,9 +576,13 @@ def ignore_absent_exclusions(marks: revise.Marks, previous: dict, *, dropped: bo
     """
     kept: list[revise.Release] = []
     ignored = False
+    added = {(s.field, code) for s in marks.sets if s.field in revise.EXCLUSION_FIELDS for code in s.value}
     for release in marks.releases:
         if release.field not in revise.EXCLUSION_FIELDS:
             kept.append(release)
+            continue
+        if isinstance(release.value, list) and any((release.field, code) in added for code in release.value):
+            kept.append(release)  # 같은 코드를 빼면서 푸는 표시는 대상 유무와 상관없이 충돌로 보류한다(F-90-009)
             continue
         current = previous.get(release.field) or []
         if release.value is None:
@@ -599,7 +603,13 @@ def ignore_absent_exclusions(marks: revise.Marks, previous: dict, *, dropped: bo
         return marks
     out = copy.copy(marks)
     out.releases = kept
-    if out.detail_intent == "release" and not kept and not out.sets and not dropped:
+    if (
+        out.detail_intent == "release"
+        and marks.intent in revise.OUTER["release"]  # 원래 어긋난 의도는 이름을 바꿔 가리지 않는다(F-90-010)
+        and not kept
+        and not out.sets
+        and not dropped
+    ):
         out.detail_intent = "change" if out.semantic_query else "same_again"
     return out
 

@@ -97,7 +97,8 @@ def said(output, payload):
 def go(real, output, payload, **settings):  # noqa: F811
     output = said(output, payload)
     fakes, http = real([output], **{**NOTICES, **settings})
-    return fakes, post(http, payload)
+    # 모듈을 불러올 때 만든 요청은 마감이 앞 시험 시간만큼 줄어 있다. 보낼 때 다시 잡는다
+    return fakes, post(http, {**payload, "deadlineAt": body()["deadlineAt"]})
 
 
 def searches(response):
