@@ -20,7 +20,7 @@ from app.genres import MOVIE_IDS, TV_EXTRA_IDS
 from app.interpret import Interpreted
 from app.recommend import recommend
 from app.schemas import Interpretation, RagRequest
-from app.search_v2 import TITLE_CAPABILITIES, SearchV2Source, titles_sendable
+from app.search_v2 import EXCLUSION_FIELDS, TITLE_CAPABILITIES, SearchV2Source, contract_for, titles_sendable
 
 GENRE_MIN = 3  # 장르 추천은 유효한 장르를 최소 3개 고른다(정본 "사용자 선택 장르 최소3 규칙")
 SEMANTIC_MAX = 2000
@@ -175,8 +175,26 @@ def title_search_supported(app: FastAPI, settings: Settings, interpretation: dic
     return titles_sendable(interpretation.get("filters", {}))
 
 
+def exclusions_sendable(app: FastAPI, settings: Settings) -> frozenset[str]:
+    """이 요청에서 검색 함수에 넘기는 제외 칸(`countriesNone`·`languagesNone`, v3 정의서 3.3·3.4절, 이슈 #90).
+
+    검색 함수 v3를 부르고, 지금 유효한 준비 점검에서 함수가 그 조건 이름을 알려 온 칸만 넘긴다. 칸마다 따로 정한다.
+    v2이거나 점검이 아직 성공하지 않았으면 비어 있다. 넘기지 않은 칸은 해석에만 남고 안내하지 않는다(공통 스키마 3절의
+    알려진 한계). 해석에 칸을 만드는 일은 `EXCLUSION_FILTERS_ENABLED`가 따로 정한다.
+    """
+    if contract_for(settings).version != 3:
+        return frozenset()
+    supported = readiness.search_capabilities(app)
+    return frozenset(camel for camel, snake in EXCLUSION_FIELDS.items() if snake in supported)
+
+
 def build_spec(
-    request: RagRequest, interpreted: Interpreted, *, send_titles: bool = False, reference_weight: float | None = None
+    request: RagRequest,
+    interpreted: Interpreted,
+    *,
+    send_titles: bool = False,
+    reference_weight: float | None = None,
+    send_exclusions: frozenset[str] = frozenset(),
 ) -> SearchSpec:
     state = interpreted.interpretation
     effective = state["effectiveConditions"]
@@ -193,9 +211,13 @@ def build_spec(
         genre_explicit, era_explicit = explicit_flags(request, state)
     return SearchSpec(
         query=state["semanticQuery"],
-        # 질문에서 뺀 나라·원어는 검색 함수 v2가 받지 않는다. 해석에는 남기고 검색 입력에서만 뺀다(안내 없음,
-        # 공통 스키마 3절의 알려진 한계, L-245). v3 호출을 준비할 때 함수가 지원하면 넘기도록 바꾼다
-        filters={key: value for key, value in state["filters"].items() if key not in exclusions.FIELDS},
+        # 질문에서 뺀 나라·원어는 함수가 지원하는 칸만 넘긴다(exclusions_sendable). 나머지는 해석에는 남기고 검색
+        # 입력에서만 뺀다(안내 없음, 공통 스키마 3절의 알려진 한계, L-245)
+        filters={
+            key: value
+            for key, value in state["filters"].items()
+            if key not in exclusions.FIELDS or key in send_exclusions
+        },
         conditions=dict(effective),
         # 검색과 보충(recommend())이 같은 함수·같은 입력으로 만든 하나의 제외 목록을 쓴다(docs#55)
         excluded_ids=conditions.exclusion_ids(request.excludedContentIds, request.watchedContentIds, effective),
@@ -222,6 +244,15 @@ async def search_and_recommend(
     """v2 검색으로 후보를 받아 기존 선택·이유·보충에 넘긴다(계약 검증·마감 확인은 pipeline.checked).
 
     send_titles는 이 요청이 기준 작품·제목 제외를 검색 함수에 넘기는지다(title_search_supported의 결과)."""
-    spec = build_spec(request, interpreted, send_titles=send_titles, reference_weight=settings.reference_weight)
-    candidates = await SearchV2Source(app, settings).fetch(spec, deadline)
+    send_exclusions = exclusions_sendable(app, settings)
+    spec = build_spec(
+        request,
+        interpreted,
+        send_titles=send_titles,
+        reference_weight=settings.reference_weight,
+        send_exclusions=send_exclusions,
+    )
+    candidates = await SearchV2Source(app, settings).fetch(
+        spec, deadline, exclusions_now=lambda: exclusions_sendable(app, settings)
+    )
     return await recommend(app, settings, request, interpreted, candidates, deadline, labels)

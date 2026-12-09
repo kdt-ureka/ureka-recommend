@@ -611,8 +611,9 @@ def test_carried_include_country_turns_the_country_term_off_in_the_marked_path(w
     assert fake.db_calls[0]["preference"]["country_enabled"] is False
 
 
-def test_carried_exclusion_only_keeps_the_country_term_on_and_is_not_sent_yet(world):
-    # 이전 해석에 뺀 나라만 있으면(#90) 국가 항은 켜 둔다(L-254). 제외 필터를 v3에 넘기는 일은 #90 후속이라 아직 빠진다
+def test_carried_exclusion_only_keeps_the_country_term_on_and_is_not_sent_without_the_name(world):
+    # 이전 해석에 뺀 나라만 있으면(#90) 국가 항은 켜 둔다(L-254). 준비 점검이 이름을 확인하지 않았으면 넘기지 않는다
+    # (넘기는 경우는 test_exclusion_filters.py)
     previous = interpretation(intent="refine", filters={"countriesNone": ["JP"]}, semanticQuery="잔잔한 영화")
     previous["conditionSources"] = {"filters.countriesNone": "CURRENT_TEXT"}
     reply = model_output(intent="refine")
