@@ -710,15 +710,45 @@ def test_an_absent_exclusion_release_does_not_unlock_a_held_change(detail, relea
     assert result.interpretation["filters"] == {"countriesNone": ["CN"]}
 
 
-def test_a_release_with_some_present_codes_still_counts():
-    # 일부라도 실제로 풀 대상이 있으면 해제다(F-90-003처럼 함께 온 다른 변경도 적용)
+@pytest.mark.parametrize(
+    ("field", "camel", "prev", "codes"),
+    [
+        ("countries_none", "countriesNone", ["JP"], ("JP", "DE")),
+        ("lang_none", "languagesNone", ["ja"], ("ja", "de")),
+    ],
+)
+def test_a_release_with_only_some_present_codes_is_held_like_other_fields(field, camel, prev, codes):
+    # PR #100 리뷰(박준우 님): 일본만 제외된 상태에서 일본·독일 제외를 함께 풀라는 표시는 무엇을 가리킨 것인지 정할 수
+    # 없다. 고치기 전에는 독일만 무시하고 일본을 풀었다. 계약(docs #146 "확실하지 않으면 풀지 않는다")과 다른 칸처럼
+    # 변경 전체를 대상 불명으로 보류한다
     raw = wire(
-        detail_intent="agree_unclear",
+        detail_intent="change",
         set=[put("runtime_max", "100")],
-        release=[{**drop("countries_none", "CN", "JP"), "quote": "중국 것도 다시 괜찮아"}],
+        release=[{**drop(field, *codes), "quote": "일본 것도 다시 괜찮아"}],
     )
-    request = req(
-        "중국 것도 다시 괜찮아, 100분 이하로", prev=previous(countriesNone=["CN"]), previousChangeNotApplied=True
+    request = req("일본 것도 다시 괜찮아, 100분 이하로", prev=previous(**{camel: prev}), previousChangeNotApplied=True)
+    result = read_b(request, raw)
+    assert result.change_code == "CONDITION_TARGET_UNSPECIFIED"
+    assert result.interpretation["filters"] == {camel: prev}
+    include_field, include_camel = {"countries_none": ("country", "countries"), "lang_none": ("lang", "languages")}[
+        field
+    ]
+    include = read_b(
+        req(
+            "일본 것도 다시 괜찮아, 100분 이하로", prev=previous(**{include_camel: prev}), previousChangeNotApplied=True
+        ),
+        wire(
+            detail_intent="change",
+            set=[put("runtime_max", "100")],
+            release=[{**drop(include_field, *codes), "quote": "일본 것도 다시 괜찮아"}],
+        ),
+    )
+    assert include.change_code == result.change_code
+    # 고른 코드가 모두 있으면 풀고 함께 온 변경도 적용한다
+    raw = wire(
+        detail_intent="change",
+        set=[put("runtime_max", "100")],
+        release=[{**drop(field, codes[0]), "quote": "일본 것도 다시 괜찮아"}],
     )
     result = read_b(request, raw)
     assert result.change_code is None and result.interpretation["filters"] == {"runtimeMax": 100}
@@ -783,6 +813,8 @@ def parity_case(field, detail, intent, reg_set, reg_rel, ex_set, ex_rel, not_app
         "none": [],
         "present": [{**drop(field, codes["present"]), "quote": DIRECT}],
         "absent": [{**drop(field, codes["absent"]), "quote": DIRECT}],
+        # 있는 코드와 없는 코드를 함께 푸는 표시(PR #100 리뷰: 무엇을 가리킨 것인지 정할 수 없으니 다른 칸처럼)
+        "partial": [{**drop(field, codes["present"], codes["absent"]), "quote": DIRECT}],
         "pasted": [{**drop(field, codes["present"]), "quote": PASTED}],
         "unquoted": [{**drop(field, codes["present"]), "quote": "없는 말"}],
         "whole_empty": [{**drop(empty_field), "quote": DIRECT}],
@@ -842,7 +874,7 @@ def test_exclusion_marks_are_checked_like_genre_exclusion_marks():
             ["none", "runtime"],
             ["none", "present", "absent", "pasted"],
             ["none", "add_new", "add_same", "add_same_case", "add_absent", "empty"],
-            ["none", "present", "absent", "pasted", "unquoted", "whole_empty", "whole_and_code"],
+            ["none", "present", "absent", "partial", "pasted", "unquoted", "whole_empty", "whole_and_code"],
             [True, False],
             ["", "잔잔한 스릴러"],
         )

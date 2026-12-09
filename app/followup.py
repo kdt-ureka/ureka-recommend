@@ -570,7 +570,9 @@ def ignore_absent_exclusions(marks: revise.Marks, previous: dict, *, dropped: bo
     해제를 제외 칸에 잘못 적는 일이 있다("독일 작품 말고 튀르키예 작품으로 바꿔줘"에서 `country replace [TR]`와
     `countries_none` 해제 [DE], 평가 x90-f88 U4-012 3회 모두). 보류하면 맞던 변경이 안내로 끝난다.
     세부 의도를 정하기(`settle`) 전에 빼므로, 무시한 해제는 다른 변경의 근거가 되지 않는다(짧은 동의·same_again에
-    붙은 시간 변경은 다른 칸처럼 보류된다). 일부 코드만 있으면 있는 코드만 남긴다. 무시한 해제만 있던 release는
+    붙은 시간 변경은 다른 칸처럼 보류된다). 무시하는 것은 고른 코드가 **하나도** 없는 해제뿐이다. 일부만 있으면 무엇을
+    가리킨 것인지 정할 수 없으므로 표시를 그대로 두어 다른 칸처럼 대상 불명으로 보류한다(PR #100 리뷰, 계약 docs #146
+    "확실하지 않으면 풀지 않는다"). 무시한 해제만 있던 release는
     변경 없는 요청이다(검색 문장이 있으면 change, 없으면 same_again). `dropped`(근거가 없거나 인용문 안이라 앞에서 버린
     해제가 있다)면 이름을 바꾸지 않는다: 남은 변경이 없는 release로 다른 칸처럼 보류된다(F-90-001).
     """
@@ -587,18 +589,13 @@ def ignore_absent_exclusions(marks: revise.Marks, previous: dict, *, dropped: bo
         current = previous.get(release.field) or []
         if release.value is None:
             present = bool(current)
-            value = None
         else:
             values = release.value if isinstance(release.value, list) else [release.value]
-            value = [code for code in values if code in current]
-            present = bool(value)
+            present = any(code in current for code in values)
         if not present:
             ignored = True
-        elif release.value is not None and value != release.value:
-            kept.append(revise.Release(release.field, value, release.quote))  # 있는 코드만 남긴다
-            ignored = True
         else:
-            kept.append(release)
+            kept.append(release)  # 일부 코드만 있어도 그대로 둔다: `revise.apply`가 대상 불명으로 보류한다
     if not ignored:
         return marks
     out = copy.copy(marks)
