@@ -3,7 +3,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -61,7 +61,8 @@ class Settings(BaseSettings):
     # 형식(공백만은 안 됨, 100자 이하, V28과 같음)만 보고 값은 바꾸지 않는다(DB가 이름을 그대로 대조한다). 양끝 공백은
     # 거절한다: 응답의 정책 이름(Nonblank)이 양끝 공백을 지워 기본 정책과 같은 이름으로 기록될 수 있다(F-96-001). 정책이
     # 있는지·활성인지·v3 식인지는 준비 점검이 확인한다. 기본 정책이 아니면 점수 합 검사만 건너뛴다(L-253)
-    search_policy_v3: str = Field(default="rag-rerank-v3", max_length=100)
+    # v2를 고른 환경은 이 값을 쓰지 않으므로 검사하지 않는다(v3에서 v2로 되돌릴 때 이 값 때문에 시작이 막히지 않게)
+    search_policy_v3: str = "rag-rerank-v3"
     # 섞은 질의 벡터에서 기준 작품 쪽의 비중(검색 함수 v2 정의서 3.5절). 함수에는 기본값이 없어 항상 보낸다.
     reference_weight: float = Field(default=0.5, ge=0, le=1)
     # Gemini 호출 기록(단계·프롬프트 버전·모델·토큰·지연·시도·오류 코드)을 Langfuse에 보낸다(이슈 #61).
@@ -90,14 +91,16 @@ class Settings(BaseSettings):
         default=SecretStr(""), validation_alias="INTERNAL_TOKEN", exclude=True, repr=False
     )
 
-    @field_validator("search_policy_v3")
-    @classmethod
-    def policy_not_blank(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("SEARCH_POLICY_V3 must not be blank")
+    @model_validator(mode="after")
+    def v3_policy_name(self) -> "Settings":
+        if self.search_function != "v3":
+            return self
+        value = self.search_policy_v3
+        if not value.strip() or len(value) > 100:
+            raise ValueError("SEARCH_POLICY_V3 must be 1-100 characters and not blank")
         if value != value.strip():
             raise ValueError("SEARCH_POLICY_V3 must not start or end with whitespace")
-        return value
+        return self
 
     @model_validator(mode="after")
     def use_legacy_internal_token(self) -> "Settings":

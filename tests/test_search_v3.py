@@ -111,7 +111,10 @@ def test_the_default_is_v2_and_v3_uses_the_configured_policy():
 )
 def test_bad_function_or_policy_name_stops_at_startup(changes):
     with pytest.raises(ValidationError):
-        Settings(_env_file=None, **changes)
+        Settings(_env_file=None, **{"search_function": "v3", **changes})
+    if "search_policy_v3" in changes:
+        # v2는 쓰지 않는 v3 정책 값 때문에 시작이 막히지 않는다(같은 설정으로 v3 → v2 되돌리기)
+        assert contract_for(Settings(_env_file=None, search_function="v2", **changes)) == V2
 
 
 @pytest.mark.parametrize("name", ["rag-rerank-v3:trial", "시험 정책 1", "x" * 100])
