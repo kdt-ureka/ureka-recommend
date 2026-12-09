@@ -49,12 +49,14 @@ def carry(filters: dict, previous_filters: dict) -> dict:
     return out
 
 
-def resolve(filters: dict, previous_filters: dict) -> dict:
+def resolve(filters: dict, previous_filters: dict, said_out: dict | None = None) -> dict:
     """포함 칸과 제외 칸의 겹침을 정리하고 빈 칸을 생략한다(계약 3절, 5.1절 처리 순서 ②).
 
-    겹친 코드는 이번 질문이 새로 포함에 넣었고(이전 포함에 없음) 제외는 이전부터 있던 것일 때만 포함 쪽이 남는다
-    ("일본 건 빼고" 다음 "일본 영화로 바꿔 줘"). 그 밖에는 제외 쪽이 남는다: 이번 질문이 새로 뺀 것("일본 건 빼고"에
-    이전 포함 JP), 한 질문 안에서 양쪽에 나온 것, 둘 다 이전부터 있던 것.
+    `said_out`은 이번 질문이 제외 칸에 말한 코드(제외 칸 이름 → 코드 모음)다. 이전부터 있던 코드를 다시 말한 것도
+    들어간다. 겹친 코드는 이번 질문이 새로 포함에 넣었고(이전 포함에 없음), 제외는 이전부터 있었으며, 이번 질문이
+    제외를 말하지 않았을 때만 포함 쪽이 남는다("일본 건 빼고" 다음 "일본 영화로 바꿔 줘"). 그 밖에는 제외 쪽이 남는다:
+    이번 질문이 새로 뺀 것("일본 건 빼고"에 이전 포함 JP), 한 질문 안에서 양쪽에 나온 것(이전에 이미 뺀 나라를 다시
+    말한 "한국과 일본 영화 중 일본 건 빼고" 포함, PR #97 리뷰·L-258), 둘 다 이전부터 있던 것.
     새로 시작한 요청은 `previous_filters`에 빈 사전을 넘긴다(이전 조건은 버려졌다).
 
     이번 질문이 원어 제외에 zh를 새로 넣으면 cn(광둥어)을 함께 넣는다. 이전부터 zh가 있던 대화에서는 더하지 않는다
@@ -72,7 +74,8 @@ def resolve(filters: dict, previous_filters: dict) -> dict:
         if both:
             before_inc = set(previous_filters.get(included) or [])
             before_exc = set(previous_filters.get(excluded) or [])
-            include_wins = {code for code in both if code not in before_inc and code in before_exc}
+            said = (said_out or {}).get(excluded) or set()
+            include_wins = {code for code in both if code not in before_inc and code in before_exc and code not in said}
             inc = [code for code in inc if code not in both or code in include_wins]
             exc = [code for code in exc if code not in include_wins]
         for name, value in ((included, inc), (excluded, exc)):

@@ -431,3 +431,49 @@ def test_split_exclusions_reports_dropped_releases():
     assert followup.split_exclusions(raw, "100분 이하로 해줘")[3] is True
     raw = wire(release=[{**drop("countries_none", "JP"), "quote": "일본도 괜찮아"}])
     assert followup.split_exclusions(raw, "일본도 괜찮아")[3] is False
+
+
+# PR #97 리뷰(박준우 님, L-258): 이번 질문이 제외를 말했으면 이전 목록과 관계없이 제외가 이긴다 ---------------------
+
+
+def test_re_excluding_a_previously_excluded_country_in_the_same_question_keeps_the_exclusion():
+    # 이전에 일본을 뺀 대화에서 "한국과 일본 영화 중 일본 건 빼고": 포함 KR, 제외 JP가 남아야 한다.
+    # 고치기 전에는 이전 제외에 JP가 있다는 이유로 포함 쪽이 이겨 {"countries": ["KR", "JP"]}가 됐다
+    request = req("한국과 일본 영화 중 일본 건 빼고 추천해 줘", prev=previous(countriesNone=["JP"]))
+    raw = wire(detail_intent="change", set=[add("country", "KR", "JP"), add("countries_none", "JP")])
+    assert read_b(request, raw).interpretation["filters"] == {"countries": ["KR"], "countriesNone": ["JP"]}
+
+
+def test_including_only_still_releases_a_previous_exclusion():
+    # 이번 질문이 제외를 말하지 않고 포함만 말하면("일본 영화로 바꿔 줘") 지금처럼 포함이 이긴다
+    request = req("일본 영화로 바꿔 줘", prev=previous(countriesNone=["JP"], languagesNone=["ja"]))
+    raw = wire(detail_intent="change", set=[add("country", "JP"), add("lang", "ja")])
+    assert read_b(request, raw).interpretation["filters"] == {"countries": ["JP"], "languages": ["ja"]}
+
+
+def test_re_excluded_language_also_keeps_the_exclusion():
+    request = req("일본어랑 영어 중에 일본어는 빼고", prev=previous(languagesNone=["ja"]))
+    raw = wire(detail_intent="change", set=[add("lang", "en", "ja"), add("lang_none", "ja")])
+    assert read_b(request, raw).interpretation["filters"] == {"languages": ["en"], "languagesNone": ["ja"]}
+
+
+def test_held_marks_do_not_count_as_said_exclusions():
+    # 표시 오류로 변경 전체를 보류하면 이번 표시는 말하지 않은 것이다(이전 해석 그대로)
+    request = req("응", prev=previous(countriesNone=["JP"]))
+    raw = wire(detail_intent="agree_unclear", set=[add("countries_none", "JP"), add("country", "JP")])
+    result = read_b(request, raw)
+    assert result.mark_errors and result.interpretation["filters"] == {"countriesNone": ["JP"]}
+
+
+def test_resolve_said_out_rule_directly():
+    filters = {"countries": ["KR", "JP"], "countriesNone": ["JP"]}
+    before = {"countriesNone": ["JP"]}
+    assert exclusions.resolve(filters, before) == {"countries": ["KR", "JP"]}  # 제외를 말하지 않음: 포함이 이김
+    said = {"countriesNone": {"JP"}}
+    assert exclusions.resolve(filters, before, said) == {"countries": ["KR"], "countriesNone": ["JP"]}
+
+
+def test_first_request_naming_a_code_on_both_sides_keeps_the_exclusion_via_said_out():
+    # 첫 질문 경로: 이전 해석이 없으므로 모델이 낸 제외는 모두 이번 질문의 것이다
+    state = read_a(req("한국과 일본 영화 중 일본 건 빼고"), out(country=["KR", "JP"], countries_none=["JP"]))
+    assert state["filters"] == {"countries": ["KR"], "countriesNone": ["JP"]}

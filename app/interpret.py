@@ -1221,6 +1221,17 @@ def _interpreted(
 ) -> Interpreted:
     # 형식·필드 검증(502)은 여기서 먼저 끝난다. 목록 길이는 세지 않는다(상한은 최종 조건에서 잰다)
     intent, filters, semantic, question = clean(raw, zero_runtime_keys(request))
+    # 이번 질문이 제외를 말한 코드(겹침 정리용, 제외 칸 프롬프트에서만). 이 경로의 모델은 조건 전체를 다시 쓰므로
+    # 이전 제외를 옮겨 적은 것과 다시 말한 것을 가를 수 없다. 이전에 없던 제외만 이번 질문의 것으로 본다. 이 프롬프트는
+    # 첫 요청(이전 해석 없음)에만 쓰므로(`uses_exclusion_prompt`) 실제로는 모델이 낸 제외 전부다
+    before_out = (
+        request.previousInterpretation.filters.model_dump(exclude_unset=True) if request.previousInterpretation else {}
+    )
+    said_out = (
+        {name: set(filters.get(name) or []) - set(before_out.get(name) or []) for name in exclusions.FIELDS}
+        if with_exclusions
+        else {}
+    )
     track["intent"] = intent
     if (
         request.previousChangeNotApplied
@@ -1265,7 +1276,7 @@ def _interpreted(
     if not with_exclusions and intent == "refine":
         # 모델이 제외 칸을 보지 못했다(스위치 꺼짐). 이전 해석에 있던 제외 칸은 사용자가 풀 때까지 이어진다(3절)
         filters = exclusions.carry(filters, previous_filters)
-    filters = exclusions.resolve(filters, previous_filters)  # 겹침 정리와 빈 칸 생략(5.1절 처리 순서 ②)
+    filters = exclusions.resolve(filters, previous_filters, said_out)  # 겹침 정리와 빈 칸 생략(5.1절 처리 순서 ②)
     filters, effective, sources, ignored = combine(request, intent, filters)
     interpretation = {
         "schemaVersion": "interpretation-v1",
