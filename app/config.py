@@ -1,6 +1,7 @@
 import logging
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -50,6 +51,15 @@ class Settings(BaseSettings):
     # 판정). 꺼져 있으면 그 요청은 5.1절 "구현 전 동작"대로다. 첫 요청은 이 스위치와 상관없이 지금 해석이다.
     # 켜면 후속 요청의 해석 입력 토큰이 늘어난다(평가에서 약 2.7배). 되돌릴 때는 이 스위치만 끈다.
     followup_marks_enabled: bool = False
+    # 부를 검색 함수(이슈 #96, v3 정의서 7절). v2는 rag.search_contents_v2와 정책 rag-rerank-v2, v3은
+    # rag.search_contents_v3과 아래 정책이다. 실제 추천과 준비 점검이 같은 함수를 쓴다. 기본은 v2라 병합해도 동작이
+    # 같다. 켜는 순서: 그 환경 DB에 v3 함수·정책·기준 비율과 실행 권한 → 이 값을 v3로 바꿔 재시작 → 준비 점검 통과
+    # 확인 → chat의 클릭 요약 전송. 되돌릴 때는 chat 전송을 먼저 끄고 이 값을 v2로 바꾼다(v2는 클릭 요약을 받기만 한다).
+    # 준비 점검이 실패해도 v2로 자동 전환하지 않는다
+    search_function: Literal["v2", "v3"] = "v2"
+    # v3 검색에 보낼 정책 이름(v3 정의서 1·4.4절). 정책 이름은 고정하지 않는다(#154 시험에서 바꿔 쓴다). 여기서는 형식만
+    # 보고, 정책이 있는지·활성인지·v3 식인지는 준비 점검이 확인한다. 기본 정책이 아니면 점수 합 검사만 건너뛴다(L-253)
+    search_policy_v3: str = Field(default="rag-rerank-v3", pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
     # 섞은 질의 벡터에서 기준 작품 쪽의 비중(검색 함수 v2 정의서 3.5절). 함수에는 기본값이 없어 항상 보낸다.
     reference_weight: float = Field(default=0.5, ge=0, le=1)
     # Gemini 호출 기록(단계·프롬프트 버전·모델·토큰·지연·시도·오류 코드)을 Langfuse에 보낸다(이슈 #61).

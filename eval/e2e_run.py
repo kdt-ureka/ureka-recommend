@@ -102,6 +102,9 @@ DEFAULTS = (
     "candidate_limit",
     "backfill_min_remaining_seconds",
     "reference_weight",
+    # 검색 함수는 v2 그대로다. 평가 도구에서 v3·정책 고르기는 #154 시험 준비 때 옵션으로 더한다(이슈 #96 범위 밖)
+    "search_function",
+    "search_policy_v3",
 )
 
 

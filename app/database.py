@@ -24,7 +24,7 @@ CONFIGURATION_DOMAIN_CODES = frozenset(
 )
 
 
-# v2 함수의 계약 위반 코드. 사용자 입력 문제가 아니라 어댑터와 DB 사이의 계약 불일치이므로 400이 아니라 503이다.
+# v2·v3 함수의 계약 위반 코드. 사용자 입력 문제가 아니라 어댑터와 DB 사이의 계약 불일치이므로 400이 아니라 503이다.
 CONTRACT_VIOLATION_CODES = frozenset({"INVALID_SEARCH_INPUT", "UNSUPPORTED_FILTER"})
 
 
@@ -53,8 +53,8 @@ def database_error(exc: psycopg.Error, version: int = 1) -> SearchError:
             parsed = None
         code = parsed.get("domain_code") if isinstance(parsed, dict) else None
         if isinstance(code, str):
-            if version == 2 and code in CONTRACT_VIOLATION_CODES:
-                logger.error("Search v2 contract violation: %s", code)  # 허용 목록의 코드만 기록한다
+            if version >= 2 and code in CONTRACT_VIOLATION_CODES:
+                logger.error("Search v%s contract violation: %s", version, code)  # 허용 목록의 코드만 기록한다
                 return SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
             if code in INPUT_DOMAIN_CODES:
                 return SearchError(400, code)
@@ -99,6 +99,11 @@ async def search(settings: Settings, vector: list[float], spec: dict, deadline: 
 async def search_v2(settings: Settings, vector: list[float], spec: dict, deadline: datetime) -> dict:
     """rag.search_contents_v2. statement_timeout은 v1과 같이 남은 시간으로 정한다(CN 요청)."""
     return await _call(settings, "search_contents_v2", vector, spec, deadline, 2)
+
+
+async def search_v3(settings: Settings, vector: list[float], spec: dict, deadline: datetime) -> dict:
+    """rag.search_contents_v3(이슈 #96). 실행 제한 시간과 오류 처리는 v2와 같다(계약 위반은 503)."""
+    return await _call(settings, "search_contents_v3", vector, spec, deadline, 3)
 
 
 async def ready(settings: Settings) -> bool:

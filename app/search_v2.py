@@ -1,6 +1,9 @@
-"""content 확장 검색 `rag.search_contents_v2`의 후보 공급자 (이슈 #50, 1단계).
+"""content 확장 검색 `rag.search_contents_v2`·`v3`의 후보 공급자 (이슈 #50, v3 선택은 #96).
 
 정본: ureka-docs `db/erd-v1.1/17_검색함수_v2_인터페이스_정의서.md`(입력 3절, 점수 4절, 반환 5절, 오류 6절).
+v3(`18_검색함수_v3_인터페이스_정의서.md`)은 취향 입력·취향 값·metadata의 `preference_basis`만 다르다. 다른 부분은
+이 모듈이 맡고(`Contract`로 고른다), v3에서만 쓰는 부분은 `search_v3.py`에 있다. 어느 함수를 부를지는 설정
+`SEARCH_FUNCTION`(기본 v2)이 정한다.
 이 모듈은 요청 경로에 연결하지 않는다(실제 모드 추천은 계속 503). 연결은 실제 데이터·준비 확인이 끝난 뒤 2단계에서 한다.
 
 원칙
@@ -18,6 +21,7 @@ import logging
 import math
 import re
 import time
+from dataclasses import dataclass
 from datetime import date, datetime
 
 from fastapi import FastAPI
@@ -25,7 +29,7 @@ from pydantic import ValidationError
 
 from app.candidates import Candidate, CandidateSet, SearchSpec
 from app.config import Settings
-from app.database import search_v2
+from app.database import search_v2, search_v3
 from app.embedding import embed, remaining
 from app.errors import SearchError
 from app.mapping import PROFILE, era_kind, load_rules
@@ -114,6 +118,40 @@ CANDIDATE_FIELDS = tuple(ROW_KEYS - set(PRESERVED))
 TOP_KEYS = ("contract_version", "status", "relevance", "famous", "metadata")
 METADATA_KEYS = ("result_count", "semantic_pool_size", "mapping_version", "policy_version", "embedding_profile",
                  "capabilities")  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Contract:
+    """검색 함수 한 버전의 호출 계약: 함수 번호, 요청·응답의 contract_version, 보낼 정책 이름."""
+
+    version: int
+    contract_version: str
+    policy_version: str
+
+
+V2 = Contract(2, CONTRACT_VERSION, POLICY_VERSION)
+
+
+def contract_for(settings: Settings) -> Contract:
+    """설정이 고른 검색 함수의 계약. 실제 추천과 준비 점검이 같은 값을 쓴다(이슈 #96)."""
+    if settings.search_function == "v3":
+        from app.search_v3 import CONTRACT_VERSION as V3_VERSION  # search_v3이 이 모듈을 가져오므로 여기서 가져온다
+
+        return Contract(3, V3_VERSION, settings.search_policy_v3)
+    return V2
+
+
+def contract_of(body: dict) -> Contract:
+    """이미 검사를 통과한 요청(p_spec)이 어느 계약인지. 응답 검사는 보낸 요청과 같은 계약으로 한다."""
+    if body["contract_version"] == CONTRACT_VERSION:
+        return V2
+    return Contract(3, body["contract_version"], body["policy_version"])
+
+
+async def call_function(settings: Settings, vector: list[float], body: dict, deadline: datetime) -> dict:
+    """요청의 계약에 맞는 검색 함수를 부른다."""
+    function = search_v2 if contract_of(body).version == 2 else search_v3
+    return await function(settings, vector, body, deadline)
 
 
 def violation(reason: str) -> SearchError:
@@ -314,8 +352,10 @@ def group_valid(group: object) -> bool:
     )
 
 
-def validate_body(body: dict) -> None:
-    """최종 p_spec이 v2 입력 계약(정의서 3절, V19의 입력 검사)에 맞는지 본다. 조립 경로와 무관하게 전체를 본다.
+def validate_body(body: dict, contract: Contract = V2) -> None:
+    """최종 p_spec이 입력 계약(v2 정의서 3절·V19, v3 정의서 3절·V28)에 맞는지 본다. 조립 경로와 무관하게 전체를 본다.
+
+    contract는 설정이 고른 계약이다. 버전·정책 이름이 그것과 다르면 보내지 않는다. 취향 입력만 v2와 v3이 다르다.
 
     맞지 않으면 임베딩·DB를 부르지 않고 끝낸다(DB의 `INVALID_SEARCH_INPUT`을 기다리지 않는다).
     """
@@ -329,8 +369,8 @@ def validate_body(body: dict) -> None:
         # 근거 검사가 없어서 보내면 정상 후보도 503이 된다. 필요해질 때 근거 검사와 함께 추가한다(이슈 #50 후속)
         raise violation("BODY_KEYS")
     if (
-        body["contract_version"] != CONTRACT_VERSION
-        or body["policy_version"] != POLICY_VERSION
+        body["contract_version"] != contract.contract_version
+        or body["policy_version"] != contract.policy_version
         or body["embedding_profile"] != PROFILE
         or body["region"] != "KR"
         or body["offer_type"] != "flatrate"
@@ -379,7 +419,12 @@ def validate_body(body: dict) -> None:
     if not valid_uuids(body["ott_provider_ids"], 100) or not valid_uuids(body["excluded_content_ids"], 1000):
         raise violation("ID_LISTS")
     pref = body["preference"]
-    if (
+    if contract.version == 3:
+        from app.search_v3 import preference_valid
+
+        if not preference_valid(pref):
+            raise violation("PREFERENCE_VALUE_SHAPE")
+    elif (
         not isinstance(pref, dict)
         or set(pref) != {"genre_ids", "release_date_ranges", "genre_enabled", "era_enabled"}
         or not valid_ints(pref["genre_ids"], 100)
@@ -559,19 +604,10 @@ def build_preference(spec: SearchSpec, rules: dict) -> dict:
     구간이다. 등록되지 않은 선택지는 빈 취향으로 바꾸지 않고 구성 실패로 끝낸다. 매핑에서 `{"noPreference": true}`로
     표시한 선택지("상관없어요")는 구간을 만들지 않으며, 그것만 고르면 구간이 비어 시대 가산점이 꺼진다(ERD v1.1).
     """
-    genre_ids: list[int] = []
+    genre_ids = preference_genre_ids(spec, rules)
     ranges: list[dict] = []
     if spec.preferences:
         try:
-            for identity in spec.preferences.genreIds:
-                option_genres = rules["genres"][identity]["anyGenreIds"]
-                if (
-                    not isinstance(option_genres, list)
-                    or not option_genres
-                    or not all(is_int(x) for x in option_genres)
-                ):
-                    raise ValueError()  # 장르가 없는 선호 선택지는 조용히 끄지 않고 매핑 결함으로 끝낸다
-                genre_ids.extend(option_genres)
             for identity in spec.preferences.eraIds:
                 era = rules["eras"][identity]
                 kind = era_kind(era)
@@ -584,10 +620,6 @@ def build_preference(spec: SearchSpec, rules: dict) -> dict:
                     ranges.append(value)
         except (KeyError, TypeError, ValueError):
             raise violation("PREFERENCE_MAPPING") from None
-    try:
-        genre_ids = sorted(set(genre_ids))
-    except TypeError:
-        raise violation("PREFERENCE_MAPPING") from None
     return {
         "genre_ids": genre_ids,
         "release_date_ranges": ranges,
@@ -596,15 +628,40 @@ def build_preference(spec: SearchSpec, rules: dict) -> dict:
     }
 
 
-def build_search_spec(spec: SearchSpec, rules: dict) -> dict:
-    """rag-search-v2의 p_spec. 임베딩·DB를 부르기 전에 만들어 계약에 맞지 않으면 거기서 끝낸다."""
+def preference_genre_ids(spec: SearchSpec, rules: dict) -> list[int]:
+    """선호 장르 선택지를 매핑한 개별 장르 번호(정렬, 중복 없음). v2·v3이 같은 규칙을 쓴다(v3 정의서 3.1절).
+
+    등록되지 않은 선택지나 장르가 없는 선택지는 빈 취향으로 바꾸지 않고 구성 실패로 끝낸다.
+    """
+    genre_ids: list[int] = []
+    if spec.preferences:
+        try:
+            for identity in spec.preferences.genreIds:
+                option_genres = rules["genres"][identity]["anyGenreIds"]
+                if (
+                    not isinstance(option_genres, list)
+                    or not option_genres
+                    or not all(is_int(x) for x in option_genres)
+                ):
+                    raise ValueError()  # 장르가 없는 선호 선택지는 조용히 끄지 않고 매핑 결함으로 끝낸다
+                genre_ids.extend(option_genres)
+        except (KeyError, TypeError, ValueError):
+            raise violation("PREFERENCE_MAPPING") from None
     try:
-        return _build_search_spec(spec, rules)
+        return sorted(set(genre_ids))
+    except TypeError:
+        raise violation("PREFERENCE_MAPPING") from None
+
+
+def build_search_spec(spec: SearchSpec, rules: dict, contract: Contract = V2) -> dict:
+    """검색 함수의 p_spec. 임베딩·DB를 부르기 전에 만들어 계약에 맞지 않으면 거기서 끝낸다."""
+    try:
+        return _build_search_spec(spec, rules, contract)
     except (TypeError, KeyError, ValueError, AttributeError, IndexError, OverflowError):
         raise violation("INPUT_UNEXPECTED") from None  # 예상 밖 입력도 미처리 예외가 아니라 계약 위반이다
 
 
-def _build_search_spec(spec: SearchSpec, rules: dict) -> dict:
+def _build_search_spec(spec: SearchSpec, rules: dict, contract: Contract) -> dict:
     excluded = list(dict.fromkeys(spec.excluded_ids))
     try:
         canonical_ids(excluded)
@@ -615,27 +672,33 @@ def _build_search_spec(spec: SearchSpec, rules: dict) -> dict:
     genre_identities = spec.conditions.get("genreIds") or []
     mapping_version = rules["mappingVersion"]
     body = {
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": contract.contract_version,
         "mapping_version": mapping_version,
-        "policy_version": POLICY_VERSION,
+        "policy_version": contract.policy_version,
         "embedding_profile": PROFILE,
         "filter_groups": build_groups(genre_identities, rules),
         "filters": build_filters(spec),
         # 최상위 release_date_ranges(시대를 필수 필터로 쓰는 조건)는 현재 공개 조건에 시대 선택이 없어 보내지 않는다.
         "ott_provider_ids": build_providers(spec, rules),
         "excluded_content_ids": excluded,
-        "preference": build_preference(spec, rules),
+        "preference": build_preference(spec, rules) if contract.version == 2 else v3_preference(spec, rules),
         "region": "KR",
         "offer_type": "flatrate",
         "relevance_limit": RELEVANCE_LIMIT,
         "famous_limit": FAMOUS_LIMIT,
         **build_titles(spec),
     }
-    validate_body(body)  # 조립 경로와 무관하게 최종 spec 전체를 본다. 어긋나면 임베딩·DB 호출 전에 끝난다
+    validate_body(body, contract)  # 조립 경로와 무관하게 최종 spec 전체를 본다. 어긋나면 임베딩·DB 호출 전에 끝난다
     # DB의 기준은 octet_length(p_spec::text)다. jsonb 텍스트와 같은 구분자·비ASCII 표기로 센다(최종 판정은 DB)
     if len(json.dumps(body, ensure_ascii=False).encode()) > SPEC_MAX_BYTES:
         raise violation("SPEC_TOO_LARGE")
     return body
+
+
+def v3_preference(spec: SearchSpec, rules: dict) -> dict:
+    from app.search_v3 import build_preference as build_v3
+
+    return build_v3(spec, rules)
 
 
 # ---------------------------------------------------------------- 응답 검증
@@ -717,6 +780,7 @@ def _bound(key: str, value: int, limit: int) -> bool:
 
 
 def check_row(row: object, slot: str, body: dict, applied: set[str]) -> Candidate:
+    contract = contract_of(body)
     if not isinstance(row, dict) or set(row) != ROW_KEYS or row["slot"] != slot:
         raise violation("ROW_SHAPE")
     parts = row["score_parts"]
@@ -731,7 +795,12 @@ def check_row(row: object, slot: str, body: dict, applied: set[str]) -> Candidat
     semantic, preference, score = parts["semantic"], parts["preference"], row["score"]
     if not -TOLERANCE <= semantic <= 1 + TOLERANCE:
         raise violation("SEMANTIC_RANGE")
-    if not any(
+    if contract.version == 3:
+        from app.search_v3 import preference_ok
+
+        if not preference_ok(preference, body["preference"]):
+            raise violation("PREFERENCE_VALUE")
+    elif not any(
         math.isclose(preference, ok, abs_tol=TOLERANCE, rel_tol=0) for ok in allowed_preferences(body["preference"])
     ):
         raise violation("PREFERENCE_VALUE")
@@ -744,7 +813,7 @@ def check_row(row: object, slot: str, body: dict, applied: set[str]) -> Candidat
         if parts["popularity"] is not None:
             raise violation("FAMOUS_POPULARITY")
         expected = semantic + 0.20 * preference
-    if not math.isclose(score, expected, abs_tol=TOLERANCE, rel_tol=0):
+    if checks_sum(contract) and not math.isclose(score, expected, abs_tol=TOLERANCE, rel_tol=0):
         raise violation("SCORE_SUM")
     for key in ("document_id", "embedding_id"):
         if not isinstance(row[key], str) or not row[key].isascii() or not row[key].isdigit() or row[key][0] == "0":
@@ -821,18 +890,38 @@ def check_title_matches(metadata: dict, body: dict) -> tuple[list[str | None] | 
     return reference, excluded
 
 
+def checks_sum(contract: Contract) -> bool:
+    """점수 합을 검사하는가. v2와 v3 기본 정책만 식을 안다.
+
+    v3의 다른 정책은 응답에 가중치가 없어 합만 건너뛴다(L-253).
+    """
+    if contract.version == 2:
+        return True
+    from app.search_v3 import DEFAULT_POLICY
+
+    return contract.policy_version == DEFAULT_POLICY
+
+
 def check_metadata(raw: dict, body: dict, applied: set[str]) -> dict:
     metadata = raw["metadata"]
+    contract = contract_of(body)
     keys = set(METADATA_KEYS) | ({"title_matches"} if any(key in body for key in TITLE_INPUTS) else set())
+    if contract.version == 3:
+        keys.add("preference_basis")  # v3 정의서 5절: 모든 응답에 있다
     if not isinstance(metadata, dict) or set(metadata) != keys:
         # result.schema.json: additionalProperties false. title_matches는 제목 입력이 있는 요청의 응답에만 있다
         raise violation("METADATA_SHAPE")
     if (
         metadata["mapping_version"] != body["mapping_version"]
-        or metadata["policy_version"] != POLICY_VERSION
+        or metadata["policy_version"] != contract.policy_version
         or metadata["embedding_profile"] != PROFILE
     ):
         raise violation("METADATA_VERSION")
+    if contract.version == 3:
+        from app.search_v3 import basis_ok
+
+        if not basis_ok(metadata["preference_basis"], body["preference"]):
+            raise violation("PREFERENCE_BASIS")
     count, pool = metadata["result_count"], metadata["semantic_pool_size"]
     relevance, famous = raw["relevance"], raw["famous"]
     if (
@@ -875,7 +964,7 @@ def _parse_result(raw: object, body: dict) -> CandidateSet:
     if (
         not isinstance(raw, dict)
         or set(raw) != set(TOP_KEYS)
-        or raw["contract_version"] != CONTRACT_VERSION
+        or raw["contract_version"] != body["contract_version"]
         or raw["status"] != "OK"
         or not isinstance(raw["relevance"], list)
         or not isinstance(raw["famous"], list)
@@ -923,6 +1012,8 @@ def _parse_result(raw: object, body: dict) -> CandidateSet:
             for slot, row in rows
         ],
     }
+    if "preference_basis" in metadata:
+        record["preference_basis"] = metadata["preference_basis"]  # 개수·비율뿐이라 남겨도 된다(작품 ID 없음)
     try:
         return CandidateSet(
             relevance=candidates["relevance"],
@@ -951,7 +1042,9 @@ def stage(started: float, attempts: int) -> dict:
 
 
 class SearchV2Source:
-    """CandidateSource 구현. 임베딩 → v2 호출 → 검증·변환. 마감은 호출한 쪽이 정한 값을 그대로 쓴다."""
+    """CandidateSource 구현. 임베딩 → 검색 함수 호출 → 검증·변환. 마감은 호출한 쪽이 정한 값을 그대로 쓴다.
+
+    부르는 함수(v2·v3)와 정책은 설정이 정한다(`contract_for`). 이름은 v2 때부터 쓰던 것을 그대로 둔다."""
 
     def __init__(self, app: FastAPI, settings: Settings) -> None:
         self.app = app
@@ -963,12 +1056,12 @@ class SearchV2Source:
 
     async def fetch(self, spec: SearchSpec, deadline: datetime) -> CandidateSet:
         remaining(deadline)  # 이미 지났으면 504
-        body = build_search_spec(spec, self.rules())  # 계약에 맞지 않으면 임베딩·DB 호출 전에 끝난다
+        body = build_search_spec(spec, self.rules(), contract_for(self.settings))  # 맞지 않으면 임베딩·DB 전에 끝난다
         started = time.monotonic()
         vector, attempts = await embed(self.app, self.settings, spec.query, deadline, spec.trace)
         embedding = stage(started, attempts)
         started = time.monotonic()
-        raw = await search_v2(self.settings, vector, body, deadline)
+        raw = await call_function(self.settings, vector, body, deadline)
         searched = stage(started, 1)
         result = parse_result(raw, body)
         remaining(deadline)  # 검증하는 동안 마감이 지났으면 정상 후보(또는 정상 0건)로 돌려주지 않고 504로 끝낸다
