@@ -104,6 +104,8 @@ def test_the_default_is_v2_and_v3_uses_the_configured_policy():
         {"search_function": "V3"},
         {"search_policy_v3": ""},
         {"search_policy_v3": "   "},
+        {"search_policy_v3": " rag-rerank-v3"},  # 응답 기록에서 양끝 공백이 지워져 기본 정책처럼 보인다(F-96-001)
+        {"search_policy_v3": "rag-rerank-v3\n"},
         {"search_policy_v3": "x" * 101},
     ],
 )
@@ -112,7 +114,7 @@ def test_bad_function_or_policy_name_stops_at_startup(changes):
         Settings(_env_file=None, **changes)
 
 
-@pytest.mark.parametrize("name", ["rag-rerank-v3:trial", "시험 정책 1", " rag-rerank-v3", "x" * 100])
+@pytest.mark.parametrize("name", ["rag-rerank-v3:trial", "시험 정책 1", "x" * 100])
 def test_any_policy_name_the_function_accepts_is_kept_as_is(name):
     # V28은 공백만인 값과 100자 초과만 거절한다. 이름을 바꾸지 않고 그대로 보내고 응답과 대조한다(F-96-001)
     contract = contract_for(Settings(_env_file=None, search_function="v3", search_policy_v3=name))
@@ -555,6 +557,16 @@ def test_chat_request_sends_clicks_and_country_to_v3(world):
     pref = fake.db_calls[0]["preference"]
     assert pref["clicks"] == [{"content_id": CLICK_A, "weight": 3}] and pref["ignored_content_ids"] == [IGNORED]
     assert pref["country_codes"] == ["KR"] and pref["genre_enabled"] and pref["country_enabled"]
+
+
+@pytest.mark.parametrize("name", ["rag-rerank-v3:trial 한글", "x" * 100])
+def test_policy_name_is_the_same_from_settings_to_the_http_response(world, name):
+    # 설정 → DB 인자 → 응답 대조 → 후보 묶음 → HTTP metadata까지 같은 이름이다(F-96-001)
+    fake, client = world([model_output(), search_picks()])
+    settings = app.dependency_overrides[get_settings]().model_copy(update={"search_policy_v3": name})
+    app.dependency_overrides[get_settings] = lambda: settings
+    data = valid(post(client, body()))
+    assert fake.db_calls[0]["policy_version"] == name and data["metadata"]["policyVersion"] == name
 
 
 def test_v2_setting_receives_clicks_but_ignores_them(world):

@@ -58,7 +58,8 @@ class Settings(BaseSettings):
     # 준비 점검이 실패해도 v2로 자동 전환하지 않는다
     search_function: Literal["v2", "v3"] = "v2"
     # v3 검색에 보낼 정책 이름(v3 정의서 1·4.4절). 정책 이름은 고정하지 않는다(#154 시험에서 바꿔 쓴다). 여기서는 계약의
-    # 형식(공백만은 안 됨, 100자 이하, V28과 같음)만 보고 값은 바꾸지 않는다(DB가 이름을 그대로 대조한다). 정책이
+    # 형식(공백만은 안 됨, 100자 이하, V28과 같음)만 보고 값은 바꾸지 않는다(DB가 이름을 그대로 대조한다). 양끝 공백은
+    # 거절한다: 응답의 정책 이름(Nonblank)이 양끝 공백을 지워 기본 정책과 같은 이름으로 기록될 수 있다(F-96-001). 정책이
     # 있는지·활성인지·v3 식인지는 준비 점검이 확인한다. 기본 정책이 아니면 점수 합 검사만 건너뛴다(L-253)
     search_policy_v3: str = Field(default="rag-rerank-v3", max_length=100)
     # 섞은 질의 벡터에서 기준 작품 쪽의 비중(검색 함수 v2 정의서 3.5절). 함수에는 기본값이 없어 항상 보낸다.
@@ -94,6 +95,8 @@ class Settings(BaseSettings):
     def policy_not_blank(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("SEARCH_POLICY_V3 must not be blank")
+        if value != value.strip():
+            raise ValueError("SEARCH_POLICY_V3 must not start or end with whitespace")
         return value
 
     @model_validator(mode="after")
