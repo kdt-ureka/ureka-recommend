@@ -3,7 +3,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -57,9 +57,10 @@ class Settings(BaseSettings):
     # 확인 → chat의 클릭 요약 전송. 되돌릴 때는 chat 전송을 먼저 끄고 이 값을 v2로 바꾼다(v2는 클릭 요약을 받기만 한다).
     # 준비 점검이 실패해도 v2로 자동 전환하지 않는다
     search_function: Literal["v2", "v3"] = "v2"
-    # v3 검색에 보낼 정책 이름(v3 정의서 1·4.4절). 정책 이름은 고정하지 않는다(#154 시험에서 바꿔 쓴다). 여기서는 형식만
-    # 보고, 정책이 있는지·활성인지·v3 식인지는 준비 점검이 확인한다. 기본 정책이 아니면 점수 합 검사만 건너뛴다(L-253)
-    search_policy_v3: str = Field(default="rag-rerank-v3", pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+    # v3 검색에 보낼 정책 이름(v3 정의서 1·4.4절). 정책 이름은 고정하지 않는다(#154 시험에서 바꿔 쓴다). 여기서는 계약의
+    # 형식(공백만은 안 됨, 100자 이하, V28과 같음)만 보고 값은 바꾸지 않는다(DB가 이름을 그대로 대조한다). 정책이
+    # 있는지·활성인지·v3 식인지는 준비 점검이 확인한다. 기본 정책이 아니면 점수 합 검사만 건너뛴다(L-253)
+    search_policy_v3: str = Field(default="rag-rerank-v3", max_length=100)
     # 섞은 질의 벡터에서 기준 작품 쪽의 비중(검색 함수 v2 정의서 3.5절). 함수에는 기본값이 없어 항상 보낸다.
     reference_weight: float = Field(default=0.5, ge=0, le=1)
     # Gemini 호출 기록(단계·프롬프트 버전·모델·토큰·지연·시도·오류 코드)을 Langfuse에 보낸다(이슈 #61).
@@ -87,6 +88,13 @@ class Settings(BaseSettings):
     legacy_internal_token: SecretStr = Field(
         default=SecretStr(""), validation_alias="INTERNAL_TOKEN", exclude=True, repr=False
     )
+
+    @field_validator("search_policy_v3")
+    @classmethod
+    def policy_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("SEARCH_POLICY_V3 must not be blank")
+        return value
 
     @model_validator(mode="after")
     def use_legacy_internal_token(self) -> "Settings":

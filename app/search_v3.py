@@ -15,6 +15,7 @@
 
 import math
 import re
+from datetime import datetime
 
 from app.candidates import SearchSpec
 from app.search_v2 import (
@@ -30,6 +31,10 @@ from app.search_v2 import (
 
 CONTRACT_VERSION = "rag-search-v3"
 DEFAULT_POLICY = "rag-rerank-v3"  # 정책 표의 출발값(v3 정의서 4.4절). 점수 합 검사는 이 정책의 식만 안다
+# 기본 정책의 취향 = 0.7 × 장르 항 + 0.3 × 국가 항(4절·4.4절). 꺼진 항은 0이라 켜진 항의 비율 합이 취향의 상한이다
+DEFAULT_GENRE_SHARE, DEFAULT_COUNTRY_SHARE = 0.7, 0.3
+# 다른 정책도 V6 제약(의미 + 인지도 = 1)과 취향 비중·취향 값 0~1 때문에 총점은 0~2다(관련도·유명작 모두)
+SCORE_MAX = 2.0
 PREFERENCE_KEYS = frozenset(
     {"genre_ids", "country_codes", "clicks", "ignored_content_ids", "genre_enabled", "country_enabled"}
 )
@@ -89,29 +94,54 @@ def preference_valid(pref: object) -> bool:
     return not {x.lower() for x in clicked} & {x.lower() for x in ignored}
 
 
-def preference_ok(value: float, pref: dict) -> bool:
-    """후보의 취향 점수가 가능한 값인가: 0~1, 장르·국가가 모두 꺼졌으면 0(v3 정의서 4절)."""
+def preference_ok(value: float, pref: dict, policy: str) -> bool:
+    """후보의 취향 점수가 가능한 값인가(v3 정의서 4절): 0~1, 장르·국가가 모두 꺼졌으면 0.
+
+    기본 정책은 켜진 항의 비율 합을 넘지 않는다(장르만 켜면 0.7, 국가만 켜면 0.3). 다른 정책은 항의 비율을 응답에서
+    알 수 없어 0~1만 본다.
+    """
     if not -TOLERANCE <= value <= 1 + TOLERANCE:
         return False
     if not pref["genre_enabled"] and not pref["country_enabled"]:
         return math.isclose(value, 0, abs_tol=TOLERANCE)
+    if policy == DEFAULT_POLICY:
+        limit = DEFAULT_GENRE_SHARE * pref["genre_enabled"] + DEFAULT_COUNTRY_SHARE * pref["country_enabled"]
+        return value <= limit + TOLERANCE
     return True
+
+
+def score_in_range(score: float) -> bool:
+    """점수 합을 검사하지 않는 정책의 총점 범위(0~2)."""
+    return -TOLERANCE <= score <= SCORE_MAX + TOLERANCE
 
 
 def basis_ok(basis: object, pref: dict) -> bool:
     """metadata.preference_basis(v3 정의서 5절): 누른 작품 수, 신뢰도 둘, 기준 비율을 센 시각.
 
-    누른 작품 수는 보낸 클릭 수보다 클 수 없다(작품 표에 없는 ID는 함수가 빼고 센다).
+    누른 작품 수는 보낸 클릭 수보다 클 수 없다(작품 표에 없는 ID는 함수가 빼고 센다). 누른 작품이 0편이면 두 신뢰도는
+    정책과 상관없이 0이다(4.3절). 기준 비율 시각은 실제로 있는 UTC 시각이어야 한다.
     """
-    return (
+    if not (
         isinstance(basis, dict)
         and set(basis) == BASIS_KEYS
-        and is_int(basis["clicked_count"])
+        and isinstance(basis["base_rates_counted_at"], str)
+        and COUNTED_AT.fullmatch(basis["base_rates_counted_at"]) is not None
+    ):
+        return False
+    try:
+        datetime.strptime(basis["base_rates_counted_at"], "%Y-%m-%dT%H:%M:%SZ")  # 2026-02-30·99시 같은 값
+    except ValueError:
+        return False
+    if basis["clicked_count"] == 0 and not all(
+        is_number(basis[key]) and math.isclose(basis[key], 0, abs_tol=TOLERANCE)
+        for key in ("genre_trust", "country_trust")
+    ):
+        return False
+    return (
+        is_int(basis["clicked_count"])
         and 0 <= basis["clicked_count"] <= len(pref["clicks"])
         and all(
             is_number(basis[key]) and -TOLERANCE <= basis[key] <= 1 + TOLERANCE
             for key in ("genre_trust", "country_trust")
         )
-        and isinstance(basis["base_rates_counted_at"], str)
-        and COUNTED_AT.fullmatch(basis["base_rates_counted_at"]) is not None
     )

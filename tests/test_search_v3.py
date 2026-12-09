@@ -81,7 +81,9 @@ def v3_result(body: dict, relevance=2, famous=2, preference=0.3, basis=None, **r
     raw["metadata"]["policy_version"] = body["policy_version"]
     raw["metadata"]["capabilities"]["filters"] += ["countries_none", "languages_none"]
     sent = len(body["preference"]["clicks"])
-    raw["metadata"]["preference_basis"] = dict({**BASIS, "clicked_count": sent} if basis is None else basis)
+    trust = BASIS["genre_trust"] if sent else 0.0  # 누른 작품이 없으면 신뢰도는 0이다(4.3절)
+    default = {**BASIS, "clicked_count": sent, "genre_trust": trust, "country_trust": trust}
+    raw["metadata"]["preference_basis"] = dict(default if basis is None else basis)
     return raw
 
 
@@ -101,14 +103,24 @@ def test_the_default_is_v2_and_v3_uses_the_configured_policy():
         {"search_function": "v4"},
         {"search_function": "V3"},
         {"search_policy_v3": ""},
-        {"search_policy_v3": " rag-rerank-v3"},
-        {"search_policy_v3": "rag rerank"},
+        {"search_policy_v3": "   "},
         {"search_policy_v3": "x" * 101},
     ],
 )
 def test_bad_function_or_policy_name_stops_at_startup(changes):
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **changes)
+
+
+@pytest.mark.parametrize("name", ["rag-rerank-v3:trial", "시험 정책 1", " rag-rerank-v3", "x" * 100])
+def test_any_policy_name_the_function_accepts_is_kept_as_is(name):
+    # V28은 공백만인 값과 100자 초과만 거절한다. 이름을 바꾸지 않고 그대로 보내고 응답과 대조한다(F-96-001)
+    contract = contract_for(Settings(_env_file=None, search_function="v3", search_policy_v3=name))
+    assert contract.policy_version == name
+    body = v3_body(contract=contract)
+    assert body["policy_version"] == name
+    parse_result(v3_result(body), body)
+    assert contract_for(Settings(_env_file=None, search_policy_v3=name)) == V2  # v2 설정은 이 값을 쓰지 않는다
 
 
 # ------------------------------------------------------------------ v3 입력
@@ -255,7 +267,7 @@ def test_valid_v3_response_becomes_candidates_and_keeps_the_basis():
     body = v3_body(clicks((CLICK_A, 3), (CLICK_B, 1)))
     result = parse_result(v3_result(body, preference=0.6372), body)  # 취향은 연속 값이다
     assert len(result.relevance) == 2 and len(result.famous) == 2 and result.policy_version == "rag-rerank-v3"
-    assert result.search_record["preference_basis"] == {**BASIS, "clicked_count": 2}
+    assert result.search_record["preference_basis"] == {**BASIS, "clicked_count": 2, "country_trust": 0.4}
     assert all(c.content_id.startswith("00000000-0000-4000") for c in result.relevance)
 
 
@@ -279,6 +291,7 @@ BAD_RESULTS = {
     "신뢰도 NaN": lambda r: r["metadata"]["preference_basis"].update(country_trust=math.nan),
     "시각 형식": lambda r: r["metadata"]["preference_basis"].update(base_rates_counted_at="2026-12-09 02:33:23"),
     "시각 null": lambda r: r["metadata"]["preference_basis"].update(base_rates_counted_at=None),
+    "없는 시각": lambda r: r["metadata"]["preference_basis"].update(base_rates_counted_at="2026-02-30T99:99:99Z"),
     "취향 1 초과": lambda r: r["relevance"][0]["score_parts"].update(preference=1.5),
     "취향 음수": lambda r: r["relevance"][0]["score_parts"].update(preference=-0.1),
     "점수 합 틀림": lambda r: r["relevance"][0].update(score=r["relevance"][0]["score"] + 0.01),
@@ -294,12 +307,48 @@ def test_v3_response_outside_the_contract_is_rejected_as_a_whole(name):
     rejected(lambda: parse_result(raw, body))
 
 
+def test_trust_is_zero_when_nothing_was_clicked():
+    # 누른 작품이 0편이면 두 신뢰도는 정책과 상관없이 0이다(정의서 4.3절, F-96-004)
+    for contract in (V3, TRIAL):
+        body = v3_body(contract=contract)
+        parse_result(v3_result(body, basis={**BASIS, "clicked_count": 0, "genre_trust": 0, "country_trust": 0.0}), body)
+        for key in ("genre_trust", "country_trust"):
+            broken = v3_result(
+                body, basis={**BASIS, "clicked_count": 0, "genre_trust": 0, "country_trust": 0, key: 0.9}
+            )
+            rejected(lambda broken=broken, body=body: parse_result(broken, body))
+    # 누른 작품이 있으면 꺼진 항목도 신뢰도를 보낼 수 있다
+    body = v3_body(clicks((CLICK_A, 1)), genre_explicit=True)
+    parse_result(v3_result(body, basis={**BASIS, "clicked_count": 1, "genre_trust": 0.1, "country_trust": 0.1}), body)
+
+
 def test_preference_must_be_zero_when_both_switches_are_off():
     spec = v3_spec(genre_explicit=True).model_copy(update={"filters": {**DEFAULT_FILTERS, "countries": ["KR"]}})
     body = build_search_spec(spec, copy.deepcopy(RULES), V3)
     assert (body["preference"]["genre_enabled"], body["preference"]["country_enabled"]) == (False, False)
     parse_result(v3_result(body, preference=0.0), body)
     rejected(lambda: parse_result(v3_result(body, preference=0.2), body))
+
+
+def switch_body(genre_on: bool, country_on: bool, contract=V3) -> dict:
+    spec = v3_spec(genre_explicit=not genre_on)
+    if not country_on:
+        spec = spec.model_copy(update={"filters": {**DEFAULT_FILTERS, "countries": ["KR"]}})
+    body = build_search_spec(spec, copy.deepcopy(RULES), contract)
+    assert (body["preference"]["genre_enabled"], body["preference"]["country_enabled"]) == (genre_on, country_on)
+    return body
+
+
+@pytest.mark.parametrize("genre_on, country_on, limit", [(True, True, 1.0), (True, False, 0.7), (False, True, 0.3)])
+def test_default_policy_preference_stays_under_the_share_of_the_switched_on_terms(genre_on, country_on, limit):
+    # 기본 정책의 취향 = 0.7 × 장르 항 + 0.3 × 국가 항. 꺼진 항은 0이다(F-96-002)
+    body = switch_body(genre_on, country_on)
+    parse_result(v3_result(body, preference=limit), body)
+    if limit < 1:
+        rejected(lambda: parse_result(v3_result(body, preference=limit + 0.01), body))
+    # 다른 정책은 항의 비율을 알 수 없어 0~1만 본다
+    trial = switch_body(genre_on, country_on, TRIAL)
+    parse_result(v3_result(trial, preference=0.9), trial)
 
 
 def test_other_policies_skip_only_the_score_sum():
@@ -315,6 +364,20 @@ def test_other_policies_skip_only_the_score_sum():
     wrong = v3_result(body)
     wrong["metadata"]["policy_version"] = "rag-rerank-v3"
     rejected(lambda: parse_result(wrong, body))  # 요청과 응답의 정책은 같아야 한다
+
+
+@pytest.mark.parametrize("slot", ["relevance", "famous"])
+def test_other_policies_still_keep_the_total_score_between_zero_and_two(slot):
+    # 의미 + 인지도 = 1(V6), 취향 비중·값 0~1이라 어떤 정책이든 총점은 0~2다(F-96-003)
+    body = v3_body(contract=TRIAL)
+    for score, ok in ((2.0, True), (0.0, True), (2.01, False), (-0.01, False), (1e20, False)):
+        raw = v3_result(body)
+        index = 0 if score >= 1 else -1  # 순서 검사에 걸리지 않게 큰 값은 첫 후보, 작은 값은 마지막 후보에 둔다
+        raw[slot][index]["score"] = score
+        if ok:
+            parse_result(raw, body)
+        else:
+            rejected(lambda raw=raw: parse_result(raw, body))
 
 
 def test_v2_response_checks_are_unchanged_by_v3_fields():

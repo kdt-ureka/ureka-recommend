@@ -798,7 +798,7 @@ def check_row(row: object, slot: str, body: dict, applied: set[str]) -> Candidat
     if contract.version == 3:
         from app.search_v3 import preference_ok
 
-        if not preference_ok(preference, body["preference"]):
+        if not preference_ok(preference, body["preference"], contract.policy_version):
             raise violation("PREFERENCE_VALUE")
     elif not any(
         math.isclose(preference, ok, abs_tol=TOLERANCE, rel_tol=0) for ok in allowed_preferences(body["preference"])
@@ -813,8 +813,14 @@ def check_row(row: object, slot: str, body: dict, applied: set[str]) -> Candidat
         if parts["popularity"] is not None:
             raise violation("FAMOUS_POPULARITY")
         expected = semantic + 0.20 * preference
-    if checks_sum(contract) and not math.isclose(score, expected, abs_tol=TOLERANCE, rel_tol=0):
-        raise violation("SCORE_SUM")
+    if checks_sum(contract):
+        if not math.isclose(score, expected, abs_tol=TOLERANCE, rel_tol=0):
+            raise violation("SCORE_SUM")
+    else:
+        from app.search_v3 import score_in_range
+
+        if not score_in_range(score):
+            raise violation("SCORE_RANGE")  # 식을 몰라도 지켜지는 범위(F-96-003)
     for key in ("document_id", "embedding_id"):
         if not isinstance(row[key], str) or not row[key].isascii() or not row[key].isdigit() or row[key][0] == "0":
             raise violation("TRACE_ID")
