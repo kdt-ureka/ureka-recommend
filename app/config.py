@@ -51,7 +51,9 @@ class Settings(BaseSettings):
     # 켜면 후속 요청의 해석 입력 토큰이 늘어난다(평가에서 약 2.7배). 되돌릴 때는 이 스위치만 끈다.
     followup_marks_enabled: bool = False
     # 질문에서 뺀 나라·원어를 해석의 제외 칸(countriesNone·languagesNone)에 담는다(이슈 #90, 공통 스키마 3절).
-    # 켜면 두 해석 프롬프트가 제외 칸이 있는 버전(interp-v3.3, interp-change-v1.1)으로 바뀐다. 꺼져 있으면 모델
+    # 켜면 첫 요청은 interp-v3.3, 후속 요청은 FOLLOWUP_MARKS_ENABLED가 켜져 있을 때 interp-change-v1.1을 쓴다.
+    # 그 스위치가 꺼져 있으면 후속 요청은 interp-v3.2.1 그대로다(안전장치). FOLLOWUP_MARKS_ENABLED가 켜진 환경에서
+    # 켠다. 꺼져 있으면 모델
     # 입력·응답 형식이 지금과 같고, 이전 해석에 있던 제외 칸은 코드가 이어받기만 한다. 켜는 순서: chat이 두 칸을
     # 받고 저장·복원하도록 배포 → 이 스위치(계약의 배포 순서 ②). 두 칸이 대화에 저장되기 시작한 뒤에는 두 칸을 받는
     # 버전 아래로 내리지 않는다. 검색 함수 v2는 이 필터를 받지 않아 검색에는 넘기지 않는다(안내 없음, 알려진 한계)

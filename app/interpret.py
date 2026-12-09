@@ -105,9 +105,19 @@ EXCLUSION_RESPONSE_SCHEMA = {
 }
 
 
-def prompt_parts(settings: Settings) -> tuple[str, str, dict]:
-    """(버전, 지시문, 응답 형식). 스위치가 꺼져 있으면 지금 해석(interp-v3.2.1) 그대로다."""
-    if settings.exclusion_filters_enabled:
+def uses_exclusion_prompt(settings: Settings, request: RagRequest) -> bool:
+    """이 경로(조건 전체 다시 쓰기)에서 제외 칸이 있는 프롬프트(interp-v3.3)를 쓰는가: 스위치가 켜졌고 첫 요청일 때만.
+
+    이전 해석이 있는 요청은 스위치를 켜도 지금 프롬프트(interp-v3.2.1) 그대로다(안전장치, L-251). 회귀(#90 7단계)에서
+    v3.3이 후속 요청의 "같은 조건 다시"를 새 추천으로 바꿨다(나빠짐 9, 좋아짐 0). 후속 요청의 제외 칸은 바뀐 것만
+    표시하는 경로(interp-change-v1.1, FOLLOWUP_MARKS_ENABLED)가 맡고, 이 경로에서는 코드가 이전 제외 칸을 이어받는다.
+    """
+    return settings.exclusion_filters_enabled and request.previousInterpretation is None
+
+
+def prompt_parts(with_exclusions: bool) -> tuple[str, str, dict]:
+    """(버전, 지시문, 응답 형식). 제외 칸을 쓰지 않으면 지금 해석(interp-v3.2.1) 그대로다."""
+    if with_exclusions:
         return EXCLUSION_PROMPT_VERSION, EXCLUSION_SYSTEM, EXCLUSION_RESPONSE_SCHEMA
     return PROMPT_VERSION, SYSTEM, RESPONSE_SCHEMA
 
@@ -1154,8 +1164,8 @@ async def interpret(
     if followup.applies(request, settings):
         # 이전 추천·수정 해석이 있는 후속 요청: 모델은 바뀐 것만 표시하고 코드가 이전 조건에 적용한다
         return await followup.interpret(app, settings, request, labels, deadline)
-    version, system, schema = prompt_parts(settings)
-    with_exclusions = settings.exclusion_filters_enabled
+    with_exclusions = uses_exclusion_prompt(settings, request)
+    version, system, schema = prompt_parts(with_exclusions)
     raw, metrics = await generate_json(
         app,
         settings,

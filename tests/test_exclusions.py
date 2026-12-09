@@ -76,7 +76,8 @@ def test_exclusion_fields_use_the_same_format_as_the_include_fields(filters):
 
 def test_switch_off_keeps_the_current_prompts_and_schemas():
     assert OFF.exclusion_filters_enabled is False
-    assert interpret.prompt_parts(OFF) == ("interp-v3.2.1", interpret.SYSTEM, interpret.RESPONSE_SCHEMA)
+    assert interpret.prompt_parts(False) == ("interp-v3.2.1", interpret.SYSTEM, interpret.RESPONSE_SCHEMA)
+    assert not interpret.uses_exclusion_prompt(OFF, req())
     assert "countries_none" not in json.dumps(interpret.RESPONSE_SCHEMA)
     assert "countries_none" not in json.dumps(followup.RESPONSE_SCHEMA)
     assert followup.system() == followup.system(with_exclusions=False)
@@ -127,7 +128,7 @@ def test_new_prompts_only_add_the_exclusion_lines():
 def test_prompt_versions_follow_the_switch():
     flagged = req(prev=previous(countries=["KR"]), previousChangeNotApplied=True)
     plain = req(prev=previous(countries=["KR"]))
-    assert interpret.prompt_parts(ON)[0] == "interp-v3.3"
+    assert interpret.prompt_parts(True)[0] == "interp-v3.3"
     assert followup.prompt_version(plain, True) == "interp-change-v1.1"
     assert followup.prompt_version(flagged, True) == "interp-change-v1.1.1"
     assert followup.prompt_version(plain) == "interp-change-v1"
@@ -361,3 +362,28 @@ def test_cantonese_is_not_added_back_once_released():
 def test_cantonese_rule_only_touches_the_exclusion_field():
     state = read_a(req("중국어 영화로 추천해 줘"), out(lang=["zh"]))
     assert state["filters"] == {"languages": ["zh"]}
+
+
+# 안전장치: 조건 전체 다시 쓰기 경로의 후속 요청은 스위치를 켜도 지금 프롬프트 -------------------------------------
+
+
+def test_rewrite_path_uses_the_exclusion_prompt_only_for_first_requests():
+    assert interpret.uses_exclusion_prompt(ON, req()) is True
+    assert interpret.uses_exclusion_prompt(ON, req(prev=previous(countriesNone=["JP"]))) is False
+    assert interpret.uses_exclusion_prompt(ON, req(prev=previous(intent="clarify"))) is False
+
+
+def test_follow_up_without_marks_keeps_the_current_prompt_and_carries_exclusions(real):  # noqa: F811
+    fakes, client = real([out("out_of_scope")], exclusion_filters_enabled=True)
+    payload = body(query="한 편 더 보고 싶다", previousInterpretation=previous(countriesNone=["JP"], countries=["KR"]))
+    data = post(client, payload).json()
+    call = fakes.gemini_calls[0]
+    assert call["systemInstruction"]["parts"][0]["text"] == interpret.SYSTEM
+    assert call["generationConfig"]["responseSchema"] == interpret.RESPONSE_SCHEMA
+    request = RagRequest.model_validate(payload)
+    plain = req("한 편 더 보고 싶다", prev=previous(countries=["KR"]))
+    assert call["contents"][0]["parts"][0]["text"] == interpret.user_input(plain, {})  # main과 같은 입력
+    assert data["metadata"]["promptVersions"]["interpret"] == "interp-v3.2.1"
+    # 이 경로의 refine은 코드가 이전 제외 칸을 이어받는다
+    state = read_a(request, out("refine", country=["KR"]), with_exclusions=False)
+    assert state["filters"]["countriesNone"] == ["JP"]
