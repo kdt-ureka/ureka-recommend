@@ -164,11 +164,13 @@ def test_excluding_a_previously_included_country_narrows_the_include_list():
     assert set(state["conditionSources"]) == {"filters.countriesNone"}  # 빈 포함 칸은 출처와 함께 생략
 
 
-def test_including_a_previously_excluded_country_releases_the_exclusion():
+def test_rewrite_prompt_releases_a_previous_exclusion_by_leaving_it_out():
+    # 조건 전체를 다시 쓰는 제외 칸 프롬프트는 이전 제외를 옮겨 적지 않는 것으로 푼다(이 조합은 지금 쓰지 않는다:
+    # 그 프롬프트는 첫 요청에만 쓴다). 옮겨 적은 채 포함에도 넣으면 모델이 풀지 않은 것이라 제외가 남는다(L-260)
     request = req("일본 영화로 바꿔 줘", prev=previous(countriesNone=["JP"]))
-    # 모델이 제외를 그대로 옮겨 적었어도 이번 질문이 포함으로 말한 쪽이 남는다
+    assert read_a(request, out("refine", country=["JP"]))["filters"] == {"countries": ["JP"]}
     state = read_a(request, out("refine", country=["JP"], countries_none=["JP"]))
-    assert state["filters"] == {"countries": ["JP"]}
+    assert state["filters"] == {"countriesNone": ["JP"]}
 
 
 def test_carried_exclusion_keeps_its_previous_source():
@@ -253,8 +255,13 @@ def test_restart_drops_previous_exclusions():
 
 
 def test_including_a_previously_excluded_country_in_the_marked_path():
+    # 실제 모델 응답(cx4 X4-004, 3회 모두 같음): 일본 제외 칸을 풀고 포함을 일본으로 바꾼다
     request = req("일본 영화로 바꿔 줘", prev=previous(countriesNone=["JP"]))
-    raw = wire(detail_intent="change", set=[add("country", "JP")])
+    raw = wire(
+        detail_intent="change",
+        set=[put("country", "JP")],
+        release=[{**drop("countries_none"), "quote": "일본 영화로 바꿔 줘"}],
+    )
     assert read_b(request, raw).interpretation["filters"] == {"countries": ["JP"]}
 
 
@@ -433,47 +440,68 @@ def test_split_exclusions_reports_dropped_releases():
     assert followup.split_exclusions(raw, "일본도 괜찮아")[3] is False
 
 
-# PR #97 리뷰(박준우 님, L-258): 이번 질문이 제외를 말했으면 이전 목록과 관계없이 제외가 이긴다 ---------------------
+# PR #97 리뷰(박준우 님)·재검토(F-97-004, L-260): 모델이 제외 칸을 보는 경로에서 겹치면 제외가 남는다 ----------------
+# 이전 제외는 모델의 해제 표시(release)로만 풀린다. 모델이 이미 있는 제외를 다시 표시했는지는 따지지 않는다
+# (프롬프트 규칙 11이 이미 있는 값을 다시 쓰지 말라고 해서 믿을 수 없는 신호다)
 
 
 def test_re_excluding_a_previously_excluded_country_in_the_same_question_keeps_the_exclusion():
     # 이전에 일본을 뺀 대화에서 "한국과 일본 영화 중 일본 건 빼고": 포함 KR, 제외 JP가 남아야 한다.
-    # 고치기 전에는 이전 제외에 JP가 있다는 이유로 포함 쪽이 이겨 {"countries": ["KR", "JP"]}가 됐다
+    # 처음 구현에서는 이전 제외에 JP가 있다는 이유로 포함 쪽이 이겨 {"countries": ["KR", "JP"]}가 됐다
     request = req("한국과 일본 영화 중 일본 건 빼고 추천해 줘", prev=previous(countriesNone=["JP"]))
     raw = wire(detail_intent="change", set=[add("country", "KR", "JP"), add("countries_none", "JP")])
     assert read_b(request, raw).interpretation["filters"] == {"countries": ["KR"], "countriesNone": ["JP"]}
 
 
-def test_including_only_still_releases_a_previous_exclusion():
-    # 이번 질문이 제외를 말하지 않고 포함만 말하면("일본 영화로 바꿔 줘") 지금처럼 포함이 이긴다
-    request = req("일본 영화로 바꿔 줘", prev=previous(countriesNone=["JP"], languagesNone=["ja"]))
-    raw = wire(detail_intent="change", set=[add("country", "JP"), add("lang", "ja")])
-    assert read_b(request, raw).interpretation["filters"] == {"countries": ["JP"], "languages": ["ja"]}
+def test_overlap_keeps_the_exclusion_even_when_the_model_does_not_mark_it_again():
+    # 재검토 F-97-004: 모델이 이미 있는 일본 제외를 다시 표시하지 않고(cx4 X4-001에서 3회 중 3회) 포함에 일본을 넣어도
+    # 일본 제외가 남는다. L-258 규칙(다시 표시했을 때만 제외)에서는 {"countries": ["KR", "JP"]}가 됐다
+    request = req("한국과 일본 영화 중 일본 건 빼고 추천해 줘", prev=previous(countriesNone=["JP"]))
+    raw = wire(detail_intent="change", set=[add("country", "KR", "JP")])
+    assert read_b(request, raw).interpretation["filters"] == {"countries": ["KR"], "countriesNone": ["JP"]}
 
 
-def test_re_excluded_language_also_keeps_the_exclusion():
+def test_overlap_keeps_the_language_exclusion_even_when_the_model_does_not_mark_it_again():
     request = req("일본어랑 영어 중에 일본어는 빼고", prev=previous(languagesNone=["ja"]))
+    raw = wire(detail_intent="change", set=[add("lang", "en", "ja")])
+    assert read_b(request, raw).interpretation["filters"] == {"languages": ["en"], "languagesNone": ["ja"]}
+    # 다시 표시해도 같다
     raw = wire(detail_intent="change", set=[add("lang", "en", "ja"), add("lang_none", "ja")])
     assert read_b(request, raw).interpretation["filters"] == {"languages": ["en"], "languagesNone": ["ja"]}
 
 
-def test_held_marks_do_not_count_as_said_exclusions():
-    # 표시 오류로 변경 전체를 보류하면 이번 표시는 말하지 않은 것이다(이전 해석 그대로)
+def test_a_previous_exclusion_is_lifted_only_by_a_release_mark():
+    # 포함만 표시하고 풀지 않으면 제외가 남는다(남은 위험: 모델이 해제를 빠뜨리면 원한 나라가 빠진다. L-260).
+    # 해제를 표시하면 포함이 남는다(원어도 같다)
+    request = req("일본 영화로 바꿔 줘", prev=previous(countriesNone=["JP"], languagesNone=["ja"]))
+    raw = wire(detail_intent="change", set=[put("country", "JP"), put("lang", "ja")])
+    assert read_b(request, raw).interpretation["filters"] == {"countriesNone": ["JP"], "languagesNone": ["ja"]}
+    raw = wire(
+        detail_intent="change",
+        set=[put("country", "JP"), put("lang", "ja")],
+        release=[
+            {**drop("countries_none", "JP"), "quote": "일본 영화로 바꿔 줘"},
+            {**drop("lang_none", "ja"), "quote": "일본 영화로 바꿔 줘"},
+        ],
+    )
+    assert read_b(request, raw).interpretation["filters"] == {"countries": ["JP"], "languages": ["ja"]}
+
+
+def test_held_marks_keep_the_previous_interpretation():
+    # 표시 오류로 변경 전체를 보류하면 이번 표시는 적용하지 않는다(이전 해석 그대로)
     request = req("응", prev=previous(countriesNone=["JP"]))
     raw = wire(detail_intent="agree_unclear", set=[add("countries_none", "JP"), add("country", "JP")])
     result = read_b(request, raw)
     assert result.mark_errors and result.interpretation["filters"] == {"countriesNone": ["JP"]}
 
 
-def test_resolve_said_out_rule_directly():
+def test_resolve_overlap_rule_directly():
     filters = {"countries": ["KR", "JP"], "countriesNone": ["JP"]}
     before = {"countriesNone": ["JP"]}
-    assert exclusions.resolve(filters, before) == {"countries": ["KR", "JP"]}  # 제외를 말하지 않음: 포함이 이김
-    said = {"countriesNone": {"JP"}}
-    assert exclusions.resolve(filters, before, said) == {"countries": ["KR"], "countriesNone": ["JP"]}
-
-
-def test_first_request_naming_a_code_on_both_sides_keeps_the_exclusion_via_said_out():
-    # 첫 질문 경로: 이전 해석이 없으므로 모델이 낸 제외는 모두 이번 질문의 것이다
-    state = read_a(req("한국과 일본 영화 중 일본 건 빼고"), out(country=["KR", "JP"], countries_none=["JP"]))
-    assert state["filters"] == {"countries": ["KR"], "countriesNone": ["JP"]}
+    # 모델이 제외 칸을 못 보는 경로(코드가 이어받음): 새 포함이 이어받은 제외를 이긴다(풀 방법이 그것뿐)
+    assert exclusions.resolve(filters, before, model_sees_exclusions=False) == {"countries": ["KR", "JP"]}
+    # 모델이 제외 칸을 보는 경로: 겹치면 제외가 남는다
+    expected = {"countries": ["KR"], "countriesNone": ["JP"]}
+    assert exclusions.resolve(filters, before, model_sees_exclusions=True) == expected
+    # 이번 질문이 새로 뺀 코드는 어느 경로든 제외가 남는다
+    assert exclusions.resolve(filters, {"countries": ["JP"]}, model_sees_exclusions=False) == expected

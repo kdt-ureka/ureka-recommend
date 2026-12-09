@@ -1136,10 +1136,9 @@ def interpreted(
     if not held:
         # 제외 칸: 이전 값은 위에서 이어받았다(표시하지 않은 필드). 새로 시작이면 이전 값은 버려졌다
         filters = exclusions.apply_marks(filters, added_out, released_out)
-    # 겹침 정리와 빈 칸 생략(5.1절 처리 순서 ②). 새로 시작한 요청은 이전 조건이 없는 것으로 본다
-    # 이번 질문이 제외 칸에 더하기로 표시한 코드(이전에 있던 코드를 다시 표시한 것 포함). 보류한 표시는 말하지 않은 것
-    said_out = {} if held else {name: set(codes) for name, codes in added_out.items()}
-    filters = exclusions.resolve(filters, {} if restart else before_filters, said_out)
+    # 겹침 정리와 빈 칸 생략(5.1절 처리 순서 ②). 새로 시작한 요청은 이전 조건이 없는 것으로 본다.
+    # 제외 칸을 보는 프롬프트면 이전 제외는 모델의 해제 표시로만 풀린다(위 apply_marks). 남은 겹침은 제외가 이긴다
+    filters = exclusions.resolve(filters, {} if restart else before_filters, model_sees_exclusions=with_exclusions)
     confirmed = final_genre_numbers(request, rules)
     filters, effective, sources, ignored = combine(
         request, filters, cleaned, revised, None if held else marks, restart, labels, confirmed
