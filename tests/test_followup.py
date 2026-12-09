@@ -1312,11 +1312,13 @@ def test_prompt_lists_the_genres_and_the_schema_matches_the_marks():
 
 def test_the_module_reads_the_user_sentence_only_to_build_the_model_input():
     # 사용자 문장을 낱말 규칙으로 읽지 않는다. 사용자 문장은 모델 입력을 만들 때와, 모델이 해제의 근거로 옮겨 적은
-    # 구절이 문장에 있는지·인용 부호로 싼 구간 안에만 있는지 대조할 때(뜻은 보지 않는다)만 쓴다
+    # 구절이 문장에 있는지·인용 부호로 싼 구간 안에만 있는지 대조할 때(뜻은 보지 않는다)만 쓴다.
+    # 제외 칸(이슈 #90)의 해제도 같은 근거 구절 대조만 한다(`split_exclusions`)
     source = inspect.getsource(followup)
     uses = [line for line in source.splitlines() if "request.query" in line]
     assert uses == [
         '    lines = [f"<사용자 요청>{request.query}</사용자 요청>"]',
+        '        raw, added_out, released_out, dropped_out = split_exclusions(raw, request.query or "")',
         '        parsed = own_words(parsed, request.query or "")',
         "    checked = quoted(parsed, request.query)",
     ]

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
-from app import condition_notice, conditions, genres
+from app import condition_notice, conditions, exclusions, genres
 from app.config import Settings
 from app.errors import LimitExceeded, SearchError
 from app.genai import generate_json
@@ -23,6 +23,13 @@ from app.schemas import INTERPRETATION_MAX_BYTES, Interpretation, PublicConditio
 PROMPT_VERSION = "interp-v3.2.1"
 PROMPT = (Path(__file__).parent / "prompts" / f"{PROMPT_VERSION}.txt").read_text(encoding="utf-8")
 SYSTEM = PROMPT.replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
+# 제외 칸(countries_none · lang_none)이 있는 버전. EXCLUSION_FILTERS_ENABLED가 켜졌을 때만 쓴다(이슈 #90)
+EXCLUSION_PROMPT_VERSION = "interp-v3.3"
+EXCLUSION_SYSTEM = (
+    (Path(__file__).parent / "prompts" / f"{EXCLUSION_PROMPT_VERSION}.txt")
+    .read_text(encoding="utf-8")
+    .replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
+)
 INTENTS = ("recommend", "refine", "clarify", "title_search", "out_of_scope")
 MEDIA = ("", "movie", "series", "variety", "tv")
 RATINGS = ("ALL", "12", "15", "19")
@@ -85,6 +92,34 @@ RESPONSE_SCHEMA = {
     },
 }
 RESPONSE_SCHEMA["required"] = list(RESPONSE_SCHEMA["properties"])
+# 제외 칸이 있는 응답 형식. 두 칸은 lang 바로 뒤에 둔다(프롬프트의 필드 순서와 같다)
+_EXCLUSION_FILTERS = {}
+for _name, _value in FILTER_SCHEMA["properties"].items():
+    _EXCLUSION_FILTERS[_name] = _value
+    if _name == "lang":
+        _EXCLUSION_FILTERS.update({wire: _strings() for wire in exclusions.WIRE})
+EXCLUSION_FILTER_SCHEMA = {"type": "OBJECT", "properties": _EXCLUSION_FILTERS, "required": list(_EXCLUSION_FILTERS)}
+EXCLUSION_RESPONSE_SCHEMA = {
+    **RESPONSE_SCHEMA,
+    "properties": {**RESPONSE_SCHEMA["properties"], "filters": EXCLUSION_FILTER_SCHEMA},
+}
+
+
+def uses_exclusion_prompt(settings: Settings, request: RagRequest) -> bool:
+    """이 경로(조건 전체 다시 쓰기)에서 제외 칸이 있는 프롬프트(interp-v3.3)를 쓰는가: 스위치가 켜졌고 첫 요청일 때만.
+
+    이전 해석이 있는 요청은 스위치를 켜도 지금 프롬프트(interp-v3.2.1) 그대로다(안전장치, L-251). 회귀(#90 7단계)에서
+    v3.3이 후속 요청의 "같은 조건 다시"를 새 추천으로 바꿨다(나빠짐 9, 좋아짐 0). 후속 요청의 제외 칸은 바뀐 것만
+    표시하는 경로(interp-change-v1.1, FOLLOWUP_MARKS_ENABLED)가 맡고, 이 경로에서는 코드가 이전 제외 칸을 이어받는다.
+    """
+    return settings.exclusion_filters_enabled and request.previousInterpretation is None
+
+
+def prompt_parts(with_exclusions: bool) -> tuple[str, str, dict]:
+    """(버전, 지시문, 응답 형식). 제외 칸을 쓰지 않으면 지금 해석(interp-v3.2.1) 그대로다."""
+    if with_exclusions:
+        return EXCLUSION_PROMPT_VERSION, EXCLUSION_SYSTEM, EXCLUSION_RESPONSE_SCHEMA
+    return PROMPT_VERSION, SYSTEM, RESPONSE_SCHEMA
 
 
 @dataclass
@@ -152,8 +187,13 @@ def genre_names(ids: list[int]) -> list[str]:
     return [n for n in genres.COMMON_GENRES if n in names]
 
 
-def previous_text(previous: Interpretation) -> str:
-    """이전 해석을 프롬프트 출력과 같은 snake_case JSON으로(프롬프트 전략 3-1 `<이전 조건>`)."""
+def previous_text(previous: Interpretation, with_exclusions: bool = False) -> str:
+    """이전 해석을 프롬프트 출력과 같은 snake_case JSON으로(프롬프트 전략 3-1 `<이전 조건>`).
+
+    `with_exclusions`는 제외 칸이 있는 프롬프트에 보낼 때다. 그때만, 값이 있는 제외 칸을 country · lang 뒤에 넣는다.
+    빈 칸은 넣지 않는다: 회귀(#90 7단계)에서 빈 두 칸이 늘 붙은 입력이 "같은 조건 다시"를 새 추천으로 바꿨다. 제외가
+    없는 대화의 입력은 스위치가 꺼졌을 때와 글자 하나 다르지 않다.
+    """
     data = previous.filters.model_dump(exclude_unset=True)
     filters = {"media": data.get("media", "")}
     for key, name in (("genresAny", "genres_any"), ("genresAll", "genres_all"), ("genresNone", "genres_none")):
@@ -169,6 +209,10 @@ def previous_text(previous: Interpretation) -> str:
     filters["rating_max"] = data.get("ratingMax")
     filters["country"] = data.get("countries", [])
     filters["lang"] = data.get("languages", [])
+    if with_exclusions:
+        for wire, name in exclusions.WIRE.items():
+            if data.get(name):
+                filters[wire] = data[name]
     state = {
         "intent": previous.intent,
         "filters": filters,
@@ -182,7 +226,7 @@ def previous_text(previous: Interpretation) -> str:
     return json.dumps(state, ensure_ascii=False, separators=(",", ":"))
 
 
-def user_input(request: RagRequest, labels: dict[str, dict[str, str]]) -> str:
+def user_input(request: RagRequest, labels: dict[str, dict[str, str]], with_exclusions: bool = False) -> str:
     selected = {
         **request.conditions.model_dump(exclude_unset=True),
         **request.finalOverrides.model_dump(exclude_unset=True),
@@ -192,7 +236,7 @@ def user_input(request: RagRequest, labels: dict[str, dict[str, str]]) -> str:
     if screen:
         lines.append(f"<선택 조건>{screen}</선택 조건>")
     if request.previousInterpretation is not None:
-        lines.append(f"<이전 조건>{previous_text(request.previousInterpretation)}</이전 조건>")
+        lines.append(f"<이전 조건>{previous_text(request.previousInterpretation, with_exclusions)}</이전 조건>")
     return "\n".join(lines)
 
 
@@ -235,6 +279,8 @@ def _shape_ok(raw: dict, source: dict) -> bool:
         and isinstance(source.get("kids_safe"), bool)
         and (source.get("rating_max") is None or isinstance(source.get("rating_max"), str))
         and "rating_max" in source
+        # 제외 칸은 그 칸이 있는 응답 형식에서만 온다. 있으면 문자열 배열이어야 한다
+        and all(key not in source or _is_string_list(source[key]) for key in exclusions.WIRE)
     )
 
 
@@ -305,6 +351,10 @@ def clean(raw: dict, zero_ok: frozenset[str] = frozenset()) -> tuple[str, dict, 
         filters["countries"] = list(dict.fromkeys(countries))
     if languages:
         filters["languages"] = list(dict.fromkeys(languages))
+    for wire, name in exclusions.WIRE.items():
+        values = exclusions.codes(source.get(wire), upper=name == "countriesNone")
+        if values:
+            filters[name] = values
     for key, camel in (
         ("people", "people"),
         ("reference_titles", "referenceTitles"),
@@ -847,7 +897,25 @@ def _keep_supported(request: RagRequest, before: dict, effective: dict, held: di
     이 요청에서 지원 조건을 이름으로 풀겠다는 말은 대상 불명 안내로 끝나 여기까지 오지 않는다(`target_unspecified`).
     장르·인물 이름 해제와 미지원 조건 종류는 hold_unsupported·restore_dropped가 앞에서 처리했다.
     """
+    # 이번 질문이 제외 칸에 새로 넣은 코드는 포함 목록에 다시 합치지 않는다(공통 스키마 5.1절, docs #160).
+    # 제외 칸 자체도 지원 조건이라 이전 값을 원소 단위로 보존한다.
+    # 지금은 실행되지 않는 방어 코드다(리뷰 F-97-003): 이 함수는 이전 해석이 있는 요청에서만 돌고, 그런 요청은
+    # 제외 칸이 있는 프롬프트를 쓰지 않는다(`uses_exclusion_prompt`). 그래서 모델 출력에 이번 질문의 제외 칸이 없고,
+    # 이전 제외 칸은 `_interpreted`의 `exclusions.carry`가 붙인다.
+    # 이 경로에도 제외 칸 프롬프트를 쓰게 되면 그때 동작한다
+    said_out = {
+        included: {code for code in held.get(excluded, []) if code not in (before.get(excluded) or [])}
+        for included, excluded in exclusions.PAIRS
+    }
     for key in SUPPORTED_LIST_KEYS:
+        if before.get(key):
+            kept = [code for code in before[key] if code not in said_out[key]]
+            merged = list(dict.fromkeys([*kept, *held.get(key, [])]))
+            if merged:
+                held[key] = merged
+            else:
+                held.pop(key, None)
+    for key in exclusions.FIELDS:
         if before.get(key):
             held[key] = list(dict.fromkeys([*before[key], *held.get(key, [])]))
     if "TV_RUNTIME_UNSUPPORTED" not in released:
@@ -865,7 +933,7 @@ def _keep_supported(request: RagRequest, before: dict, effective: dict, held: di
                 held[camel] = value
     handled = {"scopeNote", "referenceTitles", "excludeTitles", "people", *GENRE_KEYS, "runtimeMin", "runtimeMax"}
     for key, value in before.items():
-        if key in handled or key in SUPPORTED_LIST_KEYS:
+        if key in handled or key in SUPPORTED_LIST_KEYS or key in exclusions.FIELDS:
             continue
         if key == "media" and "TV_RUNTIME_UNSUPPORTED" in released:
             continue  # TV 시간을 푼 요청의 매체 처리는 hold_unsupported가 한다
@@ -1100,23 +1168,29 @@ async def interpret(
     if followup.applies(request, settings):
         # 이전 추천·수정 해석이 있는 후속 요청: 모델은 바뀐 것만 표시하고 코드가 이전 조건에 적용한다
         return await followup.interpret(app, settings, request, labels, deadline)
+    with_exclusions = uses_exclusion_prompt(settings, request)
+    version, system, schema = prompt_parts(with_exclusions)
     raw, metrics = await generate_json(
         app,
         settings,
-        SYSTEM,
-        user_input(request, labels),
-        RESPONSE_SCHEMA,
+        system,
+        user_input(request, labels, with_exclusions),
+        schema,
         deadline,
-        label=("interpret", PROMPT_VERSION),
+        label=("interpret", version),
         trace_output=True,  # 모델 출력 원문은 LANGFUSE_CAPTURE_TEXT가 켜진 로컬·평가에서만 추적에 실린다
     )
     track = {"intent": None}  # 상한을 잰 시점의 최종 intent(되묻기를 refine으로 바꾼 뒤 값)
     try:
-        return _interpreted(request, raw, metrics, track)
+        result = _interpreted(request, raw, metrics, track, with_exclusions)
     except LimitExceeded:
         if _limit_notice_allowed(settings, request, track["intent"]):
-            return _change_notice(request, metrics, condition_notice.LIMIT_EXCEEDED)
+            notice = _change_notice(request, metrics, condition_notice.LIMIT_EXCEEDED)
+            notice.prompt_version = version
+            return notice
         raise  # 그 밖의 상한 초과는 값을 자르거나 검색하지 않고 검색 전 502(5.1절)
+    result.prompt_version = version
+    return result
 
 
 def _limit_notice_allowed(settings: Settings, request: RagRequest, intent: object) -> bool:
@@ -1142,7 +1216,9 @@ def _change_notice(request: RagRequest, metrics: dict | None, code: str) -> Inte
     return Interpreted(previous.model_dump(exclude_unset=True), "", [], metrics, change_code=code)
 
 
-def _interpreted(request: RagRequest, raw: dict, metrics: dict | None, track: dict) -> Interpreted:
+def _interpreted(
+    request: RagRequest, raw: dict, metrics: dict | None, track: dict, with_exclusions: bool = False
+) -> Interpreted:
     # 형식·필드 검증(502)은 여기서 먼저 끝난다. 목록 길이는 세지 않는다(상한은 최종 조건에서 잰다)
     intent, filters, semantic, question = clean(raw, zero_runtime_keys(request))
     track["intent"] = intent
@@ -1185,6 +1261,12 @@ def _interpreted(request: RagRequest, raw: dict, metrics: dict | None, track: di
             fallback = strip_titles(previous.semanticQuery, released, kept_titles)
             fallback = strip_episode(fallback) if episode_released else fallback
         semantic = fallback or (DEFAULT_SEMANTIC if (released or episode_released) else request.query or "")
+    previous_filters = previous.filters.model_dump(exclude_unset=True) if previous else {}
+    if not with_exclusions and intent == "refine":
+        # 모델이 제외 칸을 보지 못했다(스위치 꺼짐). 이전 해석에 있던 제외 칸은 사용자가 풀 때까지 이어진다(3절)
+        filters = exclusions.carry(filters, previous_filters)
+    # 겹침 정리와 빈 칸 생략(5.1절 처리 순서 ②). 제외 칸 프롬프트는 첫 요청에만 쓴다(`uses_exclusion_prompt`)
+    filters = exclusions.resolve(filters, previous_filters, model_sees_exclusions=with_exclusions)
     filters, effective, sources, ignored = combine(request, intent, filters)
     interpretation = {
         "schemaVersion": "interpretation-v1",

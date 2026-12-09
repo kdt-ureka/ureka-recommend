@@ -118,6 +118,14 @@ class Filters(StrictModel):
     languages: (
         Annotated[list[Annotated[str, StringConstraints(pattern=r"^[a-z]{2}$")]], Field(max_length=100)] | None
     ) = None
+    # 질문에서 뺀 나라·원어(공통 스키마 3절, docs #160). 형식은 countries·languages와 같다. 스위치와 상관없이 받는다
+    # (chat이 저장한 해석을 이전 해석으로 돌려보낸다). 만드는 것은 EXCLUSION_FILTERS_ENABLED가 켜졌을 때뿐이다
+    countriesNone: (
+        Annotated[list[Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]], Field(max_length=100)] | None
+    ) = None
+    languagesNone: (
+        Annotated[list[Annotated[str, StringConstraints(pattern=r"^[a-z]{2}$")]], Field(max_length=100)] | None
+    ) = None
     releaseYearMin: int | None = Field(default=None, ge=1, le=9999)
     releaseYearMax: int | None = Field(default=None, ge=1, le=9999)
     seasonsMin: int | None = Field(default=None, ge=0)

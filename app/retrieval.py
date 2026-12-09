@@ -12,7 +12,7 @@ from datetime import datetime
 
 from fastapi import FastAPI
 
-from app import conditions, readiness
+from app import conditions, exclusions, readiness
 from app.candidates import SearchSpec
 from app.config import Settings
 from app.errors import SearchError
@@ -193,7 +193,9 @@ def build_spec(
         genre_explicit, era_explicit = explicit_flags(request, state)
     return SearchSpec(
         query=state["semanticQuery"],
-        filters=dict(state["filters"]),
+        # 질문에서 뺀 나라·원어는 검색 함수 v2가 받지 않는다. 해석에는 남기고 검색 입력에서만 뺀다(안내 없음,
+        # 공통 스키마 3절의 알려진 한계, L-245). v3 호출을 준비할 때 함수가 지원하면 넘기도록 바꾼다
+        filters={key: value for key, value in state["filters"].items() if key not in exclusions.FIELDS},
         conditions=dict(effective),
         # 검색과 보충(recommend())이 같은 함수·같은 입력으로 만든 하나의 제외 목록을 쓴다(docs#55)
         excluded_ids=conditions.exclusion_ids(request.excludedContentIds, request.watchedContentIds, effective),

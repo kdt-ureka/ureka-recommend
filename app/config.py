@@ -63,6 +63,14 @@ class Settings(BaseSettings):
     # 있는지·활성인지·v3 식인지는 준비 점검이 확인한다. 기본 정책이 아니면 점수 합 검사만 건너뛴다(L-253)
     # v2를 고른 환경은 이 값을 쓰지 않으므로 검사하지 않는다(v3에서 v2로 되돌릴 때 이 값 때문에 시작이 막히지 않게)
     search_policy_v3: str = "rag-rerank-v3"
+    # 질문에서 뺀 나라·원어를 해석의 제외 칸(countriesNone·languagesNone)에 담는다(이슈 #90, 공통 스키마 3절).
+    # 켜면 첫 요청은 interp-v3.3, 후속 요청은 FOLLOWUP_MARKS_ENABLED가 켜져 있을 때 interp-change-v1.1을 쓴다.
+    # 그 스위치가 꺼져 있으면 후속 요청은 interp-v3.2.1 그대로다(안전장치). FOLLOWUP_MARKS_ENABLED가 켜진 환경에서
+    # 켠다. 꺼져 있으면 모델
+    # 입력·응답 형식이 지금과 같고, 이전 해석에 있던 제외 칸은 코드가 이어받기만 한다. 켜는 순서: chat이 두 칸을
+    # 받고 저장·복원하도록 배포 → 이 스위치(계약의 배포 순서 ②). 두 칸이 대화에 저장되기 시작한 뒤에는 두 칸을 받는
+    # 버전 아래로 내리지 않는다. 검색 함수 v2는 이 필터를 받지 않아 검색에는 넘기지 않는다(안내 없음, 알려진 한계)
+    exclusion_filters_enabled: bool = False
     # 섞은 질의 벡터에서 기준 작품 쪽의 비중(검색 함수 v2 정의서 3.5절). 함수에는 기본값이 없어 항상 보낸다.
     reference_weight: float = Field(default=0.5, ge=0, le=1)
     # Gemini 호출 기록(단계·프롬프트 버전·모델·토큰·지연·시도·오류 코드)을 Langfuse에 보낸다(이슈 #61).

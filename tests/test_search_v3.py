@@ -611,6 +611,18 @@ def test_carried_include_country_turns_the_country_term_off_in_the_marked_path(w
     assert fake.db_calls[0]["preference"]["country_enabled"] is False
 
 
+def test_carried_exclusion_only_keeps_the_country_term_on_and_is_not_sent_yet(world):
+    # 이전 해석에 뺀 나라만 있으면(#90) 국가 항은 켜 둔다(L-254). 제외 필터를 v3에 넘기는 일은 #90 후속이라 아직 빠진다
+    previous = interpretation(intent="refine", filters={"countriesNone": ["JP"]}, semanticQuery="잔잔한 영화")
+    previous["conditionSources"] = {"filters.countriesNone": "CURRENT_TEXT"}
+    reply = model_output(intent="refine")
+    fake, client = world([reply, search_picks()])
+    valid(post(client, body(query="더 보여 줘", previousInterpretation=previous)))
+    sent = fake.db_calls[0]
+    assert "countries" not in sent["filters"] and "countries_none" not in sent["filters"]
+    assert sent["preference"]["country_enabled"] is True
+
+
 # ------------------------------------------------------------------ 클릭 작품 ID가 밖으로 나가지 않는다
 
 

@@ -10,6 +10,7 @@ def followup_marks_off_by_default(monkeypatch):
     # 검색 함수 선택도 기본값(v2)에서 시작한다(이슈 #96)
     monkeypatch.delenv("SEARCH_FUNCTION", raising=False)
     monkeypatch.delenv("SEARCH_POLICY_V3", raising=False)
+    monkeypatch.delenv("EXCLUSION_FILTERS_ENABLED", raising=False)  # 제외 칸 스위치도 기본값(꺼짐)에서 시작한다
 
 
 @pytest.fixture
