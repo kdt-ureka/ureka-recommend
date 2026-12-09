@@ -29,7 +29,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
-from app import condition_notice, conditions, genres, prompt_examples, revise
+from app import condition_notice, conditions, exclusions, genres, prompt_examples, revise
 from app import interpret as base
 from app.config import Settings
 from app.errors import SearchError
@@ -51,10 +51,21 @@ EXAMPLES = prompt_examples.load(PROMPT_VERSION)
 NOT_APPLIED_VERSION = "interp-change-v1.0.1"
 NOT_APPLIED_NOTE = (Path(__file__).parent / "prompts" / f"{NOT_APPLIED_VERSION}.txt").read_text(encoding="utf-8")
 NOT_APPLIED = "CHANGE_NOT_APPLIED"
+# 제외 칸(countries_none · lang_none)이 있는 규칙. EXCLUSION_FILTERS_ENABLED가 켜졌을 때만 쓴다(이슈 #90).
+# 예시(`interp-change-v1.examples.yaml`)와 덧붙이는 문단(`interp-change-v1.0.1.txt`)은 v1의 것을 그대로 쓴다
+EXCLUSION_PROMPT_VERSION = "interp-change-v1.1"
+EXCLUSION_RULES = (
+    (Path(__file__).parent / "prompts" / f"{EXCLUSION_PROMPT_VERSION}.txt")
+    .read_text(encoding="utf-8")
+    .replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
+)
+EXCLUSION_NOT_APPLIED_VERSION = "interp-change-v1.1.1"  # v1.1의 규칙·예시 + v1.0.1의 문단
 
 
-def prompt_version(request: RagRequest) -> str:
+def prompt_version(request: RagRequest, with_exclusions: bool = False) -> str:
     """이 요청의 해석에 쓰는 지시문의 버전 이름(응답의 promptVersions.interpret와 호출 기록에 남는다)."""
+    if with_exclusions:
+        return EXCLUSION_NOT_APPLIED_VERSION if request.previousChangeNotApplied else EXCLUSION_PROMPT_VERSION
     return NOT_APPLIED_VERSION if request.previousChangeNotApplied else PROMPT_VERSION
 
 
@@ -98,6 +109,11 @@ RESPONSE_SCHEMA = {
     },
 }
 RESPONSE_SCHEMA["required"] = list(RESPONSE_SCHEMA["properties"])
+# 제외 칸이 있는 응답 형식: set과 release의 필드 이름에 두 칸을 더한다(값은 다른 목록 필드와 같은 문자열 배열)
+EXCLUSION_RESPONSE_SCHEMA = copy.deepcopy(RESPONSE_SCHEMA)
+for _part in ("set", "release"):
+    _field = EXCLUSION_RESPONSE_SCHEMA["properties"][_part]["items"]["properties"]["field"]
+    _field["enum"] = [*_field["enum"], *exclusions.WIRE]
 
 RUNTIME_PAIRS = (("runtimeMin", "minRuntimeMinutes"), ("runtimeMax", "maxRuntimeMinutes"))
 # 응답 필터 이름(camelCase) → 표시 필드 이름(snake_case)
@@ -166,7 +182,7 @@ def notice_text(request: RagRequest) -> str:
     return request.previousConditionNoticeCode or "없음"
 
 
-def user_input(request: RagRequest, labels: dict[str, dict[str, str]]) -> str:
+def user_input(request: RagRequest, labels: dict[str, dict[str, str]], with_exclusions: bool = False) -> str:
     selected = {
         **request.conditions.model_dump(exclude_unset=True),
         **request.finalOverrides.model_dump(exclude_unset=True),
@@ -176,7 +192,7 @@ def user_input(request: RagRequest, labels: dict[str, dict[str, str]]) -> str:
     if screen:
         lines.append(f"<선택 조건>{screen}</선택 조건>")
     assert request.previousInterpretation is not None  # applies가 확인한다
-    lines.append(f"<이전 조건>{previous_text(request.previousInterpretation)}</이전 조건>")
+    lines.append(f"<이전 조건>{previous_text(request.previousInterpretation, with_exclusions)}</이전 조건>")
     carried = carried_genre_names(request, labels)
     if carried:
         # 이전 공개 조건에만 있는 장르는 <이전 조건>의 필터에도 <선택 조건>에도 없다. 보여 주지 않으면 모델이
@@ -211,13 +227,18 @@ def shown_genres(request: RagRequest, labels: dict[str, dict[str, str]]) -> list
 
 
 @functools.cache
-def system(found: frozenset[str] = frozenset(prompt_examples.SITUATIONS), not_applied: bool = False) -> str:
+def system(
+    found: frozenset[str] = frozenset(prompt_examples.SITUATIONS),
+    not_applied: bool = False,
+    with_exclusions: bool = False,
+) -> str:
     """모델에 보내는 지시문: 규칙 + 이 상황의 예시. 상황을 주지 않으면 예시를 모두 붙인 글이다.
 
     `not_applied`는 직전 변경이 적용되지 않은 요청이다. 그 요청에만 끝에 문단 하나를 덧붙인다. 다른 요청의 지시문은
-    글자 하나 바뀌지 않는다.
+    글자 하나 바뀌지 않는다. `with_exclusions`는 규칙만 제외 칸이 있는 버전으로 바꾼다(예시·문단은 같다).
     """
-    text = RULES + "\n" + prompt_examples.render(prompt_examples.pick(EXAMPLES, found))
+    rules = EXCLUSION_RULES if with_exclusions else RULES
+    text = rules + "\n" + prompt_examples.render(prompt_examples.pick(EXAMPLES, found))
     return text + "\n" + NOT_APPLIED_NOTE if not_applied else text
 
 
@@ -256,9 +277,9 @@ def previous_runtime(previous: Interpretation) -> dict:
     return out
 
 
-def previous_text(previous: Interpretation) -> str:
+def previous_text(previous: Interpretation, with_exclusions: bool = False) -> str:
     """`<이전 조건>` 입력. 지금 해석과 같은 형식이고, 시간 경계만 효력이 있던 값(`previous_runtime`)으로 맞춘다."""
-    state = json.loads(base.previous_text(previous))
+    state = json.loads(base.previous_text(previous, with_exclusions))
     runtime = previous_runtime(previous)
     for snake in revise.RUNTIME_FIELDS:
         state["filters"][snake] = runtime.get(snake)
@@ -508,6 +529,79 @@ def own_words(marks: revise.Marks, query: str) -> revise.Marks:
     checked = copy.copy(marks)
     checked.releases = kept
     return checked
+
+
+def split_exclusions(raw: object, query: str) -> tuple[object, dict, dict, bool]:
+    """(제외 칸 표시를 뺀 응답, 더한 코드, 푼 코드, 근거 없어 버린 해제가 있는가).
+
+    제외 칸 표시는 `revise`를 거치지 않고 코드가 따로 적용한다.
+
+    - set은 add·replace 모두 더하기다(값은 `exclusions.codes`로 정리). replace도 이전 제외를 지우지 않는다: 이전 제외는
+      근거 구절을 통과한 release로만 풀린다(L-262). replace는 근거 구절이 없어 "일본은 빼고 미국도 빼줘"에서 모델이
+      `replace [US]`만 내면 사용자가 풀지 않은 일본 제외가 사라졌다(Codex 재검토 F-97-006).
+    - release는 근거 구절이 사용자 문장에 있을 때만 적용한다(`quoted`와 같은 대조). 값이 빈 배열이면 그 칸 전체를 푼다.
+      근거가 없어 버린 해제가 있었는지 넷째 값으로 돌려준다. 직전 변경이 적용되지 않은 요청에서는 다른 칸의 근거 없는
+      해제와 같이 변경 전체를 보류한다(`interpreted`의 `partial`, 공통 스키마 5.1절). 다른 후속 요청은 그 해제만 버린다.
+    - 형식이 어긋나면 502(`revise.parse_wire`와 같다). 응답 전체의 형식 검사는 `parse_wire`가 이어서 한다.
+    - 해제 표시가 제외 칸뿐이었으면 세부 의도 release를 change로 읽는다(남은 해제가 없어 표시 오류로 보류되지 않게).
+    """
+    if not isinstance(raw, dict) or not isinstance(raw.get("set"), list) or not isinstance(raw.get("release"), list):
+        return raw, {}, {}, False  # parse_wire가 형식 오류로 끝낸다
+
+    def strings(value: object) -> bool:
+        return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+    def bad() -> SearchError:
+        return SearchError(502, "AI_UPSTREAM_ERROR")
+
+    added: dict[str, list[str]] = {}
+    released: dict[str, list[str] | None] = {}
+    dropped = False
+    sets, releases = [], []
+    sentence = _letters(query)
+    for item in raw["set"]:
+        if not isinstance(item, dict) or item.get("field") not in exclusions.WIRE:
+            sets.append(item)
+            continue
+        if set(item) != {"field", "op", "value"} or item["op"] not in revise.OPS or not strings(item["value"]):
+            raise bad()
+        name = exclusions.WIRE[item["field"]]
+        values = exclusions.codes(item["value"], upper=name == "countriesNone")
+        added[name] = list(dict.fromkeys([*added.get(name, []), *values]))
+    for item in raw["release"]:
+        if not isinstance(item, dict) or item.get("field") not in exclusions.WIRE:
+            releases.append(item)
+            continue
+        if set(item) != {"field", "value", "quote"} or not isinstance(item["quote"], str) or not strings(item["value"]):
+            raise bad()
+        quote = _letters(item["quote"])
+        if len(quote) < QUOTE_MIN or quote not in sentence:
+            dropped = True
+            continue  # 근거 구절이 문장에 없는 해제는 버린다. 이전 값이 남는다
+        name = exclusions.WIRE[item["field"]]
+        if not item["value"]:
+            released[name] = None
+        elif released.get(name, []) is not None:
+            values = exclusions.codes(item["value"], upper=name == "countriesNone")
+            released[name] = list(dict.fromkeys([*(released.get(name) or []), *values]))
+    if len(sets) == len(raw["set"]) and len(releases) == len(raw["release"]):
+        return raw, added, released, dropped
+    out = {**raw, "set": sets, "release": releases}
+    if out.get("detail_intent") == "release" and not releases and len(releases) != len(raw["release"]):
+        out["detail_intent"] = "change"
+    return out, added, released, dropped
+
+
+def record_exclusions(changes: dict, before: dict, after: dict) -> None:
+    """제외 칸이 실제로 바뀐 것을 변경 기록에 남긴다(평가·추적용, 응답에는 싣지 않는다). 표시 필드 이름으로 적는다."""
+    for wire, name in exclusions.WIRE.items():
+        old, new = before.get(name) or [], after.get(name) or []
+        more = [code for code in new if code not in old]
+        gone = [code for code in old if code not in new]
+        if more:
+            changes.setdefault("added", {})[wire] = more
+        if gone:
+            changes.setdefault("released", {})[wire] = gone
 
 
 def settle(marks: revise.Marks) -> revise.Marks:
@@ -962,10 +1056,22 @@ def _semantic(
 
 
 def interpreted(
-    request: RagRequest, raw: dict, metrics: dict | None, track: dict, labels: dict, rules: dict | None = None
+    request: RagRequest,
+    raw: dict,
+    metrics: dict | None,
+    track: dict,
+    labels: dict,
+    rules: dict | None = None,
+    with_exclusions: bool = False,
 ) -> base.Interpreted:
     previous = request.previousInterpretation
     assert previous is not None
+    added_out: dict = {}
+    released_out: dict = {}
+    dropped_out = False  # 근거 구절이 문장에 없어 버린 제외 칸 해제가 있다
+    if with_exclusions:
+        # 제외 칸 표시는 따로 떼어 아래에서 적용한다. 스위치가 꺼져 있으면 두 이름은 형식 오류다(응답 형식에 없다)
+        raw, added_out, released_out, dropped_out = split_exclusions(raw, request.query or "")
     # 형식 오류는 여기서 먼저 502. 근거 없는 해제를 버린 뒤 세부 의도 이름을 남은 표시에 맞춘다
     parsed = revise.parse_wire(raw)
     if request.previousChangeNotApplied:
@@ -974,7 +1080,8 @@ def interpreted(
         # 다른 후속 요청의 동작은 그대로다
         parsed = own_words(parsed, request.query or "")
     checked = quoted(parsed, request.query)
-    unquoted = len(checked.releases) != len(parsed.releases)  # 근거 구절이 문장에 없어 버린 해제가 있다
+    # 근거 구절이 문장에 없어 버린 해제가 있다(제외 칸 해제 포함, 리뷰 F-97-001)
+    unquoted = len(checked.releases) != len(parsed.releases) or dropped_out
     marks, revised = apply_marks(request, settle(checked), labels)
     held = bool(revised.mark_errors)  # 표시 오류: 이번 변경 전체를 보류한다(조건·출처·검색 문장·명시 판정 모두)
     # 조건을 바꾸지 않는 요청(같은 조건 다시·동의, 같은 값을 다시 말한 것 포함): 이전 필터와 문장을 그대로 둔다.
@@ -997,7 +1104,7 @@ def interpreted(
         "mark_errors": list(revised.mark_errors),
         "explicit": frozenset(),  # 최종 필터가 정해진 뒤 아래에서 채운다
         "outer_intent": intent,
-        "prompt_version": prompt_version(request),
+        "prompt_version": prompt_version(request, with_exclusions),
     }
     # 직전 변경이 적용되지 않은 요청에서, 근거가 없어 버린 해제가 있으면 남은 표시만 적용하지 않는다. 일반 후속
     # 요청은 그 해제만 버리고 나머지를 적용하지만, 여기서는 요청의 일부만 적용되면 무엇이 적용됐는지 알 수 없다.
@@ -1024,6 +1131,13 @@ def interpreted(
         filters = {key: value for key, value in cleaned.items() if key not in runtime}
     else:
         filters = kept if unchanged else carry_filters(kept, cleaned, revised, marks)
+    before_filters = previous.filters.model_dump(exclude_unset=True)
+    if not held:
+        # 제외 칸: 이전 값은 위에서 이어받았다(표시하지 않은 필드). 새로 시작이면 이전 값은 버려졌다
+        filters = exclusions.apply_marks(filters, added_out, released_out)
+    # 겹침 정리와 빈 칸 생략(5.1절 처리 순서 ②). 새로 시작한 요청은 이전 조건이 없는 것으로 본다.
+    # 제외 칸을 보는 프롬프트면 이전 제외는 모델의 해제 표시로만 풀린다(위 apply_marks). 남은 겹침은 제외가 이긴다
+    filters = exclusions.resolve(filters, {} if restart else before_filters, model_sees_exclusions=with_exclusions)
     confirmed = final_genre_numbers(request, rules)
     filters, effective, sources, ignored = combine(
         request, filters, cleaned, revised, None if held else marks, restart, labels, confirmed
@@ -1072,6 +1186,7 @@ def interpreted(
             changes["released"] = released_now
         else:
             changes.pop("released", None)
+        record_exclusions(changes, {} if restart else before_filters, filters)
     if marks.detail_intent == "change" and not changes and not held and semantic != previous.semanticQuery:
         changes["added"] = {"semanticQuery": semantic}  # 조건 변화 없이 검색 문장만 바뀐 변경(평가 기록용)
     return base.Interpreted(state, question, ignored, metrics, changes=changes, **extras)
@@ -1106,23 +1221,24 @@ def mapping_rules(app: FastAPI, settings: Settings, request: RagRequest) -> dict
 async def interpret(
     app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime
 ) -> base.Interpreted:
+    with_exclusions = settings.exclusion_filters_enabled
     raw, metrics = await generate_json(
         app,
         settings,
-        system(situations(request, labels), bool(request.previousChangeNotApplied)),
-        user_input(request, labels),
-        RESPONSE_SCHEMA,
+        system(situations(request, labels), bool(request.previousChangeNotApplied), with_exclusions),
+        user_input(request, labels, with_exclusions),
+        EXCLUSION_RESPONSE_SCHEMA if with_exclusions else RESPONSE_SCHEMA,
         deadline,
-        label=("interpret", prompt_version(request)),
+        label=("interpret", prompt_version(request, with_exclusions)),
         trace_output=True,
     )
     track = {"intent": None}  # 상한을 잰 시점의 최종 intent
     try:
-        return interpreted(request, raw, metrics, track, labels, mapping_rules(app, settings, request))
+        return interpreted(request, raw, metrics, track, labels, mapping_rules(app, settings, request), with_exclusions)
     except base.LimitExceeded:
         if base._limit_notice_allowed(settings, request, track["intent"]):
             notice = base._change_notice(request, metrics, condition_notice.LIMIT_EXCEEDED)
             notice.outer_intent = track["intent"]
-            notice.prompt_version = prompt_version(request)
+            notice.prompt_version = prompt_version(request, with_exclusions)
             return notice
         raise  # 그 밖의 상한 초과는 값을 자르거나 검색하지 않고 검색 전 502(5.1절)

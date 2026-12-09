@@ -89,6 +89,7 @@ SWITCHES = {
     "condition_limit_notice_enabled": False,
     "reference_title_search_enabled": False,
     "followup_marks_enabled": False,
+    "exclusion_filters_enabled": False,
     "langfuse_enabled": False,
     "langfuse_capture_text": False,
 }
