@@ -47,7 +47,8 @@ def test_released_prompt_files_are_never_edited():
 def test_current_prompts_only_drop_the_evidence_rule():
     """gen-v4.4·backfill-v2은 이전 버전에서 근거(evidence) 규칙만 지우고 뒤 번호를 당겼다(이슈 #76)."""
     backfill_v2 = (PROMPTS / "backfill-v2.txt").read_text(encoding="utf-8")
-    for old, new in (("gen-v4.1.txt", GEN_SYSTEM), ("backfill-v0.txt", backfill_v2)):
+    gen_v44 = (PROMPTS / "gen-v4.4.txt").read_text(encoding="utf-8")
+    for old, new in (("gen-v4.1.txt", gen_v44), ("backfill-v0.txt", backfill_v2)):
         lines = (PROMPTS / old).read_text(encoding="utf-8").splitlines()
         before = [line for line in lines if "9. evidence" not in line]
         after = new.splitlines()
@@ -70,8 +71,21 @@ def test_backfill_prompt_reuses_reason_and_safety_rules_verbatim():
 def test_backfill_v201_only_changes_the_candidate_count_phrase():
     """backfill-v2.0.1은 v2에서 첫 문장의 후보 수만 바꿨다(빈 칸보다 2편 많은 후보, 이슈 #103)."""
     v2 = (PROMPTS / "backfill-v2.txt").read_text(encoding="utf-8")
-    assert v2.replace("후보 작품 1~2편을", "후보 작품 몇 편을", 1) == BACKFILL_SYSTEM
-    assert v2 != BACKFILL_SYSTEM
+    v201 = (PROMPTS / "backfill-v2.0.1.txt").read_text(encoding="utf-8")
+    assert v2.replace("후보 작품 1~2편을", "후보 작품 몇 편을", 1) == v201
+    assert v2 != v201
+
+
+def test_reason_length_prompts_only_change_rule_7():
+    """gen-v4.4.1·backfill-v2.0.2는 이전 버전에서 추천 이유 길이(규칙 7)만 "공백 포함 40자 이내"로 바꿨다.
+
+    팀 결정은 최대 60자이고 코드 상한(select.REASON_MAX)이 지킨다. 프롬프트 목표는 그보다 낮은 40자다.
+    """
+    for old, new in (("gen-v4.4.txt", GEN_SYSTEM), ("backfill-v2.0.1.txt", BACKFILL_SYSTEM)):
+        before = (PROMPTS / old).read_text(encoding="utf-8")
+        old_rule, new_rule = "1~2문장(80자 안팎)으로 쓴다.", "1~2문장, 공백 포함 40자 이내로 쓴다."
+        assert before.replace(old_rule, new_rule, 1) == new and before != new
+    assert "80자" not in GEN_SYSTEM and "40자 이내" in GEN_SYSTEM
 
 
 def walk(node):

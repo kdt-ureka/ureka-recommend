@@ -10,6 +10,7 @@ from app.select import (
     accept_backfill,
     backfill_candidates,
     fallback_picks,
+    fit_reason,
     ranked,
     tidy_text,
     validate_generation,
@@ -247,6 +248,78 @@ def test_reason_is_flattened_and_capped_not_truncated():
     assert over.picks == [] and over.dropped == {"movie:1": "REASON_TOO_LONG"}  # 자르지 않고 거절
     edge = validate_generation([raw("movie:1", reason="가" * REASON_MAX)], make_set(), set())
     assert len(edge.picks) == 1
+
+
+def test_reason_cap_is_60_characters_with_spaces():
+    """팀 결정: 추천 이유는 공백 포함 최대 60자다. 공백도 한 글자로 센다(줄바꿈·연속 공백은 한 칸으로 정리한 뒤)."""
+    assert REASON_MAX == 60
+    edge = "가 " * 29 + "나다"  # 공백 29칸 포함 60자
+    over = edge + "라"  # 61자
+    assert (len(edge), len(over)) == (60, 61)
+    assert len(validate_generation([raw("movie:1", reason=edge)], make_set(), set()).picks) == 1
+    dropped = validate_generation([raw("movie:1", reason=over)], make_set(), set())
+    assert dropped.dropped == {"movie:1": "REASON_TOO_LONG"}
+    assert len(validate_generation([raw("movie:1", reason=edge.replace(" ", "\n  "))], make_set(), set()).picks) == 1
+    c = make_candidate(2)
+    assert accept_backfill(answer(reason=edge), c) is not None
+    assert accept_backfill(answer(reason=over), c) is None
+
+
+def test_reason_over_60_keeps_only_the_leading_sentences_that_fit():
+    """60자를 넘으면 글자 수로 자르지 않고, 앞에서부터 완결된 문장을 60자 안에 드는 데까지만 남긴다."""
+    first = "가" * 44 + "해요."  # 47자
+    second = "나" * 20 + "요."  # 22자
+    assert fit_reason(f"{first} {second}") == first  # 70자 → 첫 문장만
+    short = "다" * 10 + "요."  # 12자
+    assert fit_reason(f"{short} {short} {second} {second}") == f"{short} {short} {second}"  # 48자까지
+    assert fit_reason("가" * 59 + "요. 나요.") is None  # 첫 문장(61자)부터 넘으면 규칙 위반
+    assert fit_reason("가" * 30 + "요.\n" + "나" * 30 + "요.") == "가" * 30 + "요."  # 줄바꿈도 문장 경계 공백
+    assert fit_reason("평점 3.5점이 " + "가" * 60) is None  # 공백 없는 점은 문장 끝이 아니다
+    assert fit_reason("  ") == "" and fit_reason("가요. " + "나" * 10) == "가요. " + "나" * 10
+    picked = validate_generation([raw("movie:1", reason=f"{first} {second}")], make_set(), set())
+    assert picked.picks[0].reason == first and picked.dropped == {}
+    assert accept_backfill(answer(reason=f"{first} {second}"), make_candidate(2)).reason == first
+    long_first = validate_generation([raw("movie:1", reason="가" * 59 + "요. 나요.")], make_set(), set())
+    assert long_first.dropped == {"movie:1": "REASON_TOO_LONG"}
+
+
+def test_reason_sentence_boundary_is_only_a_safe_korean_sentence_end():
+    """Codex F-LEN-004: 영문 약어·숫자 점에서 자르지 않고, 공백 없이 이어진 한국어 문장은 나눈다."""
+    mr = "짧은 별명인 Mr. Kim이 " + "가" * 50 + "해요."  # 한 문장(영문 뒤 마침표는 경계 아님)
+    assert len(mr) > 60 and fit_reason(mr) is None
+    first = "가" * 30 + "좋아요."  # 34자
+    assert fit_reason(first + "서로를 " + "나" * 30 + "봐요.") == first  # 공백 없이 이어진 다음 문장
+    assert fit_reason("가" * 30 + "요!! " + "나" * 30 + "요.") == "가" * 30 + "요!!"  # 느낌표 여러 개
+    assert fit_reason("평점 3.5점이 높고 " + "가" * 50 + "요.") is None  # 숫자 소수점은 경계가 아니다
+    assert fit_reason("Great movie. " + "가" * 60 + "요.") is None  # 영문으로 끝난 문장은 나누지 않는다
+
+
+def test_reason_with_quotes_over_60_is_never_trimmed():
+    """Codex F-LEN-004: 인용이 있으면 문장 끝을 안전하게 가릴 수 없어 앞 문장만 남기지 않는다(60자 안이면 그대로)."""
+    cases = [
+        "주인공은 “이제야 마음이 편해졌어요.”라고 말하며 " + "가" * 30 + "해요.",
+        "주인공은 “같이 갈까요?” 하고 물으며 " + "가" * 40 + "해요.",
+        "주인공이 “혼자서는 어렵겠어요. 그래도 " + "가" * 30 + "”라고 다짐해요.",
+        "“" + "가" * 30 + "좋아요.” " + "나" * 30 + "봐요.",
+        "「" + "가" * 30 + "좋아요.」 " + "나" * 30 + "봐요.",
+    ]
+    for text in cases:
+        assert len(text) > 60 and fit_reason(text) is None, text
+    assert fit_reason("주인공이 “괜찮아요.”라고 말해요.") == "주인공이 “괜찮아요.”라고 말해요."  # 60자 안
+    assert fit_reason("가" * 30 + "좋아요.서로를 " + "나" * 30 + "봐요.") == "가" * 30 + "좋아요."
+
+
+def test_length_counts_come_from_what_validation_actually_did():
+    """Codex F-LEN-005: 로그 숫자는 검증이 실제로 처리한 결과다. 같은 키의 중복·다른 사유로 버린 항목은 세지 않는다."""
+    long_two = "가" * 40 + "해요. " + "나" * 30 + "요."  # 앞 문장만 남길 수 있는 72자
+    dup = validate_generation([raw("movie:1"), raw("movie:1", reason=long_two)], make_set(), set())
+    assert (dup.trimmed, dup.too_long) == (0, 0)  # 짧은 첫 항목을 쓰고 긴 중복은 무시
+    slot = validate_generation([raw("movie:1", "famous", reason=long_two), raw("movie:1")], make_set(), set())
+    assert len(slot.picks) == 1 and (slot.trimmed, slot.too_long) == (0, 0)  # 칸 불일치로 버린 긴 항목
+    real = validate_generation(
+        [raw("movie:1", reason=long_two), raw("movie:2", reason="가" * 70 + "요.")], make_set(), set()
+    )
+    assert (real.trimmed, real.too_long) == (1, 1)
 
 
 def test_backfill_reason_is_flattened_and_capped_too():

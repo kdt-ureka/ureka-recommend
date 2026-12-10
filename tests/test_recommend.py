@@ -127,7 +127,7 @@ def test_three_valid_picks_become_a_normal_recommendation():
     assert result["aiGenerated"] is True and result["shortage"] is False and result["suggestedGenres"] == []
     meta = result["metadata"]
     assert meta["resultCount"] == 3 and meta["mock"] is False and meta["mappingVersion"] == "synthetic-map"
-    assert meta["promptVersions"] == {"interpret": "interp-v3.2.1", "generate": "gen-v4.4", "backfill": None}
+    assert meta["promptVersions"] == {"interpret": "interp-v3.2.1", "generate": "gen-v4.4.1", "backfill": None}
     assert set(meta["execution"]) == {"interpret", "generate"}
     assert meta["execution"]["generate"]["attempts"] == 1 and meta["execution"]["generate"]["inputTokens"] == 900
     assert len(gemini.calls) == 1  # 3편이면 보충 호출이 없다
@@ -232,8 +232,8 @@ def test_missing_pick_is_backfilled_by_code_chosen_candidate():
     meta = result["metadata"]
     assert meta["promptVersions"] == {
         "interpret": "interp-v3.2.1",
-        "generate": "gen-v4.4",
-        "backfill": "backfill-v2.0.1",
+        "generate": "gen-v4.4.1",
+        "backfill": "backfill-v2.0.2",
     }
     assert set(meta["execution"]) == {"interpret", "generate", "backfill"}
     # 보충 호출은 빈 칸 1개 + 2편 = 다음 관련도 후보 3편(movie:2·3·4)을 보내고 보충용 프롬프트·스키마를 쓴다(#103)
@@ -532,7 +532,7 @@ def test_generation_failure_falls_back_to_fixed_reasons():
     assert_fixed_fallback(result)
     stage = result["metadata"]["execution"]["generate"]
     assert stage["attempts"] == 1 and stage["inputTokens"] is None  # 실패한 호출의 토큰은 모르는 값(0이 아님)
-    assert result["metadata"]["promptVersions"]["generate"] == "gen-v4.4" and len(gemini.calls) == 1
+    assert result["metadata"]["promptVersions"]["generate"] == "gen-v4.4.1" and len(gemini.calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -568,6 +568,59 @@ def test_empty_choice_is_kept_even_when_famous_and_relevance_candidates_exist():
 def test_all_picks_invalid_falls_back_without_backfill():
     result, gemini = run([gen(pick("movie:900"), pick("movie:901"), pick("movie:11", "relevance"))])
     assert_fixed_fallback(result) and len(gemini.calls) == 1  # 보충 호출 없이 대체
+
+
+def test_all_reasons_over_60_fall_back_to_the_same_works_with_the_fixed_reason():
+    """세 이유가 모두 60자를 넘으면 보충 없이 안전 대체로 간다. 길이만 넘었을 뿐 작품은 맞게 고른 것이라
+    대체가 같은 작품을 고정 이유로 다시 고를 수 있다(README에 적은 예외, 2026-12-10 결정)."""
+    over = "가" * 61
+    picks = [pick("movie:1", reason=over), pick("movie:2", reason=over), pick("movie:11", "famous", reason=over)]
+    result, gemini = run([gen(*picks)])
+    assert_fixed_fallback(result, keys=(1, 2, 11))
+    assert len(gemini.calls) == 1  # 보충 호출 없음
+    assert all(len(item["reason"]) <= 60 for item in result["recommendations"])
+
+
+def test_two_sentence_reason_over_60_keeps_the_work_with_its_first_sentence():
+    """두 문장 합이 60자를 넘어도 첫 문장이 60자 안이면 작품을 빼지 않고 첫 문장만 쓴다(보충 호출 없음)."""
+    first = "잔잔한 분위기가 " + "가" * 30 + "좋아요."  # 43자
+    result, gemini = run(
+        [
+            gen(
+                pick("movie:1", reason=f"{first} 둘째 문장이 길어서 상한을 넘겨요."),
+                pick("movie:2"),
+                pick("movie:11", "famous"),
+            )
+        ]
+    )
+    assert ids(result) == [content_id(1), content_id(2), content_id(11)] and len(gemini.calls) == 1
+    assert result["recommendations"][0]["reason"] == first and result["aiGenerated"] is True
+
+
+def test_length_cap_is_logged_with_counts_only(caplog):
+    """60자 상한을 적용한 요청은 숫자만 한 줄 경고로 남기고 이유 원문은 남기지 않는다. 적용이 없으면 남기지 않는다."""
+    first = "잔잔한 분위기가 " + "가" * 30 + "좋아요."
+    long_one = "가" * 70 + "요."
+    replies = [
+        gen(pick("movie:1", reason=f"{first} 둘째 문장이 길어서 상한을 넘겨요."), pick("movie:2", reason=long_one)),
+        bf(
+            item_ok("movie:3", reason=long_one),
+            item_ok("movie:4", reason=f"{first} 덧붙인 둘째 문장이 길어서 상한을 넘겨요."),
+        ),
+    ]
+    with caplog.at_level("WARNING", logger="app.recommend"):
+        result, _ = run(replies)
+    assert ids(result) == [content_id(1), content_id(4)]
+    lines = [r.getMessage() for r in caplog.records if r.name == "app.recommend"]
+    assert lines == [
+        "Reason length cap applied: request=contract-trace generate_trimmed=1 generate_dropped=1 "
+        "backfill_trimmed=1 backfill_dropped=1"
+    ]
+    assert "가" * 10 not in lines[0]
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="app.recommend"):
+        run([gen(pick("movie:1"), pick("movie:2"), pick("movie:11", "famous"))])
+    assert [r for r in caplog.records if r.name == "app.recommend"] == []
 
 
 def test_fallback_uses_next_relevance_when_no_famous_candidates():
@@ -715,7 +768,7 @@ def test_ai_text_is_flattened_to_one_line_in_reasons_and_notices():
 
 
 def test_overlong_reason_is_a_violation_and_overlong_notice_is_replaced():
-    long_reason = "가" * 501
+    long_reason = "가" * 61  # 상한 60자(select.REASON_MAX)를 한 글자 넘김
     result, _ = run([gen(pick("movie:1", reason=long_reason), pick("movie:2"), pick("movie:3")), NO3])
     assert ids(result) == [content_id(2), content_id(3)]  # 긴 이유의 작품은 규칙 위반으로 빠진다
     result, _ = run([gen(pick("movie:1"), pick("movie:2"), notice="나" * 301), NO3])

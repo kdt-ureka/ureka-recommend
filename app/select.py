@@ -6,6 +6,7 @@
 - "순위"는 후보 점수 내림차순(같으면 입력 순서)이다. 점수 정규화는 이 모듈이 하지 않는다(3b).
 """
 
+import re
 from dataclasses import dataclass, field
 
 from app.candidates import CONTROL, Candidate, CandidateSet
@@ -19,8 +20,12 @@ MAX_PICKS = 3
 BACKFILL_EXTRA_CANDIDATES = 2
 # 생성 AI가 쓴 텍스트의 방어적 길이 상한(자동 보안 검토 지적, 2026-11-17). 계약에는 길이 제한이 없으므로 자르지 않고
 # 상한을 넘으면 규칙 위반으로 본다(이유) 또는 기본 안내로 대신한다(notice).
-# 프롬프트는 이유를 1~2문장(80자 안팎)으로 요구한다.
-REASON_MAX = 500
+# 팀 결정(2026-12-10): 추천 이유는 공백 포함 최대 60자다. 프롬프트는 40자 이내를 요구한다. 60자를 넘으면 글자 수로
+# 자르지 않고, 앞에서부터 완결된 문장을 60자 안에 드는 데까지만 남긴다(fit_reason). 첫 문장부터 60자를 넘으면 규칙
+# 위반으로 본다(첫 생성은 그 작품을 빼고 보충, 보충은 그 후보를 쓰지 않는다). 첫 생성의 작품이 모두 빠지면 보충이
+# 아니라 안전 대체(fallback_picks)로 가고, 대체는 같은 작품을 고정 이유로 다시 고를 수 있다
+# (길이만 넘었을 뿐 작품은 맞게 고른 것이므로 빼지 않는다).
+REASON_MAX = 60
 NOTICE_MAX = 300
 
 
@@ -35,11 +40,52 @@ class Pick:
 class Validation:
     picks: list[Pick] = field(default_factory=list)  # 통과한 선택(입력 순서)
     dropped: dict[str, str] = field(default_factory=dict)  # 빠진 content_key -> 사유(내부 기록·시험용)
+    trimmed: int = 0  # 통과한 선택 중 60자를 넘어 앞 문장만 남긴 수(운영 로그용)
+    too_long: int = 0  # 첫 문장부터 60자를 넘어 뺀 항목 수(운영 로그용)
 
 
 def tidy_text(text: str) -> str:
     """AI가 쓴 텍스트를 한 줄로 정리한다: 줄바꿈·제어문자는 공백으로, 앞뒤·중복 공백은 줄인다."""
     return " ".join(CONTROL.sub(" ", text).split())
+
+
+# 안전하다고 본 문장 끝: 한글 바로 뒤의 마침표·느낌표·물음표(여러 개 가능)이고 그 다음이 공백·글 끝·한글일 때.
+# "Mr. Kim"(영문 뒤), "3.5점"(숫자 뒤)은 경계가 아니다. 이유 문장은 '~해요.'처럼 한글로 끝나므로, 애매하면 나누지
+# 않는 쪽(작품을 빼는 쪽)으로 둔다.
+SENTENCE_END = re.compile(r"[가-힣][.!?]+(?=\s|$|[가-힣])")
+# 인용이 있으면 문장 끝을 안전하게 가릴 수 없다(인용 안의 마침표, “…?” 하고 물으며처럼 인용 뒤에 이어지는 말).
+# 따옴표·낫표가 하나라도 있으면 앞 문장만 남기지 않는다(Codex F-LEN-004, 고칠 때마다 새 인용 경우가 나와 유형째 막음).
+QUOTES = set("\"'“”‘’「」『』")
+
+
+def fit_reason(text: str) -> str | None:
+    """이유를 한 줄로 정리하고 60자 상한에 맞춘다. 정리한 결과가 빈 문자열이면 빈 문자열을 돌려준다.
+
+    60자 안이면 그대로, 넘으면 앞에서부터 완결된 문장을 60자 안에 드는 데까지만 남긴다(문장 중간에서 자르지 않는다).
+    첫 문장부터 60자를 넘거나, 안전한 문장 경계가 없거나, 인용(따옴표·낫표)이 있으면 None(규칙 위반)이다.
+    """
+    tidy = tidy_text(text)
+    if len(tidy) <= REASON_MAX:
+        return tidy
+    if QUOTES.intersection(tidy):
+        return None
+    kept = ""
+    for match in SENTENCE_END.finditer(tidy):
+        prefix = tidy[: match.end()].strip()
+        if len(prefix) > REASON_MAX:
+            break
+        kept = prefix
+    return kept or None
+
+
+def length_note(text: str) -> str | None:
+    """60자 상한을 적용했는지(운영 로그용 집계).
+
+    넘지 않음 None, 앞 문장만 남김 "trimmed", 첫 문장부터 넘음(또는 안전한 문장 끝 없음) "too_long".
+    """
+    if len(tidy_text(text)) <= REASON_MAX:
+        return None
+    return "trimmed" if fit_reason(text) else "too_long"
 
 
 def ranked(candidates: list[Candidate]) -> list[Candidate]:
@@ -65,6 +111,7 @@ def validate_generation(raw_picks: list[RawPick], candidates: CandidateSet, excl
             result.dropped.setdefault(key, "DUPLICATE")
             continue
         reason = None
+        fitted = fit_reason(raw.reason)  # 60자 상한에 맞춘 이유(첫 문장부터 넘으면 None)
         if candidate.content_id in excluded_ids:
             reason = "EXCLUDED"
         elif raw.slot != candidate.slot:
@@ -73,16 +120,20 @@ def validate_generation(raw_picks: list[RawPick], candidates: CandidateSet, excl
             reason = "SECOND_FAMOUS"
         elif candidate.collection_id is not None and candidate.collection_id in _collections(result.picks):
             reason = "SAME_COLLECTION"
-        elif not tidy_text(raw.reason):
+        elif fitted == "":
             reason = "REASON_EMPTY"
-        elif len(tidy_text(raw.reason)) > REASON_MAX:
+        elif fitted is None:
             reason = "REASON_TOO_LONG"
         if reason is None and len(result.picks) >= MAX_PICKS:
             reason = "OVER_LIMIT"
         if reason is not None:
             result.dropped[key] = reason
+            if reason == "REASON_TOO_LONG":
+                result.too_long += 1
             continue
-        result.picks.append(Pick(candidate, tidy_text(raw.reason)))
+        result.picks.append(Pick(candidate, fitted))
+        if fitted != tidy_text(raw.reason):
+            result.trimmed += 1
     return result
 
 
@@ -114,11 +165,12 @@ def backfill_candidates(
 
 
 def accept_backfill(answer: BackfillAnswer | None, candidate: Candidate) -> Pick | None:
-    """보충 호출의 항목 하나를 확인한다. 항목이 없거나 부적합·이유가 비거나 너무 길면 None(그 칸은 비운다)."""
+    """보충 호출의 항목 하나를 확인한다. 항목이 없거나 부적합·이유가 비거나 첫 문장부터 60자를 넘으면 None
+    (그 후보는 쓰지 않고 다음 후보로 넘어간다). 60자를 넘어도 앞 문장들이 60자 안에 들면 그 문장들만 쓴다."""
     if answer is None or answer.content_key != candidate.content_key or not answer.suitable:
         return None
-    reason = tidy_text(answer.reason)
-    if not reason or len(reason) > REASON_MAX:
+    reason = fit_reason(answer.reason)
+    if not reason:
         return None
     return Pick(candidate, reason)
 
