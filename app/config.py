@@ -64,7 +64,7 @@ class Settings(BaseSettings):
     # v2를 고른 환경은 이 값을 쓰지 않으므로 검사하지 않는다(v3에서 v2로 되돌릴 때 이 값 때문에 시작이 막히지 않게)
     search_policy_v3: str = "rag-rerank-v3"
     # 질문에서 뺀 나라·원어를 해석의 제외 칸(countriesNone·languagesNone)에 담는다(이슈 #90, 공통 스키마 3절).
-    # 켜면 첫 요청은 interp-v3.3, 후속 요청은 FOLLOWUP_MARKS_ENABLED가 켜져 있을 때 interp-change-v1.1을 쓴다.
+    # 켜면 첫 요청은 interp-v3.3, 후속 요청은 FOLLOWUP_MARKS_ENABLED가 켜져 있을 때 interp-change-v1.2를 쓴다.
     # 그 스위치가 꺼져 있으면 후속 요청은 interp-v3.2.1 그대로다(안전장치). FOLLOWUP_MARKS_ENABLED가 켜진 환경에서
     # 켠다. 꺼져 있으면 모델
     # 입력·응답 형식이 지금과 같고, 이전 해석에 있던 제외 칸은 코드가 이어받기만 한다. 켜는 순서: chat이 두 칸을

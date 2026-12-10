@@ -110,7 +110,7 @@ def uses_exclusion_prompt(settings: Settings, request: RagRequest) -> bool:
 
     이전 해석이 있는 요청은 스위치를 켜도 지금 프롬프트(interp-v3.2.1) 그대로다(안전장치, L-251). 회귀(#90 7단계)에서
     v3.3이 후속 요청의 "같은 조건 다시"를 새 추천으로 바꿨다(나빠짐 9, 좋아짐 0). 후속 요청의 제외 칸은 바뀐 것만
-    표시하는 경로(interp-change-v1.1, FOLLOWUP_MARKS_ENABLED)가 맡고, 이 경로에서는 코드가 이전 제외 칸을 이어받는다.
+    표시하는 경로(interp-change-v1.2, FOLLOWUP_MARKS_ENABLED)가 맡고, 이 경로에서는 코드가 이전 제외 칸을 이어받는다.
     """
     return settings.exclusion_filters_enabled and request.previousInterpretation is None
 
