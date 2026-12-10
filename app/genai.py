@@ -80,11 +80,11 @@ async def _attempts(app, settings, body, deadline, metrics, started, last, sleep
             metrics["attempts"] = attempt  # 실제로 보내는 요청만 센다
             retry_after = None
             try:
-                async with asyncio.timeout(left):
+                async with asyncio.timeout(left):  # 확인한 남은 시간을 그대로 쓴다(세고 나서 다시 검사하지 않는다)
                     response = await client.post(
                         f"/v1beta/models/{settings.generation_model}:generateContent",
                         json=body,
-                        timeout=remaining(deadline),
+                        timeout=left,
                     )
                 if response.status_code in RETRYABLE_STATUS:
                     retry_after = response.headers.get("Retry-After")

@@ -192,9 +192,6 @@ async def backfill(
         )
         record(execution, versions, "backfill", BACKFILL_VERSION, metrics)
         answers = parse_backfill(raw)
-        if seconds_left(backfill_deadline) <= 0:
-            remaining(deadline)  # recommend 마감까지 지났으면 504
-            return picks  # 응답은 왔지만 보충 마감을 넘겼다: 새 작품을 붙이지 않고 부족 결과(시도 기록은 남김)
     except SearchError as exc:
         remaining(deadline)  # recommend 마감이 지났으면 504. 보충 마감만 지났으면 부족 결과
         if exc.metrics:
@@ -212,6 +209,11 @@ async def backfill(
         accepted = accept_backfill(by_key.get(candidate.content_key), candidate)
         if accepted is not None:
             result.append(accepted)
+    if len(result) > len(picks) and seconds_left(backfill_deadline) <= 0:
+        # 응답 처리·후보 검증까지 마친 확정 시점에 보충 마감을 넘겼다.
+        # 새 작품을 붙이지 않고 부족 결과로 끝낸다(시도 기록은 남김).
+        remaining(deadline)  # recommend 마감까지 지났으면 504
+        return picks
     return result
 
 

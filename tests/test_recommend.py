@@ -410,25 +410,25 @@ def test_backfill_that_overruns_its_deadline_returns_the_picks_made_so_far(monke
     assert result["metadata"]["execution"]["backfill"]["attempts"] == 1
 
 
-def test_backfill_answer_parsed_after_its_deadline_is_not_used(monkeypatch):
-    """응답은 보충 마감 전에 왔어도 처리하다 보충 마감을 넘기면 새 작품을 붙이지 않는다(F-103-003)."""
+def test_backfill_confirmed_after_its_deadline_is_not_used(monkeypatch):
+    """응답은 보충 마감 전에 왔어도 처리·후보 검증을 마친 시점에 보충 마감을 넘겼으면 새 작품을 붙이지 않는다
+    (F-103-003). 응답 처리와 후보 검증 어느 쪽이 늦어져도 같다."""
     import app.recommend as module
 
-    original = module.parse_backfill
-    seen = {}
+    seen = []
+    real = module.generate_json
+    original = module.accept_backfill
 
     async def remember(app, settings, system, user, schema, deadline, **kwargs):
-        seen.setdefault("deadlines", []).append(deadline)
+        seen.append(deadline)
         return await real(app, settings, system, user, schema, deadline, **kwargs)
 
-    def slow_parse(raw):
-        late = (seen["deadlines"][-1] - datetime.now(UTC)).total_seconds() + 0.05
-        time.sleep(max(0.0, late))  # 보충 마감을 넘기지만 recommend 마감(0.5초 뒤)은 남는다
-        return original(raw)
+    def slow_accept(answer, candidate):
+        time.sleep(max(0.0, (seen[-1] - datetime.now(UTC)).total_seconds() + 0.05))  # 보충 마감만 넘김
+        return original(answer, candidate)
 
-    real = module.generate_json
     monkeypatch.setattr(module, "generate_json", remember)
-    monkeypatch.setattr(module, "parse_backfill", slow_parse)
+    monkeypatch.setattr(module, "accept_backfill", slow_accept)
     result, gemini = run(
         [gen(pick("movie:1"), pick("movie:2")), bf(item_ok("movie:3"))],
         deadline_seconds=1.5,
@@ -467,6 +467,35 @@ def test_retry_that_never_sends_is_not_counted_as_an_attempt():
     with pytest.raises(SearchError) as error:
         asyncio.run(generate_json(app, settings, "s", "u", {"type": "OBJECT"}, deadline))
     assert len(sent) == 1 and error.value.metrics["attempts"] == 1
+
+
+def test_attempt_is_counted_only_with_the_time_checked_for_that_send(monkeypatch):
+    """시도를 센 뒤 마감을 다시 검사해 보내지 못하는 틈이 없다: 센 시도마다 실제 요청이 하나 있다(F-103-004)."""
+    import app.genai as genai
+
+    checks = []
+
+    def remaining_once(deadline):
+        checks.append(deadline)
+        if len(checks) > 1:
+            raise SearchError(504, "AI_TIMEOUT")  # 첫 확인 뒤 곧바로 마감이 지난 상황
+        return 0.5
+
+    sent = []
+
+    def handler(request):
+        sent.append(request)
+        return gemini_reply({"ok": True})
+
+    monkeypatch.setattr(genai, "remaining", remaining_once)
+    app = type("App", (), {})()
+    app.state = type("State", (), {})()
+    app.state.genai_transport = httpx.MockTransport(handler)
+    settings = Settings(_env_file=None, mock_mode=False, internal_service_token=TOKEN, gemini_api_key="synthetic")
+    _, metrics = asyncio.run(
+        genai.generate_json(app, settings, "s", "u", {"type": "OBJECT"}, datetime.now(UTC) + timedelta(seconds=1))
+    )
+    assert len(sent) == metrics["attempts"] == 1
 
 
 def test_deadline_passed_before_backfill_is_an_error_not_a_shortage():
