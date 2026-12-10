@@ -97,7 +97,8 @@ def said(output, payload):
 def go(real, output, payload, **settings):  # noqa: F811
     output = said(output, payload)
     fakes, http = real([output], **{**NOTICES, **settings})
-    return fakes, post(http, payload)
+    # 모듈을 불러올 때 만든 요청은 마감이 앞 시험 시간만큼 줄어 있다. 보낼 때 다시 잡는다
+    return fakes, post(http, {**payload, "deadlineAt": body()["deadlineAt"]})
 
 
 def searches(response):
@@ -1305,7 +1306,9 @@ def test_prompt_lists_the_genres_and_the_schema_matches_the_marks():
     # 길이 상한은 두지 않는다
     properties = followup.RESPONSE_SCHEMA["properties"]
     assert properties["detail_intent"]["enum"] == list(revise.DETAIL_INTENTS)
-    assert properties["set"]["items"]["properties"]["field"]["enum"] == list(revise.ALL_FIELDS)
+    # 제외 칸 두 이름은 스위치가 켜졌을 때의 형식(`EXCLUSION_RESPONSE_SCHEMA`)에만 있다
+    base_fields = [name for name in revise.ALL_FIELDS if name not in revise.EXCLUSION_FIELDS]
+    assert properties["set"]["items"]["properties"]["field"]["enum"] == base_fields
     assert revise.WIRE_REF in properties["release"]["items"]["properties"]["field"]["enum"]
     assert set(followup.RESPONSE_SCHEMA["required"]) == set(wire())
 
@@ -1313,12 +1316,11 @@ def test_prompt_lists_the_genres_and_the_schema_matches_the_marks():
 def test_the_module_reads_the_user_sentence_only_to_build_the_model_input():
     # 사용자 문장을 낱말 규칙으로 읽지 않는다. 사용자 문장은 모델 입력을 만들 때와, 모델이 해제의 근거로 옮겨 적은
     # 구절이 문장에 있는지·인용 부호로 싼 구간 안에만 있는지 대조할 때(뜻은 보지 않는다)만 쓴다.
-    # 제외 칸(이슈 #90)의 해제도 같은 근거 구절 대조만 한다(`split_exclusions`)
+    # 제외 칸(이슈 #90)의 해제도 다른 칸과 같은 표시로 같은 대조를 받는다(L-267)
     source = inspect.getsource(followup)
     uses = [line for line in source.splitlines() if "request.query" in line]
     assert uses == [
         '    lines = [f"<사용자 요청>{request.query}</사용자 요청>"]',
-        '        raw, added_out, released_out, dropped_out = split_exclusions(raw, request.query or "")',
         '        parsed = own_words(parsed, request.query or "")',
         "    checked = quoted(parsed, request.query)",
     ]

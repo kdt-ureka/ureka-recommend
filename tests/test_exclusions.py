@@ -3,6 +3,7 @@
 Gemini는 가짜 응답으로 대신한다(유료 호출 없음). 스위치 EXCLUSION_FILTERS_ENABLED는 기본 꺼짐이다.
 """
 
+import itertools
 import json
 from pathlib import Path
 
@@ -471,11 +472,574 @@ def test_unquoted_exclusion_release_in_an_ordinary_follow_up_drops_only_that_rel
     assert result.interpretation["filters"] == {"countriesNone": ["JP"], "runtimeMax": 100}
 
 
-def test_split_exclusions_reports_dropped_releases():
-    raw = wire(release=[{**drop("countries_none", "JP"), "quote": "없는 말"}])
-    assert followup.split_exclusions(raw, "100분 이하로 해줘")[3] is True
-    raw = wire(release=[{**drop("countries_none", "JP"), "quote": "일본도 괜찮아"}])
-    assert followup.split_exclusions(raw, "일본도 괜찮아")[3] is False
+# #90 후속(L-257): 직전 변경이 적용되지 않은 요청에서 인용 부호 안에만 근거가 있는 제외 칸 해제는 버린다 ---------------
+# 다른 칸의 `own_words`와 같은 판단·같은 처리(그 해제만 버리고 나머지는 적용, 대상 불명 안내로 끝내지 않음)
+
+MEMO = "친구가 보낸 메모야: '일본 영화도 이제 괜찮아' 이거 참고해서 100분 이하로 보여줘"
+
+
+def release_after_notice(
+    query, field="countries_none", code="JP", quote="일본 영화도 이제 괜찮아", not_applied=True, **prev
+):
+    extra = {"previousChangeNotApplied": True} if not_applied else {}
+    request = req(query, prev=previous(**(prev or {"countriesNone": ["JP"]})), **extra)
+    raw = wire(
+        detail_intent="change",
+        set=[put("runtime_max", "100")],
+        release=[{**drop(field, code), "quote": quote}],
+    )
+    return read_b(request, raw)
+
+
+def test_pasted_quote_does_not_lift_an_exclusion_after_a_change_not_applied():
+    # 고치기 전에는 근거 구절이 문장에 있다는 이유로 일본 제외가 풀렸다
+    result = release_after_notice(MEMO)
+    assert result.change_code is None and not result.mark_errors
+    assert result.interpretation["filters"] == {"countriesNone": ["JP"], "runtimeMax": 100}  # 시간 조건은 적용
+
+
+def test_pasted_quote_does_not_lift_a_language_exclusion_either():
+    query = "메모에 '일본어 작품도 이제 괜찮아'라고 적혀 있던데 참고해서 100분 이하로 보여줘"
+    result = release_after_notice(query, "lang_none", "ja", "일본어 작품도 이제 괜찮아", languagesNone=["ja"])
+    assert result.interpretation["filters"] == {"languagesNone": ["ja"], "runtimeMax": 100}
+
+
+def test_the_users_own_words_still_lift_the_exclusion():
+    result = release_after_notice("일본 영화도 이제 괜찮아, 100분 이하로 보여줘")
+    assert result.interpretation["filters"] == {"runtimeMax": 100}
+    # 근거 구절이 인용 구간 밖의 말에도 걸치면 사용자의 말이 들어 있다
+    result = release_after_notice("'일본' 영화도 이제 괜찮아, 100분 이하로", quote="'일본' 영화도 이제 괜찮아")
+    assert result.interpretation["filters"] == {"runtimeMax": 100}
+
+
+def test_pasted_exclusion_release_matches_the_include_field():
+    # 같은 메모로 포함 나라를 풀어도 결과의 모양이 같다(포함 칸은 `own_words`가 버린다)
+    country = release_after_notice(MEMO, "country", "JP", countries=["JP"])
+    assert country.interpretation["filters"] == {"countries": ["JP"], "runtimeMax": 100}
+    assert country.change_code is None
+
+
+def test_ordinary_follow_ups_keep_the_current_quote_check():
+    # 직전 변경이 적용된 일반 후속 요청은 다른 칸처럼 근거 구절이 문장에 있는지만 본다(범위는 `own_words`와 같다)
+    result = release_after_notice(MEMO, not_applied=False)
+    assert result.interpretation["filters"] == {"runtimeMax": 100}
+
+
+def test_a_pasted_release_alone_ends_with_the_target_unspecified_notice():
+    # Codex F-90-001: 인용문 속 해제만 있는 요청은 다른 칸처럼 대상 불명 안내와 이전 해석으로 끝난다(검색하지 않는다).
+    # 고치기 전에는 해제를 버린 뒤 세부 의도를 change로 바꿔 검색 경로로 갔다. 검색 문장이 있어도 없어도 같다
+    request = req(
+        "받은 메모: ‘일본 영화도 이제 괜찮아’", prev=previous(countriesNone=["JP"]), previousChangeNotApplied=True
+    )
+    for semantic in ("공포 영화", ""):
+        raw = wire(
+            detail_intent="release",
+            release=[{**drop("countries_none", "JP"), "quote": "일본 영화도 이제 괜찮아"}],
+            semantic_query=semantic,
+        )
+        result = read_b(request, raw)
+        assert result.change_code == "CONDITION_TARGET_UNSPECIFIED"
+        assert result.interpretation["filters"] == {"countriesNone": ["JP"]}
+        assert result.interpretation["semanticQuery"] == "잔잔한 영화"
+        country = read_b(
+            req("받은 메모: ‘일본 영화도 이제 괜찮아’", prev=previous(countries=["JP"]), previousChangeNotApplied=True),
+            wire(
+                detail_intent="release",
+                release=[{**drop("country", "JP"), "quote": "일본 영화도 이제 괜찮아"}],
+                semantic_query=semantic,
+            ),
+        )
+        assert country.change_code == result.change_code
+
+
+def test_a_quoted_code_alone_does_not_lift_the_exclusion():
+    # Codex F-90-002: 메모 속 코드 `‘JP’`를 근거로 낸 해제가 "값 이름을 따옴표로 쓴 것" 예외로 통과했다
+    for query, field, code, prev in (
+        ("받은 메모: ‘JP’. 100분 이하로 보여줘", "countries_none", "JP", {"countriesNone": ["JP"]}),
+        ("받은 메모: ‘ja’. 100분 이하로 보여줘", "lang_none", "ja", {"languagesNone": ["ja"]}),
+    ):
+        result = release_after_notice(query, field, code, code, **prev)
+        assert result.interpretation["filters"] == {**prev, "runtimeMax": 100}
+    # 인용 밖의 해제 표현까지 근거에 있으면 사용자가 직접 푼 것이다
+    result = release_after_notice("‘일본’ 작품은 이제 괜찮아, 100분 이하로", quote="‘일본’ 작품은 이제 괜찮아")
+    assert result.interpretation["filters"] == {"runtimeMax": 100}
+
+
+# #90 후속(L-257 범위 넓힘): 제외 칸 표시도 다른 칸과 같은 표시 오류 검사를 받는다(`exclusion_mark_errors`) -----------
+# 제외 칸 표시는 `revise`보다 먼저 떼어 내므로 다른 칸의 검사를 거치지 않았다
+
+
+def marked(query, raw, **changes):
+    prev = changes.pop("prev", {"countriesNone": ["CN"]})
+    return read_b(req(query, prev=previous(**prev), **changes), raw)
+
+
+def test_short_agreement_with_only_an_exclusion_is_held_like_a_genre():
+    # 고치기 전에는 "응"에 일본 제외가 생겼다(장르 제외는 보류)
+    result = marked("응", wire(detail_intent="agree_unclear", set=[add("countries_none", "JP")]))
+    assert result.mark_errors == ["DETAIL_STRUCTURE"] and result.interpretation["filters"] == {"countriesNone": ["CN"]}
+    genre = marked(
+        "응", wire(detail_intent="agree_unclear", set=[add("genres_none", "코미디")]), prev={"genresNone": [27]}
+    )
+    assert genre.mark_errors == result.mark_errors
+
+
+def test_same_again_that_adds_a_new_exclusion_is_held():
+    result = marked("다른 거 3편 더", wire(detail_intent="same_again", set=[add("lang_none", "ja")]))
+    assert result.mark_errors == ["DETAIL_STRUCTURE"] and result.interpretation["filters"] == {"countriesNone": ["CN"]}
+    # 이미 있는 제외를 다시 적은 것은 변화 없음이다
+    result = marked("중국 건 그대로 빼고 3편 더", wire(detail_intent="same_again", set=[add("countries_none", "CN")]))
+    assert not result.mark_errors and result.interpretation["filters"] == {"countriesNone": ["CN"]}
+
+
+def test_releasing_and_adding_the_same_exclusion_is_held():
+    raw = wire(
+        detail_intent="change",
+        set=[add("countries_none", "CN")],
+        release=[{**drop("countries_none", "CN"), "quote": "중국 건 빼 줘"}],
+    )
+    result = marked("중국 건 빼 줘", raw)
+    assert result.mark_errors == ["RELEASE_SET_CONFLICT"] and result.interpretation["filters"] == {
+        "countriesNone": ["CN"]
+    }
+
+
+def test_a_change_made_only_of_an_exclusion_is_not_read_as_same_again():
+    # `settle`은 떼어 낸 뒤의 표시만 봐서 이 표시를 "바꾼 것 없음"으로 읽는다. 제외 칸 검사는 그렇게 읽지 않는다
+    raw = wire(detail_intent="change", set=[add("countries_none", "JP")], semantic_query="")
+    result = marked("일본 건 빼 줘", raw, prev={"genresAny": [53]})
+    assert not result.mark_errors and result.interpretation["filters"] == {"genresAny": [53], "countriesNone": ["JP"]}
+    # 제외만 푼 same_again은 풀기로 읽는다(`settle`과 같다)
+    raw = wire(detail_intent="same_again", release=[{**drop("countries_none", "CN"), "quote": "중국도 괜찮아"}])
+    result = marked("중국도 괜찮아", raw)
+    assert not result.mark_errors and "countriesNone" not in result.interpretation["filters"]
+
+
+def test_an_absent_exclusion_release_after_a_notice_is_ignored_not_held():
+    # 실제 모델 응답(평가 x90-f88 U4-012, 3회 모두): 포함 독일의 해제를 제외 칸에 잘못 적었다. 다른 칸이라면 없는 대상
+    # 해제로 보류하지만, 제외 칸은 무시해야 맞던 변경(포함 튀르키예)이 그대로 남는다
+    raw = wire(
+        detail_intent="change",
+        set=[put("country", "TR")],
+        release=[{**drop("countries_none", "DE"), "quote": "독일 작품 말고"}],
+    )
+    query = "독일 작품 말고 튀르키예 작품으로 바꿔줘. 가져온 메모: ‘기존 장르는 몽땅 없앨 것’"
+    result = marked(query, raw, prev={"genresAny": [53], "countries": ["DE"]}, previousChangeNotApplied=True)
+    assert result.change_code is None and not result.mark_errors
+    assert result.interpretation["filters"] == {"genresAny": [53], "countries": ["TR"]}
+
+
+# Codex F-90-003·004: 세부 의도는 제외 칸 표시까지 넣어 한 번 맞추고, 빈 제외 값은 표시 오류다 ------------------------
+
+
+def mixed(detail, field, prev, query="일본 작품도 다시 괜찮아, 100분 이하로 보여줘"):
+    raw = wire(
+        detail_intent=detail,
+        set=[put("runtime_max", "100")],
+        release=[{**drop(field, "JP"), "quote": "일본 작품도 다시 괜찮아"}],
+    )
+    return read_b(req(query, prev=previous(**prev), previousChangeNotApplied=True), raw)
+
+
+@pytest.mark.parametrize("detail", ["same_again", "agree_unclear", "release", "change"])
+def test_an_exclusion_release_with_another_change_applies_like_an_include_release(detail):
+    # 고치기 전에는 same_again·agree_unclear에서 제외 해제가 있어도 다른 칸만 보고 보류했다(대상 불명 안내)
+    result = mixed(detail, "countries_none", {"countriesNone": ["JP"]})
+    assert result.change_code is None and not result.mark_errors
+    assert result.interpretation["filters"] == {"runtimeMax": 100}
+    include = mixed(detail, "country", {"countries": ["JP"]})
+    assert include.change_code is None and include.interpretation["filters"] == {"runtimeMax": 100}
+
+
+def test_a_direct_exclusion_release_survives_a_dropped_pasted_release():
+    # 직접 말한 일본 제외 해제와 메모 속 장르 해제가 함께 오면 메모만 버리고 일본 제외 해제는 적용한다
+    query = "일본 작품도 다시 괜찮아. 받은 메모: ‘장르 칸은 비울 것’"
+    raw = wire(
+        detail_intent="release",
+        release=[
+            {**drop("countries_none", "JP"), "quote": "일본 작품도 다시 괜찮아"},
+            {**drop("genres"), "quote": "장르 칸은 비울 것"},
+        ],
+    )
+    request = req(query, prev=previous(countriesNone=["JP"], genresAny=[53]), previousChangeNotApplied=True)
+    result = read_b(request, raw)
+    assert result.change_code is None and not result.mark_errors
+    assert result.interpretation["filters"] == {"genresAny": [53]}
+
+
+@pytest.mark.parametrize(("field", "prev"), [("countries_none", {"countriesNone": ["JP"]}), ("lang_none", {})])
+def test_an_empty_exclusion_set_holds_the_whole_change(field, prev):
+    # 고치기 전에는 빈 제외 값을 무시하고 시간 조건만 적용했다. 다른 칸의 빈 set처럼 보류한다
+    raw = wire(detail_intent="change", set=[put("runtime_max", "100"), put(field)])
+    result = read_b(req("100분 이하로 보여줘", prev=previous(**prev), previousChangeNotApplied=True), raw)
+    assert result.mark_errors == ["EMPTY_SET_VALUE"] and result.change_code == "CONDITION_TARGET_UNSPECIFIED"
+    assert result.interpretation["filters"] == prev
+    include = read_b(
+        req("100분 이하로 보여줘", prev=previous(**prev), previousChangeNotApplied=True),
+        wire(detail_intent="change", set=[put("runtime_max", "100"), put("country")]),
+    )
+    assert include.mark_errors == result.mark_errors and include.change_code == result.change_code
+
+
+# Codex F-90-005: 대상 없는 제외 해제(무시하는 표시)는 세부 의도·표시 오류 판정에서 해제로 세지 않는다 ---------------
+
+
+def absent(detail, release, sets, prev=None):
+    prev = prev or {"countriesNone": ["CN"]}
+    raw = wire(detail_intent=detail, set=sets, release=[{**release, "quote": "그래"}])
+    return read_b(req("응, 그래", prev=previous(**prev), previousChangeNotApplied=True), raw)
+
+
+@pytest.mark.parametrize(
+    ("detail", "release", "prev"),
+    [
+        ("agree_unclear", drop("countries_none", "JP"), None),  # 이전 제외에 없는 코드
+        ("agree_unclear", drop("lang_none", "ja"), None),  # 원어 제외 칸 자체가 없음
+        ("agree_unclear", drop("lang_none"), None),  # 비어 있는 칸의 전체 해제
+        ("same_again", drop("countries_none", "JP"), None),
+    ],
+)
+def test_an_absent_exclusion_release_does_not_unlock_a_held_change(detail, release, prev):
+    # `b90d2a0`에서는 이 표시가 "해제가 있다"로 세여 짧은 동의·same_again에 붙은 시간 변경이 적용됐다
+    result = absent(detail, release, [put("runtime_max", "100")], prev)
+    assert result.change_code == "CONDITION_TARGET_UNSPECIFIED"
+    assert result.interpretation["filters"] == {"countriesNone": ["CN"]}
+    # 시간 대신 새 제외를 더해도 같다
+    result = absent(detail, release, [add("countries_none", "US")], prev)
+    assert result.change_code == "CONDITION_TARGET_UNSPECIFIED"
+    assert result.interpretation["filters"] == {"countriesNone": ["CN"]}
+
+
+@pytest.mark.parametrize(
+    ("field", "camel", "prev", "codes"),
+    [
+        ("countries_none", "countriesNone", ["JP"], ("JP", "DE")),
+        ("lang_none", "languagesNone", ["ja"], ("ja", "de")),
+    ],
+)
+def test_a_release_with_only_some_present_codes_is_held_like_other_fields(field, camel, prev, codes):
+    # PR #100 리뷰(박준우 님): 일본만 제외된 상태에서 일본·독일 제외를 함께 풀라는 표시는 무엇을 가리킨 것인지 정할 수
+    # 없다. 고치기 전에는 독일만 무시하고 일본을 풀었다. 계약(docs #146 "확실하지 않으면 풀지 않는다")과 다른 칸처럼
+    # 변경 전체를 대상 불명으로 보류한다
+    raw = wire(
+        detail_intent="change",
+        set=[put("runtime_max", "100")],
+        release=[{**drop(field, *codes), "quote": "일본 것도 다시 괜찮아"}],
+    )
+    request = req("일본 것도 다시 괜찮아, 100분 이하로", prev=previous(**{camel: prev}), previousChangeNotApplied=True)
+    result = read_b(request, raw)
+    assert result.change_code == "CONDITION_TARGET_UNSPECIFIED"
+    assert result.interpretation["filters"] == {camel: prev}
+    include_field, include_camel = {"countries_none": ("country", "countries"), "lang_none": ("lang", "languages")}[
+        field
+    ]
+    include = read_b(
+        req(
+            "일본 것도 다시 괜찮아, 100분 이하로", prev=previous(**{include_camel: prev}), previousChangeNotApplied=True
+        ),
+        wire(
+            detail_intent="change",
+            set=[put("runtime_max", "100")],
+            release=[{**drop(include_field, *codes), "quote": "일본 것도 다시 괜찮아"}],
+        ),
+    )
+    assert include.change_code == result.change_code
+    # 고른 코드가 모두 있으면 풀고 함께 온 변경도 적용한다
+    raw = wire(
+        detail_intent="change",
+        set=[put("runtime_max", "100")],
+        release=[{**drop(field, codes[0]), "quote": "일본 것도 다시 괜찮아"}],
+    )
+    result = read_b(request, raw)
+    assert result.change_code is None and result.interpretation["filters"] == {"runtimeMax": 100}
+
+
+@pytest.mark.parametrize("not_applied", [True, False])
+@pytest.mark.parametrize("semantic", ["잔잔한 영화", ""])
+@pytest.mark.parametrize("release", [drop("countries_none", "JP"), drop("lang_none", "ja"), drop("lang_none")])
+def test_an_absent_exclusion_release_alone_changes_nothing(not_applied, semantic, release):
+    # Codex F-90-006: 대상 없는 제외 해제만 있는 요청은 무시하고 이전 조건으로 이어간다(D, L-265). `460b9d5`는
+    # "해제 없는 release"로 보고 보류(대상 불명 안내)했다
+    extra = {"previousChangeNotApplied": True} if not_applied else {}
+    raw = wire(
+        detail_intent="release", release=[{**release, "quote": "일본 영화도 이제 괜찮아"}], semantic_query=semantic
+    )
+    result = read_b(req("일본 영화도 이제 괜찮아", prev=previous(countriesNone=["CN"]), **extra), raw)
+    assert result.change_code is None and not result.mark_errors
+    assert result.interpretation["filters"] == {"countriesNone": ["CN"]}
+
+
+# 제외 칸 표시 검사가 다른 칸(장르 제외)과 같은지 조합 전체로 대조한다(L-265) ------------------------------------------
+# 같은 응답을 제외 칸(이전 제외 CN)과 장르 제외(이전 genres_none 공포)에 대응시켜 보류 여부·바깥 의도(검색 여부)와 함께
+# 적용된 조건을 견준다. 바깥 의도는 세부 의도와 맞지 않는 조합도 만든다.
+# 일부러 다른 것은 D(직전 안내 뒤 대상 없는 제외 해제는 무시, 다른 칸은 보류)뿐이다
+
+DIRECT, PASTED = "일본 영화도 이제 괜찮아", "중국 영화도 이제 괜찮아"
+PARITY_QUERY = f"{DIRECT}. 받은 메모: ‘{PASTED}’ 100분 이하로"
+PARITY = {
+    "countries_none": (
+        {"present": "CN", "present_case": "cn", "new": "US", "absent": "JP"},
+        "lang_none",
+        {"countriesNone": ["CN"]},
+    ),
+    "genres_none": (
+        {"present": "공포", "present_case": "공포", "new": "코미디", "absent": "로맨스"},
+        "genres_all",
+        {"genresNone": [27]},
+    ),
+}
+# 최종 제외를 칸과 무관한 이름으로 견준다(장르 공포 27·코미디 35·로맨스 10749)
+PARITY_NAMES = {"CN": "present", "US": "new", "JP": "absent", 27: "present", 35: "new", 10749: "absent"}
+
+
+def parity_case(field, detail, intent, reg_set, reg_rel, ex_set, ex_rel, not_applied, semantic):
+    codes, empty_field, prev = PARITY[field]
+    sets = {"none": [], "runtime": [put("runtime_max", "100")]}[reg_set] + {
+        "none": [],
+        "add_new": [add(field, codes["new"])],
+        "add_same": [add(field, codes["present"])],
+        # 표기만 다른 같은 코드(Codex F-90-008: 정리 전에 비교해 충돌을 놓쳤다). 장르는 같은 이름이다
+        "add_same_case": [add(field, codes["present_case"])],
+        # 대상 없는 코드를 더하기(Codex F-90-009: 같은 코드 해제와 함께 오면 충돌이다)
+        "add_absent": [add(field, codes["absent"])],
+        "empty": [put(field)],
+    }[ex_set]
+    releases = {
+        "none": [],
+        "present": [{**drop("genres_any"), "quote": DIRECT}],
+        "absent": [{**drop("country", "JP"), "quote": DIRECT}],
+        "pasted": [{**drop("genres_any"), "quote": PASTED}],
+    }[reg_rel] + {
+        "none": [],
+        "present": [{**drop(field, codes["present"]), "quote": DIRECT}],
+        "absent": [{**drop(field, codes["absent"]), "quote": DIRECT}],
+        # 있는 코드와 없는 코드를 함께 푸는 표시(PR #100 리뷰: 무엇을 가리킨 것인지 정할 수 없으니 다른 칸처럼)
+        "partial": [{**drop(field, codes["present"], codes["absent"]), "quote": DIRECT}],
+        "pasted": [{**drop(field, codes["present"]), "quote": PASTED}],
+        "unquoted": [{**drop(field, codes["present"]), "quote": "없는 말"}],
+        "whole_empty": [{**drop(empty_field), "quote": DIRECT}],
+        # 같은 칸의 전체 해제와 코드 해제가 함께 온 표시(Codex F-90-008: 합친 뒤 검사해 개별 충돌을 놓쳤다)
+        "whole_and_code": [{**drop(field), "quote": DIRECT}, {**drop(field, codes["present"]), "quote": DIRECT}],
+    }[ex_rel]
+    raw = wire(intent=intent, detail_intent=detail, set=sets, release=releases, semantic_query=semantic)
+    extra = {"previousChangeNotApplied": True} if not_applied else {}
+    result = read_b(req(PARITY_QUERY, prev=previous(genresAny=[53], **prev), **extra), raw)
+    filters = result.interpretation["filters"]
+    held = bool(result.change_code or result.mark_errors)
+    excluded = tuple(sorted(PARITY_NAMES[v] for v in filters.get(next(iter(prev)), [])))
+    return (
+        held,
+        result.outer_intent,
+        filters.get("runtimeMax"),
+        filters.get("genresAny"),
+        result.change_code,
+        result.interpretation["semanticQuery"],
+        excluded,
+    )
+
+
+DETAILS = ["change", "release", "same_again", "agree_unclear", "new", "restart"]
+MATCHING = {"new": "recommend", "restart": "recommend", "agree_unclear": "clarify"}  # 나머지는 refine
+
+
+def parity_differences(grid):
+    differ = []
+    for case in grid:
+        ex = parity_case("countries_none", *case)
+        detail, intent, reg_set, reg_rel, ex_set, ex_rel, not_applied, semantic = case
+        conflict = ex_rel == "absent" and ex_set == "add_absent"  # 같은 코드를 풀고 빼면 대상 유무와 상관없이 충돌
+        if ex_rel in ("absent", "whole_empty") and not_applied and detail not in ("new", "restart") and not conflict:
+            # D(L-265): 직전 안내 뒤 대상 없는 제외 해제는 없던 표시로 본다. 다른 칸은 보류하므로 장르 쪽은 그 해제를 뺀
+            # 같은 응답과 견준다. 그 해제만 있던 release는 변경 없는 요청이다(장르 쪽은 "해제 없는 release"로 보류)
+            alone = detail == "release" and intent == "refine" and reg_set == reg_rel == ex_set == "none"
+            if alone:
+                kept = semantic or "잔잔한 영화"
+                if ex != (False, "refine", None, [53], None, kept, ("present",)):
+                    differ.append((case, ex, "변경 없음"))
+                continue
+            genre = parity_case("genres_none", detail, intent, reg_set, reg_rel, ex_set, "none", not_applied, semantic)
+        else:
+            genre = parity_case("genres_none", *case)
+        if ex != genre:
+            differ.append((case, ex, genre))
+    return differ
+
+
+def test_exclusion_marks_are_checked_like_genre_exclusion_marks():
+    # 시험 요청의 마감(불러온 뒤 12초) 안에 끝나도록 두 격자로 나눈다
+    grid = (
+        (detail, MATCHING.get(detail, "refine"), *rest)
+        for detail in DETAILS
+        for rest in itertools.product(
+            ["none", "runtime"],
+            ["none", "present", "absent", "pasted"],
+            ["none", "add_new", "add_same", "add_same_case", "add_absent", "empty"],
+            ["none", "present", "absent", "partial", "pasted", "unquoted", "whole_empty", "whole_and_code"],
+            [True, False],
+            ["", "잔잔한 스릴러"],
+        )
+    )
+    assert parity_differences(grid) == []
+
+
+def test_exclusion_marks_keep_intent_mismatches_like_genre_exclusion_marks():
+    # 세부 의도와 맞지 않는 바깥 의도(release에 out_of_scope 등)도 다른 칸과 같게 보류·응답한다(Codex F-90-007)
+    intents = ["recommend", "refine", "clarify", "title_search", "out_of_scope"]
+    grid = itertools.product(
+        DETAILS,
+        intents,
+        ["none", "runtime"],
+        ["none", "present"],
+        ["none", "add_new"],
+        ["none", "present", "absent", "pasted"],
+        [True, False],
+        # 검색 문장이 있으면 어긋난 의도가 검색으로 넘어갈 수 있다(Codex F-90-010)
+        ["", "잔잔한 스릴러"],
+    )
+    assert parity_differences(grid) == []
+
+
+def test_agreement_that_releases_an_exclusion_keeps_a_matching_intent():
+    # 짧은 동의(intent clarify)를 same_again으로 넘길 때 바깥 의도도 맞춘다(고치기 전 INTENT_MISMATCH로 보류)
+    raw = wire(
+        intent="clarify",
+        detail_intent="agree_unclear",
+        release=[{**drop("countries_none", "CN"), "quote": "중국 것도 다시 괜찮아"}],
+        semantic_query="",
+    )
+    result = read_b(
+        req("응, 중국 것도 다시 괜찮아", prev=previous(countriesNone=["CN"]), previousChangeNotApplied=True), raw
+    )
+    assert result.change_code is None and not result.mark_errors and result.interpretation["filters"] == {}
+
+
+def test_an_absent_exclusion_release_counts_as_a_release_outside_a_notice():
+    # 직전 안내가 없는 후속 요청은 다른 칸처럼 대상 없는 해제도 표시 구조상 해제로 센다(같은 조건 다시 + 시간 변경 적용)
+    raw = wire(
+        detail_intent="same_again",
+        set=[put("runtime_max", "100")],
+        release=[{**drop("countries_none", "JP"), "quote": "일본 영화도 이제 괜찮아"}],
+    )
+    result = read_b(req("일본 영화도 이제 괜찮아, 100분 이하로", prev=previous(countriesNone=["CN"])), raw)
+    assert not result.mark_errors and result.interpretation["filters"] == {"countriesNone": ["CN"], "runtimeMax": 100}
+
+
+def test_an_exclusion_added_with_another_fields_release_is_applied():
+    # 다른 칸을 풀고 제외만 더한 change는 다른 칸 표시로는 release다(고치기 전 "값 없는 change"로 보류)
+    raw = wire(
+        detail_intent="change",
+        set=[add("countries_none", "US")],
+        release=[{**drop("genres_any"), "quote": "장르는 상관없어"}],
+        semantic_query="",
+    )
+    result = read_b(req("장르는 상관없어, 미국 건 빼 줘", prev=previous(countriesNone=["CN"], genresAny=[53])), raw)
+    assert not result.mark_errors and result.interpretation["filters"] == {"countriesNone": ["CN", "US"]}
+
+
+@pytest.mark.parametrize("intent", ["out_of_scope", "title_search", "clarify"])
+def test_a_mismatched_outer_intent_is_not_turned_into_a_search_by_an_exclusion_release(intent):
+    # Codex F-90-007: release에 맞지 않는 바깥 의도는 다른 칸처럼 보류한다. `48fc0f7`은 검사용 이름이 바깥 의도를
+    # refine으로 바꿔 서비스 밖 요청이 검색으로 갔다
+    def ask(field, prev):
+        raw = wire(
+            intent=intent, detail_intent="release", release=[{**drop(field, "JP"), "quote": "일본 영화도 이제 괜찮아"}]
+        )
+        request = req("일본 영화도 이제 괜찮아. 오늘 날씨 알려줘", prev=previous(**prev), previousChangeNotApplied=True)
+        return read_b(request, raw)
+
+    result = ask("countries_none", {"countriesNone": ["JP"]})
+    include = ask("country", {"countries": ["JP"]})
+    # 보류 사유는 제외 칸 쪽에 "해제 없는 release"(DETAIL_STRUCTURE)가 더 붙을 수 있다. 보류·응답은 같다
+    assert "INTENT_MISMATCH" in result.mark_errors and include.mark_errors == ["INTENT_MISMATCH"]
+    assert result.outer_intent == include.outer_intent and result.change_code == include.change_code
+    assert result.interpretation["filters"] == {"countriesNone": ["JP"]}
+
+
+@pytest.mark.parametrize("order", ["whole_first", "code_first"])
+@pytest.mark.parametrize(("field", "prev"), [("countries_none", ["JP", "CN"]), ("lang_none", ["ja", "zh"])])
+@pytest.mark.parametrize("not_applied", [True, False])
+def test_a_whole_release_does_not_hide_a_release_add_conflict(order, field, prev, not_applied):
+    # Codex F-90-008: 같은 칸의 전체 해제·코드 해제·같은 코드 더하기가 함께 오면, 옛 구현은 해제를 합친 뒤 검사해
+    # 충돌을 놓치고 이전 제외를 풀었다. 개별 표시로 검사하므로 다른 칸처럼 보류한다
+    code = prev[0]
+    whole, one = {**drop(field), "quote": "다 괜찮아"}, {**drop(field, code), "quote": "다 괜찮아"}
+    raw = wire(
+        detail_intent="change",
+        set=[add(field, code), put("runtime_max", "100")],
+        release=[whole, one] if order == "whole_first" else [one, whole],
+    )
+    camel = {"countries_none": "countriesNone", "lang_none": "languagesNone"}[field]
+    extra = {"previousChangeNotApplied": True} if not_applied else {}
+    result = read_b(req("다 괜찮아, 100분 이하로", prev=previous(**{camel: prev}), **extra), raw)
+    assert "RELEASE_SET_CONFLICT" in result.mark_errors
+    assert result.interpretation["filters"] == {camel: prev}
+
+
+CAMEL = {"countries_none": "countriesNone", "lang_none": "languagesNone"}
+
+
+@pytest.mark.parametrize("not_applied", [True, False])
+@pytest.mark.parametrize(("field", "prev"), [("countries_none", ["CN"]), ("lang_none", ["zh"])])
+def test_an_exclusion_set_with_only_invalid_codes_holds_like_an_empty_one(field, prev, not_applied):
+    # Codex F-90-004: 코드 정리를 빈 값 검사 뒤에 해서, 남는 코드가 없는 제외는 버리고 시간 조건만 적용했다
+    extra = {"previousChangeNotApplied": True} if not_applied else {}
+    request = req("100분 이하로 보여줘", prev=previous(**{CAMEL[field]: prev}), **extra)
+    result = read_b(request, wire(detail_intent="change", set=[put("runtime_max", "100"), put(field, "000")]))
+    assert result.mark_errors == ["EMPTY_SET_VALUE"] and result.interpretation["filters"] == {CAMEL[field]: prev}
+    # 유효한 코드가 하나라도 남으면 그 코드만 더하고 함께 온 변경도 적용한다
+    code = {"countries_none": "jp", "lang_none": "JA"}[field]
+    result = read_b(request, wire(detail_intent="change", set=[put("runtime_max", "100"), put(field, "000", code)]))
+    upper = code.upper() if field == "countries_none" else code.lower()
+    assert not result.mark_errors
+    assert result.interpretation["filters"] == {CAMEL[field]: [*prev, upper], "runtimeMax": 100}
+
+
+@pytest.mark.parametrize("order", ["release_first", "whole_first"])
+@pytest.mark.parametrize(
+    ("field", "prev", "code"), [("countries_none", ["JP", "CN"], "jp"), ("lang_none", ["ja"], "JA")]
+)
+@pytest.mark.parametrize("not_applied", [True, False])
+def test_a_release_add_conflict_is_found_whatever_the_code_case(order, field, prev, code, not_applied):
+    # Codex F-90-008 남은 경우: 해제는 정리한 코드(JP), 더하기는 정리 전 코드(jp)로 비교해 충돌을 놓쳤다
+    whole, one = {**drop(field), "quote": "다 괜찮아"}, {**drop(field, prev[0]), "quote": "다 괜찮아"}
+    releases = [one] if order == "release_first" else [whole, one]
+    raw = wire(detail_intent="change", set=[add(field, code), put("runtime_max", "100")], release=releases)
+    extra = {"previousChangeNotApplied": True} if not_applied else {}
+    result = read_b(req("다 괜찮아, 100분 이하로", prev=previous(**{CAMEL[field]: prev}), **extra), raw)
+    assert "RELEASE_SET_CONFLICT" in result.mark_errors
+    assert result.interpretation["filters"] == {CAMEL[field]: prev}
+
+
+@pytest.mark.parametrize("not_applied", [True, False])
+@pytest.mark.parametrize(("field", "prev", "code"), [("countries_none", ["CN"], "JP"), ("lang_none", ["zh"], "ja")])
+def test_releasing_and_adding_an_absent_code_is_still_a_conflict(field, prev, code, not_applied):
+    # Codex F-90-009: 직전 안내 뒤 대상 없는 해제를 충돌 검사보다 먼저 지워서, 같은 코드를 풀고 빼는 표시가 통과했다
+    raw = wire(
+        detail_intent="change",
+        set=[add(field, code), put("runtime_max", "100")],
+        release=[{**drop(field, code), "quote": "다 괜찮아"}],
+    )
+    extra = {"previousChangeNotApplied": True} if not_applied else {}
+    result = read_b(req("다 괜찮아, 100분 이하로", prev=previous(**{CAMEL[field]: prev}), **extra), raw)
+    assert "RELEASE_SET_CONFLICT" in result.mark_errors
+    assert result.interpretation["filters"] == {CAMEL[field]: prev}
+
+
+@pytest.mark.parametrize(("field", "code"), [("countries_none", "JP"), ("lang_none", "ja")])
+def test_an_absent_release_does_not_hide_a_mismatched_outer_intent(field, code):
+    # Codex F-90-010: 대상 없는 해제만 있던 release를 change로 바꿔 원래의 INTENT_MISMATCH(release에 recommend)를
+    # 가렸다. 새 검색 문장으로 검색에 들어갔다. 다른 칸처럼 보류하고 이전 검색 문장을 둔다
+    raw = wire(
+        intent="recommend",
+        detail_intent="release",
+        release=[{**drop(field, code), "quote": "일본 영화도 이제 괜찮아"}],
+        semantic_query="신나는 액션",
+    )
+    request = req("일본 영화도 이제 괜찮아", prev=previous(countriesNone=["CN"]), previousChangeNotApplied=True)
+    result = read_b(request, raw)
+    assert "INTENT_MISMATCH" in result.mark_errors and result.change_code == "CONDITION_TARGET_UNSPECIFIED"
+    assert result.interpretation["semanticQuery"] == "잔잔한 영화"
+    assert result.interpretation["filters"] == {"countriesNone": ["CN"]}
 
 
 # PR #97 리뷰(박준우 님)·재검토(F-97-004, L-260): 모델이 제외 칸을 보는 경로에서 겹치면 제외가 남는다 ----------------

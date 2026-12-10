@@ -25,7 +25,16 @@ LIST_FIELDS = (
     "reference_titles",
     "exclude_titles",
     "people",
+    "countries_none",
+    "lang_none",
 )
+# 질문에서 뺀 나라·원어(해석의 제외 칸 `countriesNone`·`languagesNone`, 이슈 #90). 다른 목록 필드와 같은 경로로 파싱·
+# 검사·적용한다(L-267). 응답 형식에는 `EXCLUSION_FILTERS_ENABLED`가 켜졌을 때만 들어간다(`followup`이 정한다).
+# 다른 목록 필드와 다른 점: 값은 코드로 정리하고(나라 대문자·원어 소문자), replace도 더하기로 적용한다(L-262: 근거
+# 구절이 없는 replace가 사용자가 풀지 않은 이전 제외를 지우면 안 된다. 이전 제외는 근거 있는 release로만 풀린다)
+EXCLUSION_FIELDS = ("countries_none", "lang_none")
+CODE_FIELDS = ("country", "lang", "countries_none", "lang_none")  # 두 글자 코드 목록(나라는 대문자, 원어는 소문자)
+UPPER_CODE_FIELDS = ("country", "countries_none")
 SCALAR_FIELDS = (
     "media",
     "runtime_min",
@@ -171,6 +180,13 @@ def _norm_list(values: object) -> list:
     return out
 
 
+def codes(name: str, values: list) -> list:
+    """코드 목록 필드의 값을 정리한다: 두 글자 영문만, 나라는 대문자·원어는 소문자, 중복 없이."""
+    upper = name in UPPER_CODE_FIELDS
+    kept = [v.upper() if upper else v.lower() for v in values if isinstance(v, str) and len(v) == 2 and v.isascii()]
+    return list(dict.fromkeys(v for v in kept if v.isalpha()))
+
+
 def parse(raw: dict) -> Marks:
     """모델 원 출력에서 표시를 꺼낸다. 스키마·자료형·허용 밖 enum은 502다."""
     if not isinstance(raw, dict):
@@ -192,6 +208,10 @@ def parse(raw: dict) -> Marks:
             value = _norm_list(value) if isinstance(value, list) else value
             if not isinstance(value, list):
                 raise _bad()
+            if name in EXCLUSION_FIELDS:
+                # 해제 값과 같은 규칙으로 먼저 정리한다: 표기만 다른 코드끼리 충돌을 보고(F-90-008), 남는 코드가
+                # 없으면 빈 값으로 보류한다(F-90-004)
+                value = codes(name, value)
         elif isinstance(value, (list, dict)):
             raise _bad()
         else:
@@ -216,6 +236,10 @@ def parse(raw: dict) -> Marks:
         value = item["value"]
         if isinstance(value, list):
             value = _norm_list(value)
+            if name in EXCLUSION_FIELDS and value:
+                # 이전 제외(정리된 코드)와 견줄 수 있게 같은 규칙으로 정리한다. 남는 코드가 없으면 원래 값을 둔다: 빈
+                # 목록으로 바꾸면 칸 전체 해제가 된다. 원래 값은 이전 제외에 없어 없는 대상으로 무시된다
+                value = codes(name, value) or value
         elif isinstance(value, dict):
             raise _bad()
         else:
@@ -373,11 +397,8 @@ def _valid_set(item: Set) -> tuple[Set | None, str | None]:
     name, value = item.field, item.value
     if name in ("genres_any", "genres_all", "genres_none"):
         kept = [v for v in value if v in genres.COMMON_GENRES]
-    elif name in ("country", "lang"):
-        kept = [
-            v.upper() if name == "country" else v.lower() for v in value if len(v) == 2 and v.isascii() and v.isalpha()
-        ]
-        kept = list(dict.fromkeys(kept))
+    elif name in CODE_FIELDS:
+        kept = codes(name, value)
     elif name in LIST_FIELDS:
         kept = [v for v in value if isinstance(v, str) and v]
     elif name == "media":
@@ -474,6 +495,8 @@ def apply(previous: dict, marks: Marks, *, notice_code: str | None = None, chang
         valid, why = _valid_set(item)
         if valid is None:
             noted.append(why)  # 무효 변경: 이전 값을 유지하고 변경 표시에도 남기지 않는다
+        elif valid.field in EXCLUSION_FIELDS and valid.op == "replace":
+            valid_sets.append(Set(valid.field, "add", valid.value))  # 제외 칸의 replace는 더하기다(L-262)
         else:
             valid_sets.append(valid)
 
