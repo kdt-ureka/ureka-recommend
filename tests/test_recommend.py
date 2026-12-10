@@ -70,7 +70,7 @@ def item_no(key):
 
 
 def bf(*items):
-    """보충 호출의 응답. 후보 1~2편에 대한 항목 목록이다."""
+    """보충 호출의 응답. 보낸 후보에 대한 항목 목록이다(답하지 않은 후보는 거절로 본다)."""
     return {"items": list(items)}
 
 
@@ -230,12 +230,17 @@ def test_missing_pick_is_backfilled_by_code_chosen_candidate():
     assert result["recommendations"][2] == {"contentId": content_id(2), "reason": "보충 이유예요."}
     assert result["shortage"] is False and result["aiGenerated"] is True and result["messageCode"] is None
     meta = result["metadata"]
-    assert meta["promptVersions"] == {"interpret": "interp-v3.2.1", "generate": "gen-v4.4", "backfill": "backfill-v2"}
+    assert meta["promptVersions"] == {
+        "interpret": "interp-v3.2.1",
+        "generate": "gen-v4.4",
+        "backfill": "backfill-v2.0.1",
+    }
     assert set(meta["execution"]) == {"interpret", "generate", "backfill"}
-    # 보충 호출은 코드가 정한 다음 관련도 후보(movie:2) 1편만 보내고, 보충용 프롬프트·스키마를 쓴다
+    # 보충 호출은 빈 칸 1개 + 2편 = 다음 관련도 후보 3편(movie:2·3·4)을 보내고 보충용 프롬프트·스키마를 쓴다(#103)
     assert len(gemini.calls) == 2 and gemini.system(1) == BACKFILL_SYSTEM
     assert gemini.calls[1]["generationConfig"]["responseSchema"] == BACKFILL_SCHEMA
-    assert gemini.user(1).count("- content_key:") == 1 and "movie:2 |" in gemini.user(1)
+    assert gemini.user(1).count("- content_key:") == 3
+    assert all(f"movie:{n} |" in gemini.user(1) for n in (2, 3, 4))
 
 
 def test_backfill_never_reuses_selected_dropped_or_excluded_works():
@@ -254,13 +259,43 @@ def test_backfill_rejection_leaves_the_slot_empty_with_a_shortage_notice():
     assert all(item["reason"] != FALLBACK_REASON for item in result["recommendations"])
 
 
-def test_two_missing_slots_use_one_backfill_call_with_both_candidates():
+def test_two_missing_slots_use_one_backfill_call_with_two_extra_candidates():
     result, gemini = run([gen(pick("movie:1")), bf(item_ok("movie:2", "둘째예요."), item_no("movie:3"))])
     assert ids(result) == [content_id(1), content_id(2)] and len(gemini.calls) == 2  # 첫 생성 1번 + 보충 1번
-    assert (
-        gemini.user(1).count("- content_key:") == 2 and "movie:2 |" in gemini.user(1) and "movie:3 |" in gemini.user(1)
-    )
+    assert gemini.user(1).count("- content_key:") == 4  # 빈 칸 2개 + 2편(movie:2~5), 이슈 #103
+    assert all(f"movie:{n} |" in gemini.user(1) for n in range(2, 6)) and "movie:6 |" not in gemini.user(1)
     assert result["metadata"]["execution"]["backfill"]["attempts"] == 1
+
+
+def test_three_valid_picks_never_call_backfill():
+    result, gemini = run([gen(*FULL)])
+    assert len(ids(result)) == 3 and len(gemini.calls) == 1 and "backfill" not in result["metadata"]["execution"]
+
+
+def test_rejected_first_backfill_candidate_is_replaced_by_the_next_suitable_one():
+    """이슈 #103 사례: 고른 작품 하나가 검증에서 빠지고 첫 보충 후보가 거절돼도, 다음 적합 후보로 3편을 채운다."""
+    replies = [
+        gen(pick("movie:1"), pick("movie:12"), pick("movie:11", "famous")),  # movie:12는 유명작인데 관련도로 적음
+        bf(item_no("movie:2"), item_ok("movie:3", "셋째예요."), item_ok("movie:4", "넷째예요.")),
+    ]
+    result, gemini = run(replies)
+    assert ids(result) == [content_id(1), content_id(11), content_id(3)] and len(gemini.calls) == 2
+    assert result["shortage"] is False and result["notice"] is None and result["aiGenerated"] is True
+    assert result["recommendations"][2]["reason"] == "셋째예요."  # 적합한 앞 순서 하나만, movie:4는 쓰지 않는다
+
+
+def test_suitable_backfill_answers_fill_only_the_empty_slots_in_candidate_order():
+    reply = bf(item_ok("movie:4", "넷째예요."), item_ok("movie:3", "셋째예요."), item_ok("movie:2", "둘째예요."))
+    result, _ = run([gen(pick("movie:1"), pick("movie:11", "famous"), pick("movie:999")), reply])
+    assert ids(result) == [content_id(1), content_id(11), content_id(2)]  # 답 순서가 아니라 후보 순서(점수순)
+
+
+def test_backfill_sends_only_the_candidates_that_remain():
+    """남은 관련도 후보가 빈 칸 × 3보다 적으면 남은 것만 보낸다(후보 소진 뒤 부족 결과는 그대로)."""
+    candidates = make_set(relevance=3, famous=1)  # 빈 칸 2개 + 2편 = 4편을 보낼 자리지만 남은 관련도는 2편
+    result, gemini = run([gen(pick("movie:1")), bf(item_ok("movie:2"), item_no("movie:3"))], candidates=candidates)
+    assert gemini.user(1).count("- content_key:") == 2 and ids(result) == [content_id(1), content_id(2)]
+    assert result["shortage"] is True
 
 
 def test_all_missing_slots_rejected_still_costs_only_one_call():
@@ -337,6 +372,130 @@ def test_backfill_is_skipped_when_remaining_time_is_below_the_threshold():
     assert (
         len(gemini.calls) == 1 and len(ids(result)) == 2 and result["shortage"] is True
     )  # 시간 부족 = 부족 결과(오류 아님)
+
+
+def test_default_threshold_skips_backfill_when_less_than_three_seconds_remain():
+    """기본 시작 기준은 3초다(이슈 #103). 남은 시간이 그보다 적으면 보충하지 않고 부족 결과로 끝낸다."""
+    result, gemini = run([gen(pick("movie:1"), pick("movie:2"))], deadline_seconds=2.5)
+    assert len(gemini.calls) == 1 and len(ids(result)) == 2 and result["shortage"] is True
+
+
+def test_backfill_does_not_start_once_its_own_deadline_has_passed():
+    """보충 마감(recommend 마감 0.5초 전)이 이미 지났으면 시작하지 않고 이미 고른 2편으로 끝낸다(이슈 #103)."""
+    result, gemini = run(
+        [gen(pick("movie:1"), pick("movie:2")), bf(item_ok("movie:3"))],
+        deadline_seconds=1.0,
+        delay=0.6,  # 첫 생성 0.6초 뒤 남은 시간 0.4초: 보충 마감(0.5초 전)이 이미 지남
+        backfill_min_remaining_seconds=0.0,
+    )
+    assert len(ids(result)) == 2 and result["shortage"] is True and len(gemini.calls) == 1
+
+
+def test_backfill_that_overruns_its_deadline_returns_the_picks_made_so_far(monkeypatch):
+    seen = []
+
+    async def slow_backfill(app, settings, system, user, schema, deadline, **kwargs):
+        seen.append(deadline)
+        if len(seen) == 1:
+            return gen(pick("movie:1"), pick("movie:2")), {**EMPTY, "attempts": 1}
+        await asyncio.sleep(max(0.0, (deadline - datetime.now(UTC)).total_seconds()) + 0.05)  # 보충 마감을 넘김
+        error = SearchError(504, "AI_TIMEOUT")
+        error.metrics = {**EMPTY, "attempts": 1}
+        raise error
+
+    monkeypatch.setattr("app.recommend.generate_json", slow_backfill)
+    result, _ = run([], deadline_seconds=1.5, backfill_min_remaining_seconds=0.0)
+    assert len(ids(result)) == 2 and result["shortage"] is True  # recommend 마감 전이라 504가 아니다
+    assert 0.45 <= (seen[0] - seen[1]).total_seconds() <= 0.55  # 보충은 recommend 마감 0.5초 전을 받는다
+    assert result["metadata"]["execution"]["backfill"]["attempts"] == 1
+
+
+def test_backfill_confirmed_after_its_deadline_is_not_used(monkeypatch):
+    """응답은 보충 마감 전에 왔어도 처리·후보 검증을 마친 시점에 보충 마감을 넘겼으면 새 작품을 붙이지 않는다
+    (F-103-003). 응답 처리와 후보 검증 어느 쪽이 늦어져도 같다."""
+    import app.recommend as module
+
+    seen = []
+    real = module.generate_json
+    original = module.accept_backfill
+
+    async def remember(app, settings, system, user, schema, deadline, **kwargs):
+        seen.append(deadline)
+        return await real(app, settings, system, user, schema, deadline, **kwargs)
+
+    def slow_accept(answer, candidate):
+        time.sleep(max(0.0, (seen[-1] - datetime.now(UTC)).total_seconds() + 0.05))  # 보충 마감만 넘김
+        return original(answer, candidate)
+
+    monkeypatch.setattr(module, "generate_json", remember)
+    monkeypatch.setattr(module, "accept_backfill", slow_accept)
+    result, gemini = run(
+        [gen(pick("movie:1"), pick("movie:2")), bf(item_ok("movie:3"))],
+        deadline_seconds=1.5,
+        backfill_min_remaining_seconds=0.0,
+    )
+    assert len(gemini.calls) == 2 and len(ids(result)) == 2 and result["shortage"] is True
+    assert result["metadata"]["execution"]["backfill"]["attempts"] == 1  # 시도 기록은 남는다
+
+
+def test_retry_that_never_sends_is_not_counted_as_an_attempt():
+    """재시도 대기 뒤 마감이 지났으면 보내지 않으므로 시도로 세지 않는다(F-103-004)."""
+    from app.genai import generate_json
+
+    sent = []
+
+    def handler(request):
+        sent.append(request)
+        return httpx.Response(503)
+
+    async def oversleep(seconds):
+        await asyncio.sleep(0.6)  # 짧은 재시도 대기를 허락받았지만 자는 사이 마감(0.5초)이 지난다
+
+    app = type("App", (), {})()
+    app.state = type("State", (), {})()
+    app.state.genai_transport = httpx.MockTransport(handler)
+    app.state.genai_sleep = oversleep
+    settings = Settings(
+        _env_file=None,
+        mock_mode=False,
+        internal_service_token=TOKEN,
+        gemini_api_key="synthetic",
+        max_attempts=3,
+        retry_base_delay=0.01,
+    )
+    deadline = datetime.now(UTC) + timedelta(seconds=0.5)
+    with pytest.raises(SearchError) as error:
+        asyncio.run(generate_json(app, settings, "s", "u", {"type": "OBJECT"}, deadline))
+    assert len(sent) == 1 and error.value.metrics["attempts"] == 1
+
+
+def test_attempt_is_counted_only_with_the_time_checked_for_that_send(monkeypatch):
+    """시도를 센 뒤 마감을 다시 검사해 보내지 못하는 틈이 없다: 센 시도마다 실제 요청이 하나 있다(F-103-004)."""
+    import app.genai as genai
+
+    checks = []
+
+    def remaining_once(deadline):
+        checks.append(deadline)
+        if len(checks) > 1:
+            raise SearchError(504, "AI_TIMEOUT")  # 첫 확인 뒤 곧바로 마감이 지난 상황
+        return 0.5
+
+    sent = []
+
+    def handler(request):
+        sent.append(request)
+        return gemini_reply({"ok": True})
+
+    monkeypatch.setattr(genai, "remaining", remaining_once)
+    app = type("App", (), {})()
+    app.state = type("State", (), {})()
+    app.state.genai_transport = httpx.MockTransport(handler)
+    settings = Settings(_env_file=None, mock_mode=False, internal_service_token=TOKEN, gemini_api_key="synthetic")
+    _, metrics = asyncio.run(
+        genai.generate_json(app, settings, "s", "u", {"type": "OBJECT"}, datetime.now(UTC) + timedelta(seconds=1))
+    )
+    assert len(sent) == metrics["attempts"] == 1
 
 
 def test_deadline_passed_before_backfill_is_an_error_not_a_shortage():
@@ -459,12 +618,12 @@ def test_backfill_error_that_arrives_after_the_deadline_is_an_error(monkeypatch)
         calls.append(system)
         if len(calls) == 1:
             return gen(pick("movie:1"), pick("movie:2")), {**EMPTY, "attempts": 1}
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.9)  # recommend 마감(0.8초)까지 넘김
         raise SearchError(502, "AI_UPSTREAM_ERROR")
 
     monkeypatch.setattr("app.recommend.generate_json", first_ok_then_late_failure)
     with pytest.raises(SearchError) as error:
-        run([], deadline_seconds=0.2)
+        run([], deadline_seconds=0.8, backfill_min_remaining_seconds=0.0)
     assert error.value.status == 504 and len(calls) == 2
 
 

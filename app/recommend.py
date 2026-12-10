@@ -13,7 +13,7 @@
    (고정 이유로 채우지 않는다).
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import FastAPI
 
@@ -48,6 +48,7 @@ from app.messages import (
 )
 from app.schemas import RagRequest
 from app.select import (
+    BACKFILL_EXTRA_CANDIDATES,
     MAX_PICKS,
     NOTICE_MAX,
     Pick,
@@ -57,6 +58,11 @@ from app.select import (
     tidy_text,
     validate_generation,
 )
+
+# 보충 호출은 recommend 마감보다 이만큼 이른 시각을 자기 마감으로 쓴다(이슈 #103). 보충이 늦어지거나 재시도하다 그
+# 마감을 넘기면 오류(504)가 아니라 이미 고른 작품으로 끝난다(D54 "시간 부족이면 부족 결과"). recommend 전체 마감을
+# 넘긴 경우는 지금처럼 오류다(02 5절).
+BACKFILL_DEADLINE_MARGIN = timedelta(seconds=0.5)
 
 
 def seconds_left(deadline: datetime) -> float:
@@ -155,20 +161,25 @@ async def backfill(
     execution: dict,
     versions: dict,
 ) -> list[Pick]:
-    """3편이 안 되면 빈 칸 수만큼 후보를 코드가 정하고, 그 작품들의 이유를 **한 번의 호출**로 받는다.
+    """3편이 안 되면 빈 칸보다 2편 많은 후보를 코드가 정하고, 그 작품들의 적합 여부와 이유를 **한 번의 호출**로 받는다.
 
     후보별로 따로 부르면 재시도 합계가 단계별 시도 횟수 상한(0~4)을 넘어 응답 검증이 실패할 수 있어, 한 번의 생성
-    작업으로 묶는다(구현상의 선택이며 정본이 호출 횟수를 정한 것은 아니다). AI가 부적합이라고
-    답하거나 항목이 빠지거나 호출이 실패하거나 시간이 부족하면 그 칸은 비운다(고정 이유로 채우지 않는다).
+    작업으로 묶는다(구현상의 선택이며 정본이 호출 횟수를 정한 것은 아니다). 적합한 작품을 후보 순서(점수순)로
+    빈 칸만큼만 쓴다(이슈 #103). 적합한 작품이 모자라거나 호출이 실패하거나, 시작 전 남은 시간이 설정보다 적거나,
+    보충 마감(recommend 마감 0.5초 전) 안에 끝나지 않으면 남은 칸은 비운다(고정 이유로 채우지 않는다).
     """
-    chosen = backfill_candidates(candidates, picks, skipped, excluded, MAX_PICKS - len(picks))
+    empty = MAX_PICKS - len(picks)
+    if empty <= 0:
+        return picks  # 빈 칸이 없으면 보충하지 않는다(여분 2편만으로 호출하지 않는다)
+    chosen = backfill_candidates(candidates, picks, skipped, excluded, empty + BACKFILL_EXTRA_CANDIDATES)
     if not chosen:
         return picks  # 후보 소진: 부족 결과를 허용한다
     left = seconds_left(deadline)
     if left <= 0:
         raise SearchError(504, "AI_TIMEOUT")  # 기한 초과는 부족 결과가 아니라 오류
-    if left <= settings.backfill_min_remaining_seconds:
-        return picks  # 보충 호출을 시작하기에 시간이 부족: 부족 결과를 허용한다
+    backfill_deadline = deadline - BACKFILL_DEADLINE_MARGIN
+    if left <= settings.backfill_min_remaining_seconds or seconds_left(backfill_deadline) <= 0:
+        return picks  # 남은 시간이 시작 기준 이하이거나 보충 마감이 지남: 부족 결과를 허용한다
     try:
         raw, metrics = await generate_json(
             app,
@@ -176,13 +187,13 @@ async def backfill(
             BACKFILL_SYSTEM,
             backfill_input(query, summary, chosen),
             BACKFILL_SCHEMA,
-            deadline,
+            backfill_deadline,
             label=("backfill", BACKFILL_VERSION),
         )
         record(execution, versions, "backfill", BACKFILL_VERSION, metrics)
         answers = parse_backfill(raw)
     except SearchError as exc:
-        remaining(deadline)  # 마감이 지났으면 504
+        remaining(deadline)  # recommend 마감이 지났으면 504. 보충 마감만 지났으면 부족 결과
         if exc.metrics:
             record(execution, versions, "backfill", BACKFILL_VERSION, exc.metrics)
         return picks
@@ -193,9 +204,16 @@ async def backfill(
         by_key.setdefault(answer.content_key, answer)  # 같은 작품의 중복 항목은 첫 항목만
     result = list(picks)
     for candidate in chosen:  # 후보 순서(점수순)로, 항목이 없거나 후보 밖 키는 무시한다
+        if len(result) >= MAX_PICKS:
+            break  # 빈 칸을 다 채우면 나머지 적합 작품은 쓰지 않는다
         accepted = accept_backfill(by_key.get(candidate.content_key), candidate)
         if accepted is not None:
             result.append(accepted)
+    if len(result) > len(picks) and seconds_left(backfill_deadline) <= 0:
+        # 응답 처리·후보 검증까지 마친 확정 시점에 보충 마감을 넘겼다.
+        # 새 작품을 붙이지 않고 부족 결과로 끝낸다(시도 기록은 남김).
+        remaining(deadline)  # recommend 마감까지 지났으면 504
+        return picks
     return result
 
 
