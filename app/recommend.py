@@ -179,7 +179,7 @@ async def backfill(
         raise SearchError(504, "AI_TIMEOUT")  # 기한 초과는 부족 결과가 아니라 오류
     backfill_deadline = deadline - BACKFILL_DEADLINE_MARGIN
     if left <= settings.backfill_min_remaining_seconds or seconds_left(backfill_deadline) <= 0:
-        return picks  # 보충 호출을 시작하기에 시간이 부족: 부족 결과를 허용한다
+        return picks  # 남은 시간이 시작 기준 이하이거나 보충 마감이 지남: 부족 결과를 허용한다
     try:
         raw, metrics = await generate_json(
             app,
@@ -192,6 +192,9 @@ async def backfill(
         )
         record(execution, versions, "backfill", BACKFILL_VERSION, metrics)
         answers = parse_backfill(raw)
+        if seconds_left(backfill_deadline) <= 0:
+            remaining(deadline)  # recommend 마감까지 지났으면 504
+            return picks  # 응답은 왔지만 보충 마감을 넘겼다: 새 작품을 붙이지 않고 부족 결과(시도 기록은 남김)
     except SearchError as exc:
         remaining(deadline)  # recommend 마감이 지났으면 504. 보충 마감만 지났으면 부족 결과
         if exc.metrics:

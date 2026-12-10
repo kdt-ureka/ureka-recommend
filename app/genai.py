@@ -76,10 +76,11 @@ async def _attempts(app, settings, body, deadline, metrics, started, last, sleep
         headers={"x-goog-api-key": settings.gemini_api_key.get_secret_value()},
     ) as client:
         for attempt in range(1, settings.max_attempts + 1):
-            metrics["attempts"] = attempt
+            left = remaining(deadline)  # 마감이 지났으면 보내지 않고 끝낸다(시도로 세지 않는다)
+            metrics["attempts"] = attempt  # 실제로 보내는 요청만 센다
             retry_after = None
             try:
-                async with asyncio.timeout(remaining(deadline)):
+                async with asyncio.timeout(left):
                     response = await client.post(
                         f"/v1beta/models/{settings.generation_model}:generateContent",
                         json=body,

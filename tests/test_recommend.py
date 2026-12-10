@@ -410,6 +410,65 @@ def test_backfill_that_overruns_its_deadline_returns_the_picks_made_so_far(monke
     assert result["metadata"]["execution"]["backfill"]["attempts"] == 1
 
 
+def test_backfill_answer_parsed_after_its_deadline_is_not_used(monkeypatch):
+    """응답은 보충 마감 전에 왔어도 처리하다 보충 마감을 넘기면 새 작품을 붙이지 않는다(F-103-003)."""
+    import app.recommend as module
+
+    original = module.parse_backfill
+    seen = {}
+
+    async def remember(app, settings, system, user, schema, deadline, **kwargs):
+        seen.setdefault("deadlines", []).append(deadline)
+        return await real(app, settings, system, user, schema, deadline, **kwargs)
+
+    def slow_parse(raw):
+        late = (seen["deadlines"][-1] - datetime.now(UTC)).total_seconds() + 0.05
+        time.sleep(max(0.0, late))  # 보충 마감을 넘기지만 recommend 마감(0.5초 뒤)은 남는다
+        return original(raw)
+
+    real = module.generate_json
+    monkeypatch.setattr(module, "generate_json", remember)
+    monkeypatch.setattr(module, "parse_backfill", slow_parse)
+    result, gemini = run(
+        [gen(pick("movie:1"), pick("movie:2")), bf(item_ok("movie:3"))],
+        deadline_seconds=1.5,
+        backfill_min_remaining_seconds=0.0,
+    )
+    assert len(gemini.calls) == 2 and len(ids(result)) == 2 and result["shortage"] is True
+    assert result["metadata"]["execution"]["backfill"]["attempts"] == 1  # 시도 기록은 남는다
+
+
+def test_retry_that_never_sends_is_not_counted_as_an_attempt():
+    """재시도 대기 뒤 마감이 지났으면 보내지 않으므로 시도로 세지 않는다(F-103-004)."""
+    from app.genai import generate_json
+
+    sent = []
+
+    def handler(request):
+        sent.append(request)
+        return httpx.Response(503)
+
+    async def oversleep(seconds):
+        await asyncio.sleep(0.6)  # 짧은 재시도 대기를 허락받았지만 자는 사이 마감(0.5초)이 지난다
+
+    app = type("App", (), {})()
+    app.state = type("State", (), {})()
+    app.state.genai_transport = httpx.MockTransport(handler)
+    app.state.genai_sleep = oversleep
+    settings = Settings(
+        _env_file=None,
+        mock_mode=False,
+        internal_service_token=TOKEN,
+        gemini_api_key="synthetic",
+        max_attempts=3,
+        retry_base_delay=0.01,
+    )
+    deadline = datetime.now(UTC) + timedelta(seconds=0.5)
+    with pytest.raises(SearchError) as error:
+        asyncio.run(generate_json(app, settings, "s", "u", {"type": "OBJECT"}, deadline))
+    assert len(sent) == 1 and error.value.metrics["attempts"] == 1
+
+
 def test_deadline_passed_before_backfill_is_an_error_not_a_shortage():
     with pytest.raises(SearchError) as error:
         run([gen(pick("movie:1"), pick("movie:2"))], deadline_seconds=0.2, delay=0.4)
