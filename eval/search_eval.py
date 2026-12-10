@@ -3,11 +3,16 @@
 해석(LLM)과 추천 이유 생성은 거치지 않는다. 모델을 부르지 않으므로 비용이 없다. 질문 벡터는 미리 저장한 파일에서만
 읽고, 파일에 없는 질문이 있으면 임베딩하지 않고 멈춘다. 사용법과 준비물은 eval/README.md.
 
+튜닝 실험(#93): `--policy`로 다른 재정렬 정책을, `--pool`로 다른 의미 후보 수를 고를 수 있다. 둘 중 하나라도
+주면 평가자가 로컬 DB에 직접 만든 실험용 함수 사본을 부른다(저장소에는 넣지 않는다, 만드는 법은 README). 옵션이
+없으면 서비스와 같은 정책·함수로 돈다.
+
 정답표·질문 벡터·판정 기록·결과는 저장소에 넣지 않는다(TMDB 데이터 포함). 데이터 폴더가 git 저장소 안이거나 입력·결과의
 실제 위치(링크를 따라간 곳)가 데이터 폴더 밖이면 시작하지 않는다. 화면에는 수치를 찍지 않고 파일에만 남긴다.
 """
 
 import argparse
+import copy
 import csv
 import hashlib
 import io
@@ -15,15 +20,17 @@ import json
 import math
 import os
 import re
+import statistics
 import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 from app import genres
 from app.candidates import CONTENT_KEY, CandidateSet
 from app.mapping import PROFILE
-from app.search_v2 import CONTRACT_VERSION, POLICY_VERSION, RATING_RANK, parse_result, validate_body
+from app.search_v2 import CONTRACT_VERSION, POLICY_VERSION, RATING_RANK, check_order, parse_result, validate_body
 
 DSN_ENV = "EVAL_PG_DSN"
 MAPPING_VERSION = "genre-map-v1"
@@ -52,7 +59,17 @@ KNOWN_KEYS = frozenset(
     | {"origin_country_any", "original_language", "certification_any", *INT_KEYS, *OTT_CODES}
 )
 RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-METRICS = ("P@10", "P@10(정답표만)", "nDCG@10", "Hit@10", "MRR@10", "Recall@20")
+POLICY_NAME = RUN_NAME  # SQL 문장에 그대로 넣으므로 같은 좁은 글자만 받는다
+METRICS = ("P@3", "P@10", "P@10(정답표만)", "nDCG@10", "Hit@10", "MRR@10", "Recall@20")
+# 인지도(#93). 판정은 "질문에 맞는가"만 보므로, 인기도 가중치의 효과는 결과에 덜 알려진 작품이 얼마나 있는지로
+# 따로 본다. 결과가 없는 문항(오류·빈 결과)은 값이 없고 평균에서 빠진다. 정확도와 달리 0으로 셀 값이 없기 때문이다
+FAME = ("10표 미만(상위 3)", "10표 미만(상위 10)", "투표 수 중앙값(상위 10)")
+OBSCURE_VOTES = 10
+SERVICE_POOL = 100  # 서비스 함수의 의미 후보 수(정의서 17의 4절). 실험용 함수만 다른 값을 받는다
+# 서비스 함수의 사본: 후보 수를 세 번째 인자로 받고, 비활성 정책도 받는다(정책 표는 식마다 활성 정책을 하나만 허용해
+# 실험 정책을 활성으로 넣을 수 없다). 만드는 법은 README
+EXPERIMENT_FUNCTION = "search_contents_v2_exp"
+SCORE_TOLERANCE = 1e-9  # 서비스 검사(app.search_v2.TOLERANCE)와 같다
 Search = Callable[[list[float], dict], object]
 Parse = Callable[[object, dict], CandidateSet]
 
@@ -226,8 +243,10 @@ def convert(hard: dict, providers: dict[str, str]) -> tuple[dict, list[str], lis
     return filters, otts, lost
 
 
-def build_spec(filters: dict, otts: list[str], limit: int) -> dict:
-    """취향 가산점·제외 목록 없이 정답 조건만 넣은 p_spec. 서비스 어댑터와 같은 입력 검사를 통과해야 한다."""
+def build_spec(filters: dict, otts: list[str], limit: int, policy: str | None = None) -> dict:
+    """취향 가산점·제외 목록 없이 정답 조건만 넣은 p_spec. 서비스 어댑터와 같은 입력 검사를 통과해야 한다.
+
+    policy를 주면 서비스 정책으로 입력 검사를 통과시킨 뒤 정책 이름만 바꿔 보낸다(실험용 정책, #93)."""
     spec = {
         "contract_version": CONTRACT_VERSION,
         "mapping_version": MAPPING_VERSION,
@@ -244,7 +263,7 @@ def build_spec(filters: dict, otts: list[str], limit: int) -> dict:
         "famous_limit": 5,
     }
     validate_body(spec)
-    return spec
+    return {**spec, "policy_version": policy} if policy else spec
 
 
 def unit(vector: list[float]) -> list[float]:
@@ -266,7 +285,8 @@ def ndcg(relevances: list[float], k: int = 10) -> float:
 def score(ranked: list[str], gold: set[str], judged: dict[str, int]) -> dict:
     """한 문항의 지표. `ranked`는 검색이 돌려준 순서, `judged`는 이 문항의 작품별 판정 점수(0~3).
 
-    맞음 = 정답표 작품이거나 판정 2점 이상. 판정 기록이 없는 작품은 틀림으로 세므로 P@10은 하한이다.
+    맞음 = 정답표 작품이거나 판정 2점 이상. 판정 기록이 없는 작품은 틀림으로 세므로 P@3·P@10은 하한이다.
+    P@3의 분모는 결과가 3편보다 적어도 3이다(제품은 상위 후보에서 3편을 고른다).
     P@10(정답표만)·Hit@10·MRR@10·Recall@20은 정답표만 쓴다. P@10의 분모는 결과가 10편보다 적어도 10이다.
     판정 커버리지의 분모는 돌려받은 상위 작품 수다(결과가 없으면 None). 미판정 작품 수가 0이어야 P@10이 하한이 아니다.
     nDCG@10은 예전 평가(평가 v4)와 같은 정의다: 이상 순위를 돌려받은 상위 10편 안에서만 만든다. 돌려받지 못한 정답은
@@ -278,6 +298,7 @@ def score(ranked: list[str], gold: set[str], judged: dict[str, int]) -> dict:
     okay = [key in gold or judged.get(key, -1) >= 2 for key in top10]
     hit = [key in gold for key in ranked]
     return {
+        "P@3": sum(okay[:3]) / 3,
         "P@10": sum(okay) / 10,
         "P@10(정답표만)": sum(hit[:10]) / 10,
         "nDCG@10": ndcg([float(x) for x in okay]),
@@ -289,14 +310,91 @@ def score(ranked: list[str], gold: set[str], judged: dict[str, int]) -> dict:
     }
 
 
+def fame(votes: list[int | None]) -> dict:
+    """한 문항의 인지도. `votes`는 검색이 돌려준 순서의 투표 수다. 투표 수가 없는 작품은 0표로 센다."""
+    counts = [vote or 0 for vote in votes]
+    if not counts:
+        return dict.fromkeys(FAME)
+    return {
+        "10표 미만(상위 3)": sum(vote < OBSCURE_VOTES for vote in counts[:3]) / len(counts[:3]),
+        "10표 미만(상위 10)": sum(vote < OBSCURE_VOTES for vote in counts[:10]) / len(counts[:10]),
+        "투표 수 중앙값(상위 10)": float(statistics.median(counts[:10])),
+    }
+
+
 def summarize(rows: list[dict]) -> dict:
-    """문항별 결과의 평균. 오류가 난 문항도 0점으로 평균에 들어간다(빼면 수치가 좋아 보인다)."""
-    covered = [row["판정 커버리지"] for row in rows if row["판정 커버리지"] is not None]
+    """문항별 결과의 평균. 오류가 난 문항도 0점으로 평균에 들어간다(빼면 수치가 좋아 보인다).
+
+    판정 커버리지와 인지도는 결과가 있는 문항만 평균한다(0으로 셀 값이 없다)."""
     block = {"문항": len(rows)}
     for name in METRICS:
         block[name] = round(sum(row[name] for row in rows) / len(rows), 3) if rows else None
-    block["판정 커버리지"] = round(sum(covered) / len(covered), 3) if covered else None
+    for name in ("판정 커버리지", *FAME):
+        present = [row[name] for row in rows if row.get(name) is not None]
+        block[name] = round(sum(present) / len(present), 3) if present else None
     return block
+
+
+# ---------------------------------------------------------------- 튜닝 실험(#93)
+
+
+class Experiment(NamedTuple):
+    """실험 설정. weights는 정책 줄에 적힌 (의미, 인지도, 취향) 가중치, pool은 실험용 함수에 넘기는 의미 후보 수."""
+
+    policy: str
+    weights: tuple[float, float, float]
+    pool: int
+
+
+def service_score(slot: str, parts: dict) -> float:
+    """서비스 검사(app.search_v2.check_row)와 같은 식·같은 계산 순서로 만든 점수."""
+    if slot == "relevance":
+        return 0.85 * parts["semantic"] + 0.15 * parts["popularity"] + 0.20 * parts["preference"]
+    return parts["semantic"] + 0.20 * parts["preference"]
+
+
+def parse_experiment(raw: object, body: dict, experiment: Experiment) -> CandidateSet:
+    """실험 정책·후보 수로 받은 결과를 검사해 후보 묶음으로 바꾼다. 하나라도 어긋나면 예외(그 문항은 오류)다.
+
+    1) 실험값만 여기서 본다: 응답의 정책 이름, 후보 수, 실험 가중치로 계산한 점수, 그 점수의 순서와 동점 규칙.
+    2) 나머지(모양, 조건 근거, 시리즈 중복, 제외 작품 등)는 서비스 검사(parse_result)를 그대로 쓴다. 그러려면
+       서비스 식이 성립해야 하므로, 점수만 서비스 식으로 다시 계산하고 그 점수로 다시 줄 세운 사본을 넘긴다.
+       사본은 검사에만 쓴다.
+    3) 돌려주는 순서는 함수가 돌려준 원래 순서(실험 점수의 순서)다.
+    """
+    w_sem, w_pop, w_pref = experiment.weights
+    metadata = raw["metadata"]
+    if metadata["policy_version"] != experiment.policy:
+        raise ValueError("응답의 정책이 요청한 실험 정책과 다르다")
+    size = metadata["semantic_pool_size"]
+    if not isinstance(size, int) or isinstance(size, bool) or not len(raw["relevance"]) <= size <= experiment.pool:
+        raise ValueError("응답의 후보 수가 요청한 후보 수와 맞지 않는다")
+    for slot in ("relevance", "famous"):
+        for row in raw[slot]:
+            parts = row["score_parts"]
+            if slot == "relevance":
+                expected = w_sem * parts["semantic"] + w_pop * parts["popularity"] + w_pref * parts["preference"]
+            else:
+                expected = parts["semantic"] + w_pref * parts["preference"]
+            if not math.isclose(row["score"], expected, abs_tol=SCORE_TOLERANCE, rel_tol=0):
+                raise ValueError("점수가 실험 정책의 식과 다르다")
+        check_order(raw[slot])
+    checked = copy.deepcopy(raw)
+    checked["metadata"] |= {"policy_version": POLICY_VERSION, "semantic_pool_size": min(size, SERVICE_POOL)}
+    for slot in ("relevance", "famous"):
+        for row in checked[slot]:
+            row["score"] = service_score(slot, row["score_parts"])
+        checked[slot].sort(key=lambda row: (-row["score"], -(row["vote_count"] or 0), row["content_id"]))
+    found = parse_result(checked, {**body, "policy_version": POLICY_VERSION})
+    by_id = {candidate.content_id: candidate for candidate in found.all()}
+    return found.model_copy(
+        update={
+            "relevance": [by_id[row["content_id"]] for row in raw["relevance"]],
+            "famous": [by_id[row["content_id"]] for row in raw["famous"]],
+            "policy_version": experiment.policy,
+            "search_record": {**(found.search_record or {}), "semantic_pool_size": size},
+        }
+    )
 
 
 # ---------------------------------------------------------------- 실행
@@ -311,6 +409,7 @@ def evaluate(
     search: Search,
     limit: int,
     parse: Parse = parse_result,
+    policy: str | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """문항마다 검색을 한 번 부르고 (문항별 지표, 원본 결과)를 돌려준다.
 
@@ -324,20 +423,21 @@ def evaluate(
     for q in questions:
         qid = q["qid"]
         gold = {key for key in q["relevant_content_keys"].split("|") if key}
-        filters, otts, lost, ranked, famous, pool, error = {}, [], [], [], [], None, ""
+        filters, otts, lost, ranked, famous, votes, pool, error = {}, [], [], [], [], [], None, ""
         started = time.perf_counter()
         try:
             # 모양이 다르면(객체가 아님, hard_filters가 없거나 객체가 아님, 같은 키가 두 번) 여기서 예외가 나
             # 문항 오류가 된다
             filters, otts, lost = convert(strict_json(q["structured_query"])["hard_filters"], providers)
-            spec = build_spec(filters, otts, limit)
+            spec = build_spec(filters, otts, limit, policy)
             found = parse(search(unit(vectors[q["question"]]), spec), spec)
             ranked = [c.content_key for c in found.relevance]
             famous = [c.content_key for c in found.famous]
+            votes = [c.vote_count for c in found.relevance]
             pool = (found.search_record or {}).get("semantic_pool_size")
             metrics = score(ranked, gold, {key: value for (owner, key), value in judged.items() if owner == qid})
         except Exception as exc:  # 한 문항의 실패로 전체를 버리지 않는다. 오류 문항은 요약에 따로 적는다
-            error, ranked, famous = f"{type(exc).__name__}: {str(exc)[:300]}", [], []
+            error, ranked, famous, votes = f"{type(exc).__name__}: {str(exc)[:300]}", [], [], []
             metrics = score([], gold, {})
         rows.append(
             {
@@ -347,6 +447,7 @@ def evaluate(
                 "결과 수": len(ranked),
                 "후보 풀": pool,
                 **metrics,
+                **fame(votes),
                 "정답 수": len(gold),
                 "DB에 없는 정답": len(gold - known),
                 "손실·근사 조건": "|".join(lost),
@@ -354,7 +455,10 @@ def evaluate(
                 "오류": error,
             }
         )
-        raw.append({"qid": qid, "filters": filters, "ott_provider_ids": otts, "relevance": ranked, "famous": famous})
+        raw.append(
+            {"qid": qid, "filters": filters, "ott_provider_ids": otts, "relevance": ranked, "famous": famous}
+            | {"relevanceVotes": votes}
+        )
     return rows, raw
 
 
@@ -385,24 +489,48 @@ class Database:
         with psycopg.connect(self.dsn) as conn:
             return [[str(value) for value in row] for row in conn.execute(statement).fetchall()]
 
-    def search(self, vector: list[float], spec: dict) -> dict:
+    def search(self, vector: list[float], spec: dict, pool: int | None = None) -> dict:
+        """서비스 함수를 부른다. pool을 주면 후보 수를 세 번째 인자로 받는 실험용 사본을 부른다(#93)."""
+        function = "search_contents_v2" if pool is None else EXPERIMENT_FUNCTION
         if self.container:
             text = json.dumps(spec, ensure_ascii=False)
             if "$spec$" in text:
                 raise ValueError("조건에 구분자와 같은 글자가 있다")
             schema = '"' + self.vector_schema.replace('"', '""') + '"'
+            extra = "" if pool is None else f", {int(pool)}"
             statement = (
-                f"select rag.search_contents_v2('{json.dumps(vector)}'::{schema}.vector, $spec${text}$spec$::jsonb);"
+                f"select rag.{function}('{json.dumps(vector)}'::{schema}.vector, $spec${text}$spec$::jsonb{extra});"
             )
             return json.loads(self.rows(statement)[0][0])
         import psycopg
         from psycopg import sql
 
-        query = sql.SQL("SELECT rag.search_contents_v2(%s::{},%s::jsonb)").format(
-            sql.Identifier(self.vector_schema, "vector")
+        query = sql.SQL("SELECT rag.{}(%s::{},%s::jsonb{})").format(
+            sql.Identifier(function),
+            sql.Identifier(self.vector_schema, "vector"),
+            sql.SQL("" if pool is None else ",%s::integer"),
         )
+        args = (json.dumps(vector), json.dumps(spec)) + (() if pool is None else (pool,))
         with psycopg.connect(self.dsn) as conn:
-            return conn.execute(query, (json.dumps(vector), json.dumps(spec))).fetchone()[0]
+            return conn.execute(query, args).fetchone()[0]
+
+    def policy_weights(self, policy: str) -> tuple[float, float, float]:
+        """정책 줄의 (의미, 인지도, 취향) 가중치. 정책이 없거나 v2의 식(minmax_pool_v1)이 아니면 멈춘다.
+
+        활성 여부는 보지 않는다. 실험 정책은 비활성으로 넣고, 실험용 함수 사본이 활성 검사 없이 받는다."""
+        if not POLICY_NAME.fullmatch(policy):
+            raise SystemExit("정책 이름은 글자·숫자로 시작하고 글자·숫자·점·밑줄·붙임표만 쓴다")
+        rows = self.rows(
+            "select semantic_weight::text, quality_weight::text, coalesce(preference_weight, 0)::text, "
+            "cosine_transform from rag.rerank_policies "
+            f"where policy_version = '{policy}'"
+        )
+        if not rows:
+            raise SystemExit(f"정책이 DB에 없다: {policy}")
+        semantic, quality, preference, transform = rows[0]
+        if transform != "minmax_pool_v1":
+            raise SystemExit(f"v2의 식(minmax_pool_v1)을 쓰는 정책이 아니다: {policy}")
+        return float(semantic), float(quality), float(preference)
 
 
 def outside_git(path: Path) -> Path:
@@ -555,7 +683,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vector-schema", default="catalog", help="pgvector가 설치된 스키마")
     parser.add_argument("--limit", type=int, default=20, help="relevance_limit. Recall@20을 재려면 20 이상")
     parser.add_argument("--only", default="", help="쉼표로 구분한 qid만 실행")
+    parser.add_argument("--policy", help="실험용 재정렬 정책 이름(로컬 DB에 만든 것). 없으면 서비스 정책")
+    parser.add_argument("--pool", type=int, help="의미 후보 수(1~1000). 실험용 함수에 넘긴다. --policy만 주면 100")
     a = parser.parse_args(argv)
+    if a.pool is not None and not 1 <= a.pool <= 1000:
+        raise SystemExit("--pool은 1~1000")
+    if a.pool is not None and a.pool < a.limit:
+        raise SystemExit("--pool은 --limit 이상이어야 한다(후보보다 많이 돌려받을 수 없다)")
 
     if not RUN_NAME.fullmatch(a.run):
         raise SystemExit("실행 이름은 글자·숫자로 시작하고 글자·숫자·점·밑줄·붙임표만 쓴다(경로는 받지 않는다)")
@@ -590,7 +724,23 @@ def main(argv: list[str] | None = None) -> int:
         for row in db.rows("select media_type||':'||external_id from catalog.content_external_ids where source='tmdb'")
     }
     searchable = db.rows("select count(*) from catalog.contents where is_searchable")[0][0]
-    rows, raw = evaluate(questions, vectors, judged, providers, known, db.search, a.limit)
+    experiment = None
+    if a.policy is not None or a.pool is not None:
+        policy = a.policy or POLICY_VERSION
+        experiment = Experiment(policy, db.policy_weights(policy), a.pool or SERVICE_POOL)
+        rows, raw = evaluate(
+            questions,
+            vectors,
+            judged,
+            providers,
+            known,
+            lambda vector, spec: db.search(vector, spec, experiment.pool),
+            a.limit,
+            lambda result, body: parse_experiment(result, body, experiment),
+            policy if a.policy is not None else None,
+        )
+    else:
+        rows, raw = evaluate(questions, vectors, judged, providers, known, db.search, a.limit)
 
     out.mkdir(parents=True)
     inside(data, out)
@@ -623,6 +773,14 @@ def main(argv: list[str] | None = None) -> int:
         "유형별": {name: summarize([row for row in rows if row["유형"] == name]) for name in types},
         "seconds": {"p50": seconds[len(seconds) // 2], "max": seconds[-1]},
     }
+    if experiment is not None:  # 옵션 없이 돈 실행의 요약은 예전과 같은 키만 갖는다
+        summary["policy"] = experiment.policy
+        summary["experiment"] = {
+            "policy": experiment.policy,
+            "weights": dict(zip(("semantic", "popularity", "preference"), experiment.weights, strict=True)),
+            "pool": experiment.pool,
+            "function": EXPERIMENT_FUNCTION,
+        }
     (out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     # 수치와 조건 원문은 화면에 찍지 않는다(로그로 복사될 수 있다). 파일에만 남긴다
     counts = {"문항": len(rows), "오류": len(summary["errors"]), "빈 결과": len(summary["empty"])}

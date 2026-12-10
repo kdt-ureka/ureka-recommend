@@ -322,13 +322,14 @@ class SearchWatch:
     def __init__(self):
         self.failures = 0
         self.titled = 0  # 기준 작품·제목 제외가 실린 검색 요청 수
+        self.seen: dict | None = None  # 마지막 추천 검색이 돌려준 후보의 작품 키(#93)
         self.original = search_module.search_v2
 
     async def __call__(self, settings, vector, spec, deadline):
         if "reference_titles" in spec or "exclude_titles" in spec:
             self.titled += 1
         try:
-            return await self.original(settings, vector, spec, deadline)
+            result = await self.original(settings, vector, spec, deadline)
         except SearchError as exc:
             if exc.status == 503:
                 self.failures += 1
@@ -336,6 +337,11 @@ class SearchWatch:
         except (psycopg.Error, OSError):
             self.failures += 1
             raise
+        if spec.get("relevance_limit") == search_module.RELEVANCE_LIMIT:
+            # 준비 점검의 검색(관련도 1편)은 빼고 추천 검색만 남긴다. 함수가 돌려준 순서 그대로이고, 서비스의 결과 검사
+            # 전의 값이다. 평가 요청에는 제외 목록이 없으므로 검사를 통과했다면 생성 AI가 본 후보와 순서까지 같다
+            self.seen = {slot: candidate_keys(result, slot) for slot in ("relevance", "famous")}
+        return result
 
     def __enter__(self) -> "SearchWatch":
         search_module.search_v2 = self
@@ -343,6 +349,14 @@ class SearchWatch:
 
     def __exit__(self, *exc) -> None:
         search_module.search_v2 = self.original
+
+
+def candidate_keys(result: object, slot: str) -> list | None:
+    """검색 함수 결과의 한 칸에서 작품 키만 순서대로 꺼낸다. 모양이 다르면 None(서비스 검사가 따로 실패시킨다)."""
+    rows = result.get(slot) if isinstance(result, dict) else None
+    if not isinstance(rows, list):
+        return None
+    return [row.get("content_key") if isinstance(row, dict) else None for row in rows]
 
 
 def reading(stage: str, read: Callable[[], object]) -> object:
@@ -611,6 +625,7 @@ async def run_all(
     """
     for item in items:
         before, failures, titled = dict(guard.sent), watch.failures, watch.titled
+        watch.seen = None
         valid_before = loop and readiness.probe_valid(app)
         if title_watch:
             title_watch.last = None
@@ -642,6 +657,7 @@ async def run_all(
                     "ottProviderIds": item["otts"],
                     **row,
                     "picks": [found.get(value) for value in ids],
+                    "candidates": watch.seen,  # 검색하지 않은 문항(안내·오류)은 None
                     "sends": {kind: guard.sent[kind] - before[kind] for kind in guard.sent},
                     "dbFailure": watch.failures > failures,  # 검색 DB 쪽 실패. 평가 환경의 문제다
                 }

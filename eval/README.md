@@ -65,8 +65,54 @@ EVAL_PG_DSN=postgresql://... python -m eval.search_eval --data ~/ureka_data/eval
 | `--only` | 쉼표로 구분한 `qid`만 실행 | 전체 |
 | `--database` | DB 이름 | `content_db` |
 | `--vector-schema` | pgvector가 설치된 스키마 | `catalog` |
+| `--policy` | 튜닝 실험용 재정렬 정책 이름. 아래 "튜닝 실험" 참고 | 서비스 정책 |
+| `--pool` | 튜닝 실험의 의미 후보 수(1~1000, `--limit` 이상). 아래 "튜닝 실험" 참고 | 서비스 값(100) |
 
 오류가 난 문항이 있으면 종료 코드가 1입니다.
+
+### 튜닝 실험
+
+인기도 가중치나 의미 후보 수를 바꿨을 때 결과가 어떻게 달라지는지 잽니다(#93). 서비스의 정책과 함수는 바꾸지 않고,
+로컬 DB에 실험용 정책 줄과 함수 사본을 따로 만듭니다. **이 둘은 저장소에 넣지 않고 서버 DB에 만들지 않습니다.**
+
+```sh
+# 1. 실험용 정책: 의미 + 인기도 = 1(정책 표의 제약), 취향 칸은 서비스 정책 값을 복사합니다.
+#    정책 표는 식마다 활성 정책을 하나만 허용하므로 비활성(false)으로 넣습니다.
+docker exec -i <컨테이너> psql -U postgres -d content_db -v ON_ERROR_STOP=1 <<'SQL'
+INSERT INTO rag.rerank_policies
+    (policy_version, cosine_transform, semantic_weight, quality_weight, is_active, description,
+     preference_weight, preference_genre_weight, preference_era_weight)
+SELECT 'exp-pop-000', 'minmax_pool_v1', 1.00, 0.00, false, '검색 튜닝 실험, 로컬 전용',
+       preference_weight, preference_genre_weight, preference_era_weight
+FROM rag.rerank_policies WHERE policy_version = 'rag-rerank-v2';
+SQL
+
+# 2. 실험용 함수: 서비스 함수의 정의를 꺼내 세 곳만 바꿉니다.
+#    이름·인자(후보 수 p_pool 추가), 활성 정책 검사 제거, 의미 후보의 LIMIT 100 → LIMIT p_pool
+docker exec <컨테이너> psql -U postgres -d content_db -Atc \
+  "select pg_get_functiondef('rag.search_contents_v2(catalog.vector, jsonb)'::regprocedure)" > v2.sql
+sed -e 's/^CREATE OR REPLACE FUNCTION rag\.search_contents_v2(p_query_embedding catalog\.vector, p_spec jsonb)$/CREATE FUNCTION rag.search_contents_v2_exp(p_query_embedding catalog.vector, p_spec jsonb, p_pool integer)/' \
+    -e 's/IF NOT FOUND OR NOT v_policy\.is_active OR v_policy\.cosine_transform/IF NOT FOUND OR v_policy.cosine_transform/' \
+    -e 's/LIMIT 100$/LIMIT p_pool/' v2.sql > v2_exp.sql
+diff v2.sql v2_exp.sql     # 정확히 세 줄만 달라야 합니다. 아니면 만들지 않습니다
+printf '\n;\n' >> v2_exp.sql
+docker exec -i <컨테이너> psql -U postgres -d content_db -v ON_ERROR_STOP=1 < v2_exp.sql
+
+# 3. 사본이 서비스와 같은지 먼저 확인합니다: 서비스 정책·후보 100으로 돌린 순위가 옵션 없는 실행과 같아야 합니다
+python -m eval.search_eval --data ~/ureka_data/eval_v4 --run copy-check --docker <컨테이너> --policy rag-rerank-v2 --pool 100
+
+# 4. 실험
+python -m eval.search_eval --data ~/ureka_data/eval_v4 --run pop-000 --docker <컨테이너> --policy exp-pop-000
+python -m eval.search_eval --data ~/ureka_data/eval_v4 --run pool-50 --docker <컨테이너> --pool 50
+```
+
+- `--policy`나 `--pool` 중 하나라도 주면 실험용 함수를 부릅니다. `--policy`만 주면 후보 수는 100, `--pool`만 주면 정책은
+  서비스 정책입니다.
+- 실험 응답은 실험값(응답의 정책 이름, 후보 수, 그 정책의 가중치로 계산한 점수와 순서)만 따로 확인하고, 나머지(모양, 조건
+  근거, 시리즈 중복, 제외 작품)는 서비스와 같은 결과 검사를 그대로 거칩니다. 어긋나면 그 문항은 오류입니다.
+- 요약의 `experiment`에 정책 이름, 가중치, 후보 수, 부른 함수가 남습니다. 옵션 없이 돈 실행에는 이 칸이 없습니다.
+- 정리: `DELETE FROM rag.rerank_policies WHERE policy_version LIKE 'exp-%';`,
+  `DROP FUNCTION rag.search_contents_v2_exp(catalog.vector, jsonb, integer);`
 
 ### 결과
 
@@ -76,7 +122,7 @@ EVAL_PG_DSN=postgresql://... python -m eval.search_eval --data ~/ureka_data/eval
 |---|---|
 | `summary.json` | 전체·유형별 평균, 오류·빈 결과 문항, 손실·근사 조건, 미판정 작품 수(`unjudged`), 입력 파일과 스크립트의 해시. 입력 파일은 한 번씩만 읽으며, 해시는 실제로 읽어 쓴 내용의 해시입니다 |
 | `per_question.csv` | 문항별 지표 |
-| `results.jsonl` | 문항별로 보낸 조건과 검색이 돌려준 순위 |
+| `results.jsonl` | 문항별로 보낸 조건, 검색이 돌려준 순위, 관련도 후보의 투표 수(`relevanceVotes`) |
 
 ### 지표
 
@@ -87,9 +133,15 @@ EVAL_PG_DSN=postgresql://... python -m eval.search_eval --data ~/ureka_data/eval
 | Recall@20 | 정답표 작품 중 상위 20편 안에 든 비율. 참고 지표 |
 | P@10(정답표만) | 상위 10편 중 정답표 작품의 비율 |
 | **P@10** | 상위 10편 중 맞는 작품의 비율. 맞음 = 정답표 작품이거나 판정 2점 이상. **판단에 쓰는 지표** |
+| P@3 | 상위 3편 중 맞는 작품의 비율(분모는 항상 3). 제품은 상위 후보에서 3편을 고르므로 참고로 봅니다 |
 | nDCG@10 | 돌려받은 상위 10편 안에서, 맞는 작품이 위쪽에 있을수록 높은 값(맞음·틀림 두 값으로 계산). 예전 평가와 같은 정의 |
 | 판정 커버리지 | 돌려받은 상위 10편 중 정답표나 판정 기록에 있는 작품의 비율(결과가 없으면 값 없음) |
 | 미판정 작품 수 | 돌려받은 상위 10편 중 정답표에도 판정 기록에도 없는 작품 수 |
+| 10표 미만(상위 3·10) | 상위 3편·10편 중 투표 수가 10표 미만인 작품의 비율(투표 수가 없으면 0표). 인지도 |
+| 투표 수 중앙값(상위 10) | 상위 10편의 투표 수 중앙값. 인지도 |
+
+인지도 지표는 판정이 보지 않는 것("알 만한 작품인가")을 따로 남깁니다. 정확도 지표가 아니며, 결과가 없는 문항은 평균에서
+빠집니다.
 
 읽을 때 주의할 점:
 
@@ -472,7 +524,7 @@ python -m eval.e2e_run --data ~/ureka_data/eval_v4 --run e2e-ref-on --reference-
 
 | 파일 | 내용 |
 |---|---|
-| `results.jsonl` | 문항마다 한 줄. 결과 종류, 서비스 응답 전체(해석, 추천 작품과 이유, 단계별 시도 횟수·토큰), 추천 작품의 작품 키, 보낸 횟수, 걸린 시간 |
+| `results.jsonl` | 문항마다 한 줄. 결과 종류, 서비스 응답 전체(해석, 추천 작품과 이유, 단계별 시도 횟수·토큰), 추천 작품의 작품 키, 검색이 돌려준 후보(`candidates`), 보낸 횟수, 걸린 시간 |
 | `summary.json` | 건수, 결과 종류별 수, 보낸 횟수, 멈춘 이유, 고정한 설정, 프롬프트 버전과 파일 해시, 매핑, 커밋, 입력 파일 해시, `finished` |
 
 문항의 결과 종류는 셋입니다.
@@ -500,6 +552,9 @@ python -m eval.e2e_run --data ~/ureka_data/eval_v4 --run e2e-ref-on --reference-
   문항이 모두 서비스 오류로 끝난 실행도 참입니다(고친 코드가 전부 실패하는 것도 비교에 필요한 결과입니다). 그런
   실행은 요약의 `outcomes`에 드러나므로 점수와 함께 봅니다.
   기준선으로 쓰려면 `scope`도 `full`이어야 합니다.
+- `candidates`는 추천 검색이 돌려준 관련도·유명작 후보의 작품 키를 순서대로 남긴 것입니다(#93). 평가 요청에는 제외
+  목록이 없으므로, 서비스의 결과 검사를 통과한 문항이면 생성 AI가 본 후보와 순서까지 같습니다. 추천된 작품이 몇 위
+  후보였는지 셀 때 씁니다. 준비 점검의 검색은 남기지 않고, 검색하지 않은 문항(안내·되묻기·검색 전 오류)은 `null`입니다.
 - 추천 작품의 작품 키를 DB에서 찾지 못하면 그 자리는 `null`로 남고 그 문항은 도구 오류입니다(정상적으로 0편인
   것과 구분됩니다). 응답은 그대로 남깁니다.
 - 결과 파일에는 질문과 모델이 쓴 문장, 작품 정보가 들어갑니다(데이터 폴더 안에만 둡니다). 키처럼 생긴 글자는 가려서
