@@ -25,9 +25,10 @@ class Settings(BaseSettings):
     max_attempts: int = Field(default=3, ge=1, le=4)
     retry_base_delay: float = Field(default=0.25, ge=0, le=1.0)
     candidate_limit: int = Field(default=20, ge=3, le=100)
-    # 보충(D54) 호출을 시작하기 전에 남아 있어야 하는 시간(초). 0이면 시간이 남아 있는 동안 시도한다.
-    # 초기 값은 정본이 정하지 않았다(02 5절 "고정 상한을 새로 채택하지 않는다"). 운영 실측 뒤 CN과 정한다.
-    backfill_min_remaining_seconds: float = Field(default=0.0, ge=0, lt=15)
+    # 보충(D54) 호출을 시작하기 전에 남아 있어야 하는 시간(초). 이보다 적으면 보충하지 않고 부족 결과로 끝낸다.
+    # 정본은 초 수를 정하지 않는다(02 4절 "recommend 설정 기준"). 기본 3초: 보충 3~4편 실측 약 1.9~2.2초에 여유를
+    # 더했다(이슈 #103, 로컬 측정). 서버 실측 뒤 다시 본다. 0이면 보충 마감 전까지 시도한다.
+    backfill_min_remaining_seconds: float = Field(default=3.0, ge=0, lt=15)
     # 미지원 조건 안내(CONDITION_NOTICE) 응답 생성. 꺼 두고 병합한다(공통 스키마 5.1절 적용 순서):
     # 모든 recommend 인스턴스가 previousConditionNoticeCode를 받고 chat의 전송과 복원 시험을 확인한 뒤 켠다.
     condition_notice_enabled: bool = False

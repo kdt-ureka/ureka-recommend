@@ -68,7 +68,7 @@ def test_backfill_prompt_reuses_reason_and_safety_rules_verbatim():
 
 
 def test_backfill_v201_only_changes_the_candidate_count_phrase():
-    """backfill-v2.0.1은 v2에서 첫 문장의 후보 수만 바꿨다(빈 칸마다 후보 여러 편, 이슈 #103)."""
+    """backfill-v2.0.1은 v2에서 첫 문장의 후보 수만 바꿨다(빈 칸보다 2편 많은 후보, 이슈 #103)."""
     v2 = (PROMPTS / "backfill-v2.txt").read_text(encoding="utf-8")
     assert v2.replace("후보 작품 1~2편을", "후보 작품 몇 편을", 1) == BACKFILL_SYSTEM
     assert v2 != BACKFILL_SYSTEM
