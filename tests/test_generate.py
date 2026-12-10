@@ -46,7 +46,8 @@ def test_released_prompt_files_are_never_edited():
 
 def test_current_prompts_only_drop_the_evidence_rule():
     """gen-v4.4·backfill-v2은 이전 버전에서 근거(evidence) 규칙만 지우고 뒤 번호를 당겼다(이슈 #76)."""
-    for old, new in (("gen-v4.1.txt", GEN_SYSTEM), ("backfill-v0.txt", BACKFILL_SYSTEM)):
+    backfill_v2 = (PROMPTS / "backfill-v2.txt").read_text(encoding="utf-8")
+    for old, new in (("gen-v4.1.txt", GEN_SYSTEM), ("backfill-v0.txt", backfill_v2)):
         lines = (PROMPTS / old).read_text(encoding="utf-8").splitlines()
         before = [line for line in lines if "9. evidence" not in line]
         after = new.splitlines()
@@ -63,7 +64,14 @@ def test_current_prompts_only_drop_the_evidence_rule():
 def test_backfill_prompt_reuses_reason_and_safety_rules_verbatim():
     marker = "[추천 이유]"
     assert GEN_SYSTEM[GEN_SYSTEM.index(marker) :] == BACKFILL_SYSTEM[BACKFILL_SYSTEM.index(marker) :]
-    assert "suitable" in BACKFILL_SYSTEM and "고르지 않는다" in BACKFILL_SYSTEM and "1~2편" in BACKFILL_SYSTEM
+    assert "suitable" in BACKFILL_SYSTEM and "고르지 않는다" in BACKFILL_SYSTEM and "몇 편" in BACKFILL_SYSTEM
+
+
+def test_backfill_v201_only_changes_the_candidate_count_phrase():
+    """backfill-v2.0.1은 v2에서 첫 문장의 후보 수만 바꿨다(빈 칸마다 후보 여러 편, 이슈 #103)."""
+    v2 = (PROMPTS / "backfill-v2.txt").read_text(encoding="utf-8")
+    assert v2.replace("후보 작품 1~2편을", "후보 작품 몇 편을", 1) == BACKFILL_SYSTEM
+    assert v2 != BACKFILL_SYSTEM
 
 
 def walk(node):

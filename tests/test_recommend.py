@@ -70,7 +70,7 @@ def item_no(key):
 
 
 def bf(*items):
-    """보충 호출의 응답. 후보 1~2편에 대한 항목 목록이다."""
+    """보충 호출의 응답. 보낸 후보에 대한 항목 목록이다(답하지 않은 후보는 거절로 본다)."""
     return {"items": list(items)}
 
 
@@ -230,12 +230,17 @@ def test_missing_pick_is_backfilled_by_code_chosen_candidate():
     assert result["recommendations"][2] == {"contentId": content_id(2), "reason": "보충 이유예요."}
     assert result["shortage"] is False and result["aiGenerated"] is True and result["messageCode"] is None
     meta = result["metadata"]
-    assert meta["promptVersions"] == {"interpret": "interp-v3.2.1", "generate": "gen-v4.4", "backfill": "backfill-v2"}
+    assert meta["promptVersions"] == {
+        "interpret": "interp-v3.2.1",
+        "generate": "gen-v4.4",
+        "backfill": "backfill-v2.0.1",
+    }
     assert set(meta["execution"]) == {"interpret", "generate", "backfill"}
-    # 보충 호출은 코드가 정한 다음 관련도 후보(movie:2) 1편만 보내고, 보충용 프롬프트·스키마를 쓴다
+    # 보충 호출은 빈 칸 1개에 다음 관련도 후보 3편(movie:2·3·4)을 보내고 보충용 프롬프트·스키마를 쓴다(#103)
     assert len(gemini.calls) == 2 and gemini.system(1) == BACKFILL_SYSTEM
     assert gemini.calls[1]["generationConfig"]["responseSchema"] == BACKFILL_SCHEMA
-    assert gemini.user(1).count("- content_key:") == 1 and "movie:2 |" in gemini.user(1)
+    assert gemini.user(1).count("- content_key:") == 3
+    assert all(f"movie:{n} |" in gemini.user(1) for n in (2, 3, 4))
 
 
 def test_backfill_never_reuses_selected_dropped_or_excluded_works():
@@ -254,13 +259,38 @@ def test_backfill_rejection_leaves_the_slot_empty_with_a_shortage_notice():
     assert all(item["reason"] != FALLBACK_REASON for item in result["recommendations"])
 
 
-def test_two_missing_slots_use_one_backfill_call_with_both_candidates():
+def test_two_missing_slots_use_one_backfill_call_with_three_candidates_each():
     result, gemini = run([gen(pick("movie:1")), bf(item_ok("movie:2", "둘째예요."), item_no("movie:3"))])
     assert ids(result) == [content_id(1), content_id(2)] and len(gemini.calls) == 2  # 첫 생성 1번 + 보충 1번
-    assert (
-        gemini.user(1).count("- content_key:") == 2 and "movie:2 |" in gemini.user(1) and "movie:3 |" in gemini.user(1)
-    )
+    assert gemini.user(1).count("- content_key:") == 6  # 빈 칸 2개 × 3편(movie:2~7), 이슈 #103
+    assert all(f"movie:{n} |" in gemini.user(1) for n in range(2, 8))
     assert result["metadata"]["execution"]["backfill"]["attempts"] == 1
+
+
+def test_rejected_first_backfill_candidate_is_replaced_by_the_next_suitable_one():
+    """이슈 #103 사례: 고른 작품 하나가 검증에서 빠지고 첫 보충 후보가 거절돼도, 다음 적합 후보로 3편을 채운다."""
+    replies = [
+        gen(pick("movie:1"), pick("movie:12"), pick("movie:11", "famous")),  # movie:12는 유명작인데 관련도로 적음
+        bf(item_no("movie:2"), item_ok("movie:3", "셋째예요."), item_ok("movie:4", "넷째예요.")),
+    ]
+    result, gemini = run(replies)
+    assert ids(result) == [content_id(1), content_id(11), content_id(3)] and len(gemini.calls) == 2
+    assert result["shortage"] is False and result["notice"] is None and result["aiGenerated"] is True
+    assert result["recommendations"][2]["reason"] == "셋째예요."  # 적합한 앞 순서 하나만, movie:4는 쓰지 않는다
+
+
+def test_suitable_backfill_answers_fill_only_the_empty_slots_in_candidate_order():
+    reply = bf(item_ok("movie:4", "넷째예요."), item_ok("movie:3", "셋째예요."), item_ok("movie:2", "둘째예요."))
+    result, _ = run([gen(pick("movie:1"), pick("movie:11", "famous"), pick("movie:999")), reply])
+    assert ids(result) == [content_id(1), content_id(11), content_id(2)]  # 답 순서가 아니라 후보 순서(점수순)
+
+
+def test_backfill_sends_only_the_candidates_that_remain():
+    """남은 관련도 후보가 빈 칸 × 3보다 적으면 남은 것만 보낸다(후보 소진 뒤 부족 결과는 그대로)."""
+    candidates = make_set(relevance=3, famous=1)
+    result, gemini = run([gen(pick("movie:1")), bf(item_ok("movie:2"), item_no("movie:3"))], candidates=candidates)
+    assert gemini.user(1).count("- content_key:") == 2 and ids(result) == [content_id(1), content_id(2)]
+    assert result["shortage"] is True
 
 
 def test_all_missing_slots_rejected_still_costs_only_one_call():

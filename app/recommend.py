@@ -48,6 +48,7 @@ from app.messages import (
 )
 from app.schemas import RagRequest
 from app.select import (
+    BACKFILL_CANDIDATES_PER_SLOT,
     MAX_PICKS,
     NOTICE_MAX,
     Pick,
@@ -155,13 +156,15 @@ async def backfill(
     execution: dict,
     versions: dict,
 ) -> list[Pick]:
-    """3편이 안 되면 빈 칸 수만큼 후보를 코드가 정하고, 그 작품들의 이유를 **한 번의 호출**로 받는다.
+    """3편이 안 되면 빈 칸마다 후보를 몇 편씩 코드가 정하고, 그 작품들의 적합 여부와 이유를 **한 번의 호출**로 받는다.
 
     후보별로 따로 부르면 재시도 합계가 단계별 시도 횟수 상한(0~4)을 넘어 응답 검증이 실패할 수 있어, 한 번의 생성
-    작업으로 묶는다(구현상의 선택이며 정본이 호출 횟수를 정한 것은 아니다). AI가 부적합이라고
-    답하거나 항목이 빠지거나 호출이 실패하거나 시간이 부족하면 그 칸은 비운다(고정 이유로 채우지 않는다).
+    작업으로 묶는다(구현상의 선택이며 정본이 호출 횟수를 정한 것은 아니다). 빈 칸보다 많은 후보를 보내고(이슈 #103)
+    적합한 작품을 후보 순서(점수순)로 빈 칸만큼만 쓴다. 적합한 작품이 모자라거나 호출이 실패하거나 시간이 부족하면
+    남은 칸은 비운다(고정 이유로 채우지 않는다).
     """
-    chosen = backfill_candidates(candidates, picks, skipped, excluded, MAX_PICKS - len(picks))
+    empty = MAX_PICKS - len(picks)
+    chosen = backfill_candidates(candidates, picks, skipped, excluded, empty * BACKFILL_CANDIDATES_PER_SLOT)
     if not chosen:
         return picks  # 후보 소진: 부족 결과를 허용한다
     left = seconds_left(deadline)
@@ -193,6 +196,8 @@ async def backfill(
         by_key.setdefault(answer.content_key, answer)  # 같은 작품의 중복 항목은 첫 항목만
     result = list(picks)
     for candidate in chosen:  # 후보 순서(점수순)로, 항목이 없거나 후보 밖 키는 무시한다
+        if len(result) >= MAX_PICKS:
+            break  # 빈 칸을 다 채우면 나머지 적합 작품은 쓰지 않는다
         accepted = accept_backfill(by_key.get(candidate.content_key), candidate)
         if accepted is not None:
             result.append(accepted)

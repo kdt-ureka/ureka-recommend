@@ -13,6 +13,9 @@ from app.generate import BackfillAnswer, RawPick
 from app.messages import FALLBACK_REASON
 
 MAX_PICKS = 3
+# 보충 호출에 빈 칸 하나당 몇 편의 후보를 함께 보내는가(이슈 #103). 한 편만 보내면 그 한 편이 거절될 때 관련도 후보가
+# 남아 있어도 부족 결과로 끝났다(D54: 후보 소진·시간 부족일 때만 부족 결과). 호출은 그대로 한 번이고 카드만 늘어난다.
+BACKFILL_CANDIDATES_PER_SLOT = 3
 # 생성 AI가 쓴 텍스트의 방어적 길이 상한(자동 보안 검토 지적, 2026-11-17). 계약에는 길이 제한이 없으므로 자르지 않고
 # 상한을 넘으면 규칙 위반으로 본다(이유) 또는 기본 안내로 대신한다(notice).
 # 프롬프트는 이유를 1~2문장(80자 안팎)으로 요구한다.
