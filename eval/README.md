@@ -727,3 +727,46 @@ python -m eval.e2e_score --data ~/ureka_data/eval_v4 --run e2e-1 --name score-2 
 
 `tests/test_reason_judge.py`가 판정 대상, 프롬프트 조립, 판정 기록과 기준 파일, 전송 상한, 쓸 수 없는 입력, 채점
 도구와의 연결을 가짜 모델과 가짜 DB로 확인합니다. 실제 호출은 없습니다.
+
+## 후속 요청 끝까지 연결 평가 (`fe_run.py`, `fe_score.py`, 이슈 #107)
+
+후속 요청("드라마로 바꿔줘", "공포는 빼줘")을 **대화 단위로 chat 경유** 끝까지 돌리고 채점합니다. 다른 도구와 달리
+서비스 코드를 직접 부르지 않고, 떠 있는 로컬 통합 환경(ureka-local)에 실제 사용자처럼 요청합니다. 후속 요청의
+`previousInterpretation`·안내 칸을 chat이 채우는 방식까지 실제와 같게 재기 위해서입니다.
+
+### 준비물
+
+1. ureka-local을 평가할 설정으로 띄운다(recommend·chat 스위치는 이 도구가 바꾸지 않는다. 띄운 설정이 평가 조건이고
+   결과 `summary.json`의 `recommendSettings`에 남는다). chat 페르소나 생성에 Gemini 키가 필요하다
+2. 데이터 폴더(저장소 밖)에 `dataset-fe.jsonl`. 한 줄에 대화 하나이고, 어긋나면 `fe_run`이 내용 없이 대화 번호와
+   사유만 알리고 멈춘다
+
+```json
+{"cid": "FE-001", "group": "genre-change", "onboarding": {"genres": ["미스터리", "드라마", "로맨스"], "otts": []},
+ "turns": [{"text": "사용자 문장",
+            "expect": {"responseType": "RECOMMEND", "filters": {"media": "movie", "genresAny": [18]},
+                       "mustNotInResults": {}, "releasedWords": []}}],
+ "note": "근거 메모"}
+```
+
+   - `group`: 묶음 이름(`fe_run.GROUPS`). `onboarding.genres`는 화면 이름 3개, `otts`는 화면 이름 목록
+   - `expect.filters`: 그 턴 뒤 해석의 최종 조건(응답 `interpretation.filters`와 같은 camelCase 칸).
+     `responseType`이 `RECOMMEND`가 아닌 턴은 응답 종류만 본다
+   - `mustNotInResults`: 조건 밖에서 추천 작품에 없어야 할 것(`genres`·`countries`·`languages`·`titles`). `releasedWords`: 풀린 조건의 말로,
+     검색 문장에 남으면 잔존으로 센다
+
+### 실행
+
+```sh
+python -m eval.fe_run --data <폴더> --run fe-1 --dry-run          # 무료: 대화·턴 수만 확인
+python -m eval.fe_run --data <폴더> --run fe-1 --approve turns80  # 유료: 턴 수가 승인보다 많으면 보내지 않는다
+python -m eval.fe_score --data <폴더> --run fe-1 --score s1        # 무료
+```
+
+- 대화마다 시험 회원을 새로 만든다(인증 메일은 Mailpit, 회원 대화 한도 때문). 턴마다 해석 1·임베딩 1·고르기 1·
+  보충 0~1회와 대화마다 페르소나 1회가 Gemini 호출이다
+- DB는 비밀번호 없이 컨테이너 안에서 읽는다(`--docker`, 기본 `ureka-postgres-1`). chat의 추천 실행 기록에서 해석과
+  단계별 시간을, content DB에서 추천 작품의 장르·나라·원어·매체·영화 시간을 읽는다
+- 채점: 응답 종류와 해석의 최종 조건(정답 대조), 추천 작품의 조건 위반(제외 장르·나라·원어·제목, 매체, 포함 조건,
+  영화 시간), 풀린 조건의 말이 검색 문장에 남았는지, 편수·부족·오류·시간. 관련성(LLM 판정)은 이 도구에 없다
+- 화면에는 수와 대화 번호만 찍는다. 문장·작품은 결과 파일에만 남는다
