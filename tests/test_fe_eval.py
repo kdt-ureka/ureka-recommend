@@ -4,7 +4,9 @@ import json
 
 import pytest
 
-from eval import fe_run, fe_score
+# 이미지 안 시험 단계에는 eval/이 복사되지 않는다(Dockerfile). 그때는 건너뛴다.
+fe_run = pytest.importorskip("eval.fe_run")
+fe_score = pytest.importorskip("eval.fe_score")
 
 
 def conversation(cid="FE-001", group="release", turns=2):
