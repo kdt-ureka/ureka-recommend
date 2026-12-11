@@ -20,6 +20,7 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from app.genres import MOVIE_IDS, TV_EXTRA_IDS, TV_REPLACEMENT_IDS
 from eval.fe_run import DATASET, RUN_NAME, load_dataset
 from eval.search_eval import data_folder, inside
 
@@ -31,6 +32,24 @@ FILTER_KEYS = (
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
+# 서비스는 장르 이름 하나를 영화 번호와 TV 번호로 함께 적는다(app.genres.any_ids). 정답은 번호 하나로 적을 수 있어
+# 같은 장르로 보려면 맞춰야 한다. 하나라도·빼기 칸은 영화 번호에 그 장르의 TV 번호를 더하고,
+# 모두 포함 칸은 TV에서 대신 쓰는 번호로 모은다(SF·판타지처럼 TV에서 한 번호인 장르는 구분하지 않는다).
+_TV_EXTRA_BY_MOVIE = {MOVIE_IDS[name]: ids for name, ids in TV_EXTRA_IDS.items() if name in MOVIE_IDS}
+_TV_REPLACE_BY_MOVIE = {MOVIE_IDS[name]: tv_id for name, tv_id in TV_REPLACEMENT_IDS.items()}
+
+
+def genre_set(ids) -> set:
+    out = set(ids or [])
+    for genre_id in list(out):
+        out.update(_TV_EXTRA_BY_MOVIE.get(genre_id, []))
+    return out
+
+
+def genre_all_set(ids) -> set:
+    return {_TV_REPLACE_BY_MOVIE.get(genre_id, genre_id) for genre_id in ids or []}
+
+
 def normalize(filters: dict | None) -> dict:
     """비교용: 정해진 칸만, 빈 값은 없음으로, 목록은 순서를 무시한다."""
     out = {}
@@ -38,7 +57,11 @@ def normalize(filters: dict | None) -> dict:
         value = (filters or {}).get(key)
         if value is None or value == [] or value is False and key != "kidsSafe":
             continue
-        out[key] = sorted(value, key=str) if isinstance(value, list) else value
+        if key in ("genresAny", "genresNone"):
+            value = genre_set(value)
+        elif key == "genresAll":
+            value = genre_all_set(value)
+        out[key] = sorted(value, key=str) if isinstance(value, (list, set)) else value
     return out
 
 
@@ -64,7 +87,7 @@ def violations(filters: dict, must_not: dict, row: dict) -> list[str]:
     out = []
     genres, countries = set(row["genres"]), set(row["countries"])
     language = row["language"]
-    if set(filters.get("genresNone") or []) & genres or set(must_not.get("genres") or []) & genres:
+    if genre_set(filters.get("genresNone")) & genres or genre_set(must_not.get("genres")) & genres:
         out.append("genreExcluded")
     if set(filters.get("countriesNone") or []) & countries or set(must_not.get("countries") or []) & countries:
         out.append("countryExcluded")
@@ -76,9 +99,9 @@ def violations(filters: dict, must_not: dict, row: dict) -> list[str]:
         out.append("titleExcluded")
     if not media_ok(filters.get("media"), row):
         out.append("media")
-    if filters.get("genresAny") and not set(filters["genresAny"]) & genres:
+    if filters.get("genresAny") and not genre_set(filters["genresAny"]) & genres:
         out.append("genresAny")
-    if filters.get("genresAll") and not set(filters["genresAll"]) <= genres:
+    if filters.get("genresAll") and not genre_all_set(filters["genresAll"]) <= genre_all_set(genres):
         out.append("genresAll")
     if filters.get("countries") and not set(filters["countries"]) & countries:
         out.append("countries")

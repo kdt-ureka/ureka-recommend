@@ -203,3 +203,34 @@ def test_seconds_median_averages_two_middle_values():
     rows = [base | {"seconds": s, "residue": [], "error": None, "shortage": False} for s in (5.07, 5.27)]
     summary = fe_score.summarize(rows)
     assert summary["secondsMedian"] == pytest.approx(5.17) and summary["secondsMax"] == 5.27
+
+
+def test_genre_ids_match_across_movie_and_tv_numbers():
+    # 서비스는 드라마를 [18, 10766]으로, SF를 [878, 10765]로 적는다. 정답이 영화 번호 하나여도 같은 장르다.
+    assert fe_score.filter_diff({"genresAny": [18]}, {"genresAny": [18, 10766]}) == []
+    assert fe_score.filter_diff({"genresNone": [878]}, {"genresNone": [878, 10765]}) == []
+    series = {"media": "series"}
+    assert fe_score.filter_diff({"genresAll": [878]} | series, {"genresAll": [10765]} | series) == []
+    assert fe_score.filter_diff({"genresAny": [18]}, {"genresAny": [18, 35]}) == ["genresAny"]
+
+
+def test_tv_only_genre_number_satisfies_genre_condition():
+    row = content(genres=[10766])
+    row["media_type"], row["content_type"] = "tv", "SERIES"
+    assert "genresAny" not in fe_score.violations({"genresAny": [18]}, {}, row)
+    assert "genreExcluded" in fe_score.violations({"genresNone": [18]}, {}, row)
+
+
+def test_notice_turn_record_comes_from_message(monkeypatch):
+    calls = []
+
+    def fake_psql(container, database, query):
+        calls.append(query)
+        if "recommendation_runs" in query:
+            return []
+        return [{"status": "COMPLETED", "notice": {"code": "EPISODE_TARGET_UNSUPPORTED"},
+                 "execution_versions": {"responseType": "CONDITION_NOTICE"}, "previous": None}]  # fmt: skip
+
+    monkeypatch.setattr(fe_run, "psql", fake_psql)
+    record = fe_run.run_record("db", "0" * 8 + "-0000-0000-0000-" + "0" * 12)
+    assert record["execution_versions"]["responseType"] == "CONDITION_NOTICE" and len(calls) == 2

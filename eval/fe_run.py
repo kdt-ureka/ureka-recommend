@@ -256,6 +256,20 @@ def run_record(container: str, chat_request_id: str) -> dict | None:
         "input_snapshot->'previousInterpretation' AS previous FROM chat.recommendation_runs "
         f"WHERE chat_request_id = '{chat_request_id}' ORDER BY created_at DESC LIMIT 1) r",
     )
+    if rows:
+        return rows[0]
+    # 안내(CONDITION_NOTICE 등) 턴은 recommendation_runs를 만들지 않는다. 답변 메시지에 실행 정보가 있다.
+    rows = psql(
+        container,
+        "chat_db",
+        "SELECT row_to_json(r) FROM (SELECT q.status, 0 AS result_count, "
+        "CASE WHEN m.payload->'executionVersions'->>'messageCode' IS NULL THEN NULL "
+        "ELSE jsonb_build_object('code', m.payload->'executionVersions'->>'messageCode') END AS notice, "
+        "m.payload->'executionVersions' AS execution_versions, "
+        "q.input_snapshot->'previousInterpretation' AS previous FROM chat.chat_requests q "
+        "JOIN chat.messages m ON m.message_id = q.assistant_message_id "
+        f"WHERE q.chat_request_id = '{chat_request_id}' AND m.payload ? 'executionVersions') r",
+    )
     return rows[0] if rows else None
 
 
@@ -324,8 +338,6 @@ def main() -> None:
     out = data / "out" / a.run
     if out.exists():
         raise SystemExit("같은 이름의 실행 결과가 이미 있다")
-    out.mkdir(parents=True)
-    out = inside(data, out)
     auth, chat, content, mailpit = (int(p) for p in a.ports.split(","))
     endpoints = Endpoints(a.host, auth, chat, content, mailpit)
     switches = recommend_settings(a.recommend_container)
@@ -335,6 +347,8 @@ def main() -> None:
     catalogs = catalogs["data"]
     for row in rows:
         resolve_onboarding(row, catalogs)  # 보내기 전에 모든 이름을 확인한다
+    out.mkdir(parents=True)  # 확인을 모두 통과한 뒤에 만든다(멈춘 실행이 빈 폴더를 남기지 않게)
+    out = inside(data, out)
     summary = {
         "run": a.run,
         "startedAt": datetime.now(UTC).isoformat(),
