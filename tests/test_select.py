@@ -309,6 +309,21 @@ def test_reason_with_quotes_over_60_is_never_trimmed():
     assert fit_reason("가" * 30 + "좋아요.서로를 " + "나" * 30 + "봐요.") == "가" * 30 + "좋아요."
 
 
+def test_reason_with_brackets_over_60_is_never_trimmed():
+    """PR #106 리뷰: 괄호 안의 마침표에서 잘리면 닫는 괄호가 빠진다. 괄호가 있으면 앞 문장만 남기지 않는다."""
+    cases = [
+        "이 작품은 주인공(" + "가" * 20 + "요. 그는 " + "가" * 10 + ")가 성장하는 과정이 좋아요. " + "나" * 20 + "요.",
+        "이 작품은 [" + "가" * 20 + "요. " + "나" * 10 + "] 덕분에 좋아요. " + "다" * 30 + "요.",
+        "이 작품은 《" + "가" * 20 + "요. " + "나" * 10 + "》를 닮았어요. " + "다" * 30 + "요.",
+        "이 작품은 （" + "가" * 20 + "요. " + "나" * 10 + "）가 좋아요. " + "다" * 30 + "요.",
+    ]
+    for text in cases:
+        assert len(text) > 60 and fit_reason(text) is None, text
+    assert fit_reason("주인공(이씨)이 성장해요.") == "주인공(이씨)이 성장해요."  # 60자 안이면 그대로
+    first = "가" * 30 + "좋아요."
+    assert fit_reason(f"{first} " + "나" * 30 + "봐요.") == first  # 괄호가 없으면 지금처럼 앞 문장만
+
+
 def test_length_counts_come_from_what_validation_actually_did():
     """Codex F-LEN-005: 로그 숫자는 검증이 실제로 처리한 결과다. 같은 키의 중복·다른 사유로 버린 항목은 세지 않는다."""
     long_two = "가" * 40 + "해요. " + "나" * 30 + "요."  # 앞 문장만 남길 수 있는 72자
