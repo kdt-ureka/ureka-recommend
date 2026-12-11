@@ -118,6 +118,13 @@ def test_new_prompts_only_add_the_exclusion_lines():
 
     assert len(added("interp-v3.2.1.txt", "interp-v3.3.txt")) == 2
     assert len(added("interp-change-v1.txt", "interp-change-v1.1.txt")) == 1
+    # v3.4는 v3.3의 두 줄만 고쳤다(L-289): 원어만 말하면 나라를 넣지 않는다, 포함할 장르가 하나면 genres_any
+    old3 = (PROMPTS / "interp-v3.3.txt").read_text(encoding="utf-8").splitlines()
+    new3 = (PROMPTS / "interp-v3.4.txt").read_text(encoding="utf-8").splitlines()
+    changed3 = [b for a, b in zip(old3, new3, strict=True) if a != b]
+    assert len(changed3) == 2
+    assert "언어만 말하면 country에 넣지 않는다" in changed3[0]
+    assert "포함할 장르가 하나면 genres_all이 아니라 genres_any에 쓴다" in changed3[1]
     # v1.2는 v1.1의 제외 칸 설명 한 줄에 제외 대상을 바꾸는 말의 표시를 덧붙였다(L-263). 다른 줄은 같다
     old = (PROMPTS / "interp-change-v1.1.txt").read_text(encoding="utf-8").splitlines()
     new = (PROMPTS / "interp-change-v1.2.txt").read_text(encoding="utf-8").splitlines()
@@ -134,7 +141,7 @@ def test_new_prompts_only_add_the_exclusion_lines():
 def test_prompt_versions_follow_the_switch():
     flagged = req(prev=previous(countries=["KR"]), previousChangeNotApplied=True)
     plain = req(prev=previous(countries=["KR"]))
-    assert interpret.prompt_parts(True)[0] == "interp-v3.3"
+    assert interpret.prompt_parts(True)[0] == "interp-v3.4"
     assert followup.prompt_version(plain, True) == "interp-change-v1.2"
     assert followup.prompt_version(flagged, True) == "interp-change-v1.2.1"
     assert followup.prompt_version(plain) == "interp-change-v1"
@@ -369,7 +376,7 @@ def test_model_call_uses_the_exclusion_prompt_only_when_switched_on(real):  # no
     call = fakes.gemini_calls[0]
     assert call["systemInstruction"]["parts"][0]["text"] == interpret.EXCLUSION_SYSTEM
     assert "countries_none" in call["generationConfig"]["responseSchema"]["properties"]["filters"]["properties"]
-    assert data["metadata"]["promptVersions"]["interpret"] == "interp-v3.3"
+    assert data["metadata"]["promptVersions"]["interpret"] == "interp-v3.4"
     fakes, client = real([out(intent="out_of_scope")])
     data = post(client, body(query="오늘 날씨 어때?")).json()
     assert fakes.gemini_calls[0]["systemInstruction"]["parts"][0]["text"] == interpret.SYSTEM

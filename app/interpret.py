@@ -24,7 +24,7 @@ PROMPT_VERSION = "interp-v3.2.1"
 PROMPT = (Path(__file__).parent / "prompts" / f"{PROMPT_VERSION}.txt").read_text(encoding="utf-8")
 SYSTEM = PROMPT.replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
 # 제외 칸(countries_none · lang_none)이 있는 버전. EXCLUSION_FILTERS_ENABLED가 켜졌을 때만 쓴다(이슈 #90)
-EXCLUSION_PROMPT_VERSION = "interp-v3.3"
+EXCLUSION_PROMPT_VERSION = "interp-v3.4"
 EXCLUSION_SYSTEM = (
     (Path(__file__).parent / "prompts" / f"{EXCLUSION_PROMPT_VERSION}.txt")
     .read_text(encoding="utf-8")
@@ -106,7 +106,7 @@ EXCLUSION_RESPONSE_SCHEMA = {
 
 
 def uses_exclusion_prompt(settings: Settings, request: RagRequest) -> bool:
-    """이 경로(조건 전체 다시 쓰기)에서 제외 칸이 있는 프롬프트(interp-v3.3)를 쓰는가: 스위치가 켜졌고 첫 요청일 때만.
+    """이 경로(조건 전체 다시 쓰기)에서 제외 칸이 있는 프롬프트(interp-v3.4)를 쓰는가: 스위치가 켜졌고 첫 요청일 때만.
 
     이전 해석이 있는 요청은 스위치를 켜도 지금 프롬프트(interp-v3.2.1) 그대로다(안전장치, L-251). 회귀(#90 7단계)에서
     v3.3이 후속 요청의 "같은 조건 다시"를 새 추천으로 바꿨다(나빠짐 9, 좋아짐 0). 후속 요청의 제외 칸은 바뀐 것만
