@@ -13,6 +13,7 @@
    (고정 이유로 채우지 않는다).
 """
 
+import logging
 from datetime import UTC, datetime, timedelta
 
 from fastapi import FastAPI
@@ -55,6 +56,7 @@ from app.select import (
     accept_backfill,
     backfill_candidates,
     fallback_picks,
+    length_note,
     tidy_text,
     validate_generation,
 )
@@ -63,6 +65,8 @@ from app.select import (
 # 마감을 넘기면 오류(504)가 아니라 이미 고른 작품으로 끝난다(D54 "시간 부족이면 부족 결과"). recommend 전체 마감을
 # 넘긴 경우는 지금처럼 오류다(02 5절).
 BACKFILL_DEADLINE_MARGIN = timedelta(seconds=0.5)
+
+logger = logging.getLogger(__name__)
 
 
 def seconds_left(deadline: datetime) -> float:
@@ -99,6 +103,7 @@ async def recommend(
     notice_from_ai: str | None = None
     picks: list[Pick] = []
     chose_nothing = False  # 형식이 맞는 응답에서 AI가 후보를 하나도 고르지 않음(생성 실패와 다르다)
+    lengths = {"generate_trimmed": 0, "generate_dropped": 0, "backfill_trimmed": 0, "backfill_dropped": 0}
 
     if usable.all():
         remaining(deadline)  # 이미 마감이 지났으면 오류(504)
@@ -123,16 +128,33 @@ async def recommend(
             checked_picks = validate_generation(generation.picks, usable, excluded)
             picks = checked_picks.picks
             notice_from_ai = ai_notice(generation.notice)
+            lengths["generate_trimmed"] = checked_picks.trimmed  # 검증이 실제로 처리한 수(키로 다시 세지 않는다)
+            lengths["generate_dropped"] = checked_picks.too_long
             if picks:
                 picks = await backfill(
                     app, settings, query, summary, usable, picks, set(checked_picks.dropped), excluded, deadline,
-                    execution, versions,
+                    execution, versions, lengths,
                 )  # fmt: skip
         if not picks and not chose_nothing:
             remaining(deadline)  # 대체는 남은 시간이 있을 때만(생성 실패·전체 위반 모두 같다)
             picks = fallback_picks(usable, excluded)
             notice_from_ai = None
+    log_lengths(request.requestId, lengths)
     return assemble(settings, state, interpreted, usable, picks, notice_from_ai, execution, versions)
+
+
+def log_lengths(request_id: str, lengths: dict[str, int]) -> None:
+    """60자 상한을 적용한 요청만 한 줄 남긴다(운영에서 빈도를 보기 위함). 이유 원문은 남기지 않는다.
+
+    서비스에 로그 설정이 없어 경고 수준만 출력되므로 경고로 남긴다(검색 오류 로그와 같은 방식).
+    """
+    if any(lengths.values()):
+        logger.warning(
+            "Reason length cap applied: request=%s generate_trimmed=%d generate_dropped=%d "
+            "backfill_trimmed=%d backfill_dropped=%d",
+            request_id, lengths["generate_trimmed"], lengths["generate_dropped"],
+            lengths["backfill_trimmed"], lengths["backfill_dropped"],
+        )  # fmt: skip
 
 
 def ai_notice(text: str | None) -> str | None:
@@ -160,6 +182,7 @@ async def backfill(
     deadline: datetime,
     execution: dict,
     versions: dict,
+    lengths: dict[str, int] | None = None,
 ) -> list[Pick]:
     """3편이 안 되면 빈 칸보다 2편 많은 후보를 코드가 정하고, 그 작품들의 적합 여부와 이유를 **한 번의 호출**로 받는다.
 
@@ -206,7 +229,11 @@ async def backfill(
     for candidate in chosen:  # 후보 순서(점수순)로, 항목이 없거나 후보 밖 키는 무시한다
         if len(result) >= MAX_PICKS:
             break  # 빈 칸을 다 채우면 나머지 적합 작품은 쓰지 않는다
-        accepted = accept_backfill(by_key.get(candidate.content_key), candidate)
+        answer = by_key.get(candidate.content_key)
+        note = length_note(answer.reason) if answer is not None and answer.suitable else None
+        if lengths is not None and note is not None:  # 60자 상한 적용 집계(운영 로그용)
+            lengths["backfill_trimmed" if note == "trimmed" else "backfill_dropped"] += 1
+        accepted = accept_backfill(answer, candidate)
         if accepted is not None:
             result.append(accepted)
     if len(result) > len(picks) and seconds_left(backfill_deadline) <= 0:

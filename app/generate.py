@@ -1,7 +1,9 @@
 """추천 이유 생성 입력·출력 (이슈 #39, PR 3a).
 
+- gen-v4.4.1: gen-v4.4에서 추천 이유 길이 규칙(7번)만 "공백 포함 40자 이내"로 바꿨다(팀 결정: 최대 60자).
 - gen-v4.4: 후보 15편에서 3편을 고르고 이유를 쓴다. 평가 채택본 gen-v4.1(ureka-ai-docs 인계_프롬프트/gen-v4.1.txt와
   같음)에서 근거(evidence) 규칙만 지웠다(evidence는 계약에서 뺐다, 이슈 #76). 버전 이력은 `app/prompts/README.md`.
+- backfill-v2.0.2: backfill-v2.0.1에서 gen-v4.4.1와 같은 길이 규칙만 바꿨다.
 - backfill-v2.0.1: 코드가 정한 보충 후보 몇 편(빈 칸보다 2편 많게, 이슈 #103)의 적합 여부와 이유를 한 번의 호출로
   쓴다. 생성 프롬프트의 추천 이유·안전 규칙을 그대로 재사용하고 "요청에 맞는지" 판단 칸(suitable)만 더했다. v2와는
   첫 문장의 후보 수("1~2편" → "몇 편")만 다르다. ai-docs D54가 "구현 때 따로 검증"으로 남긴 항목이라 채택본이 아니다.
@@ -17,8 +19,8 @@ from pathlib import Path
 from app.candidates import Candidate, CandidateSet
 from app.interpret import genre_names
 
-GEN_VERSION = "gen-v4.4"
-BACKFILL_VERSION = "backfill-v2.0.1"
+GEN_VERSION = "gen-v4.4.1"
+BACKFILL_VERSION = "backfill-v2.0.2"
 _PROMPTS = Path(__file__).parent / "prompts"
 GEN_SYSTEM = (_PROMPTS / f"{GEN_VERSION}.txt").read_text(encoding="utf-8")
 BACKFILL_SYSTEM = (_PROMPTS / f"{BACKFILL_VERSION}.txt").read_text(encoding="utf-8")
