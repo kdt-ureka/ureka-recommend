@@ -30,6 +30,15 @@ EXCLUSION_SYSTEM = (
     .read_text(encoding="utf-8")
     .replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
 )
+# 줄거리 찾기(공통 스키마 5.2절)를 켠 환경의 첫 요청 프롬프트. v3.4에 title_search의 두 칸 규칙만 바꿨다: 제목만
+# 말하면 semantic_query를 비우고, reference_titles에는 사용자가 직접 말한 제목만 넣는다(L-293). PLOT_SEARCH_ENABLED가
+# 켜졌을 때만 쓴다(그 스위치는 EXCLUSION_FILTERS_ENABLED가 켜진 환경에서만 켤 수 있다)
+PLOT_PROMPT_VERSION = "interp-v3.5"
+PLOT_SYSTEM = (
+    (Path(__file__).parent / "prompts" / f"{PLOT_PROMPT_VERSION}.txt")
+    .read_text(encoding="utf-8")
+    .replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
+)
 INTENTS = ("recommend", "refine", "clarify", "title_search", "out_of_scope")
 MEDIA = ("", "movie", "series", "variety", "tv")
 RATINGS = ("ALL", "12", "15", "19")
@@ -115,8 +124,13 @@ def uses_exclusion_prompt(settings: Settings, request: RagRequest) -> bool:
     return settings.exclusion_filters_enabled and request.previousInterpretation is None
 
 
-def prompt_parts(with_exclusions: bool) -> tuple[str, str, dict]:
-    """(버전, 지시문, 응답 형식). 제외 칸을 쓰지 않으면 지금 해석(interp-v3.2.1) 그대로다."""
+def prompt_parts(with_exclusions: bool, plot: bool = False) -> tuple[str, str, dict]:
+    """(버전, 지시문, 응답 형식). 제외 칸을 쓰지 않으면 지금 해석(interp-v3.2.1) 그대로다.
+
+    `plot`은 줄거리 찾기 스위치다. 제외 칸 프롬프트를 쓰는 요청에서만 v3.5로 바꾼다(응답 형식은 v3.4와 같다).
+    """
+    if with_exclusions and plot:
+        return PLOT_PROMPT_VERSION, PLOT_SYSTEM, EXCLUSION_RESPONSE_SCHEMA
     if with_exclusions:
         return EXCLUSION_PROMPT_VERSION, EXCLUSION_SYSTEM, EXCLUSION_RESPONSE_SCHEMA
     return PROMPT_VERSION, SYSTEM, RESPONSE_SCHEMA
@@ -1169,7 +1183,7 @@ async def interpret(
         # 이전 추천·수정 해석이 있는 후속 요청: 모델은 바뀐 것만 표시하고 코드가 이전 조건에 적용한다
         return await followup.interpret(app, settings, request, labels, deadline)
     with_exclusions = uses_exclusion_prompt(settings, request)
-    version, system, schema = prompt_parts(with_exclusions)
+    version, system, schema = prompt_parts(with_exclusions, settings.plot_search_enabled)
     raw, metrics = await generate_json(
         app,
         settings,

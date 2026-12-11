@@ -306,13 +306,13 @@ class RagRequest(BaseModel):
         return self
 
     def _check_change_flag(self) -> None:
-        """true만, 유효한 recommend/refine 이전 해석이 있는 CHAT에서만, 안내 코드와 함께 오지 않을 때만."""
+        """true만, 유효한 recommend/refine 이전 해석(줄거리 찾기 포함)이 있는 CHAT에서만, 안내 코드 없이만."""
         previous = self.previousInterpretation
         if (
             self.previousChangeNotApplied is not True
             or self.requestKind == "GENRE"
             or previous is None
-            or previous.intent not in {"recommend", "refine"}
+            or not searches(previous)
             or "previousConditionNoticeCode" in self.model_fields_set
         ):
             raise ValueError("Invalid previousChangeNotApplied")
@@ -326,10 +326,22 @@ class RagRequest(BaseModel):
         if (
             self.requestKind == "GENRE"
             or previous is None
-            or previous.intent not in {"recommend", "refine"}
+            or not searches(previous)
             or self.previousConditionNoticeCode not in condition_notice.accepted_codes(previous)
         ):
             raise ValueError("Invalid previousConditionNoticeCode")
+
+
+def searches(interpretation: "Interpretation") -> bool:
+    """검색하는 해석인가: 추천·수정 해석, 또는 줄거리 찾기 해석(검색 문장이 있는 title_search, 공통 스키마 5.2절).
+
+    줄거리 찾기 해석은 `RECOMMEND`·`CONDITION_NOTICE` 응답에 저장되고 다음 요청의 이전 해석으로 온다. 안내 코드
+    전달·검증·복원 규칙은 추천·수정 해석과 같게 적용한다. 이 판정은 스위치와 관계없다(꺼진 뒤에 와도 거절하지 않는다).
+    제목만 말한 title_search는 OUT_OF_SCOPE로 끝나 검색 문장이 비어 있으므로 여기에 들지 않는다.
+    """
+    return interpretation.intent in {"recommend", "refine"} or (
+        interpretation.intent == "title_search" and bool(interpretation.semanticQuery.strip())
+    )
 
 
 class RecommendationItem(StrictModel):
@@ -409,7 +421,8 @@ class RagResponse(StrictModel):
         if kind != "CONDITION_NOTICE" and self.metadata.ignoredConditions and not self.notice:
             raise ValueError("Ignored runtime requires a policy notice")
         if kind == "RECOMMEND":
-            if self.recommendations is None or intent not in {"recommend", "refine"}:
+            # 줄거리 찾기 결과는 intent=title_search로 남긴다(5.2절). 검색 문장이 있어야 한다
+            if self.recommendations is None or not searches(self.interpretation):
                 raise ValueError("Invalid recommendation branch")
             count = len(self.recommendations)
             canonical_ids([item.contentId for item in self.recommendations])
@@ -441,7 +454,7 @@ class RagResponse(StrictModel):
             # 상한 초과·대상 불명: 이번 변경을 적용하지 않은 안내. 해석이 요청의 이전 해석과 같은지는 요청을 아는
             # pipeline.checked_change_notice가 따로 확인한다(5.1절: 네 코드의 "최우선 코드" 검사와 별도 분기).
             if (
-                intent not in {"recommend", "refine"}
+                not searches(self.interpretation)
                 or self.notice is not None
                 or self.aiGenerated
                 or self.metadata.ignoredConditions
@@ -454,7 +467,7 @@ class RagResponse(StrictModel):
             # 이 모델은 요청이 어느 쪽을 골랐는지 모른다. 고른 쪽과 같은지는 pipeline.checked가 확인한다(5.1절).
             # 검색하지 않았으므로 실행한 interpret만 둔다.
             if (
-                intent not in {"recommend", "refine"}
+                not searches(self.interpretation)
                 or self.notice is not None
                 or self.aiGenerated
                 or self.messageCode not in condition_notice.PRIORITY

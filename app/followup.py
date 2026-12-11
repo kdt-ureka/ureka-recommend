@@ -61,10 +61,21 @@ EXCLUSION_RULES = (
     .replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
 )
 EXCLUSION_NOT_APPLIED_VERSION = "interp-change-v1.2.1"  # v1.2의 규칙·예시 + v1.0.1의 문단
+# 줄거리 찾기(공통 스키마 5.2절)를 켠 환경의 규칙. v1.2에 title_search의 검색 문장 규칙 한 문장을 더했다(L-293):
+# 이전 문장을 잇지 않고 이번 설명만, 제목만 말하면 비운다. PLOT_SEARCH_ENABLED가 켜졌을 때만 쓴다(예시·문단은 같다)
+PLOT_PROMPT_VERSION = "interp-change-v1.3"
+PLOT_RULES = (
+    (Path(__file__).parent / "prompts" / f"{PLOT_PROMPT_VERSION}.txt")
+    .read_text(encoding="utf-8")
+    .replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
+)
+PLOT_NOT_APPLIED_VERSION = "interp-change-v1.3.1"  # v1.3의 규칙·예시 + v1.0.1의 문단
 
 
-def prompt_version(request: RagRequest, with_exclusions: bool = False) -> str:
+def prompt_version(request: RagRequest, with_exclusions: bool = False, plot: bool = False) -> str:
     """이 요청의 해석에 쓰는 지시문의 버전 이름(응답의 promptVersions.interpret와 호출 기록에 남는다)."""
+    if with_exclusions and plot:
+        return PLOT_NOT_APPLIED_VERSION if request.previousChangeNotApplied else PLOT_PROMPT_VERSION
     if with_exclusions:
         return EXCLUSION_NOT_APPLIED_VERSION if request.previousChangeNotApplied else EXCLUSION_PROMPT_VERSION
     return NOT_APPLIED_VERSION if request.previousChangeNotApplied else PROMPT_VERSION
@@ -236,13 +247,15 @@ def system(
     found: frozenset[str] = frozenset(prompt_examples.SITUATIONS),
     not_applied: bool = False,
     with_exclusions: bool = False,
+    plot: bool = False,
 ) -> str:
     """모델에 보내는 지시문: 규칙 + 이 상황의 예시. 상황을 주지 않으면 예시를 모두 붙인 글이다.
 
     `not_applied`는 직전 변경이 적용되지 않은 요청이다. 그 요청에만 끝에 문단 하나를 덧붙인다. 다른 요청의 지시문은
     글자 하나 바뀌지 않는다. `with_exclusions`는 규칙만 제외 칸이 있는 버전으로 바꾼다(예시·문단은 같다).
     """
-    rules = EXCLUSION_RULES if with_exclusions else RULES
+    # `plot`(줄거리 찾기 스위치)은 제외 칸 규칙을 쓰는 요청에서만 v1.3으로 바꾼다
+    rules = (PLOT_RULES if plot else EXCLUSION_RULES) if with_exclusions else RULES
     text = rules + "\n" + prompt_examples.render(prompt_examples.pick(EXAMPLES, found))
     return text + "\n" + NOT_APPLIED_NOTE if not_applied else text
 
@@ -1082,6 +1095,7 @@ def interpreted(
     labels: dict,
     rules: dict | None = None,
     with_exclusions: bool = False,
+    plot: bool = False,
 ) -> base.Interpreted:
     previous = request.previousInterpretation
     assert previous is not None
@@ -1103,6 +1117,12 @@ def interpreted(
         dropped = len(checked.releases) != len(first.releases)  # 근거가 없거나 인용문 안이라 버린 해제가 있다
         checked = ignore_absent_exclusions(checked, previous_flat(previous), dropped=dropped)
     marks, revised = apply_marks(request, settle(checked), labels)
+    if plot and marks.detail_intent == "title_search" and not revised.mark_errors:
+        # 줄거리 찾기(5.2절): 다른 작품을 새로 찾는 말은 새 요청처럼 이번 문장의 조건만으로 시작한다. 조건 계산에만
+        # 새 요청 표시를 쓰고, 세부 의도·intent는 모델이 쓴 그대로 둔다
+        fresh = copy.copy(marks)
+        fresh.detail_intent, fresh.intent = "new", "recommend"
+        _, revised = apply_marks(request, fresh, labels)
     held = bool(revised.mark_errors)  # 표시 오류: 이번 변경 전체를 보류한다(조건·출처·검색 문장·명시 판정 모두)
     # 조건을 바꾸지 않는 요청(같은 조건 다시·동의, 같은 값을 다시 말한 것 포함): 이전 필터와 문장을 그대로 둔다.
     # 같은 이름을 replace로 다시 말했다고 이름 없는 이전 값이 사라지면 안 된다
@@ -1115,6 +1135,10 @@ def interpreted(
     elif held and intent in ("recommend", "refine"):
         intent = "refine"  # 보류한 요청은 이전 조건을 그대로 이어가는 요청이다(새로 시작이라는 표시도 보류된다)
     restart = marks.detail_intent in ("new", "restart") and not held
+    if plot and intent == "title_search" and not held:
+        # 줄거리 찾기(5.2절): 작품을 새로 찾는 말은 이전 조건·검색 문장을 잇지 않는다. 이전 문장을 이어 쓰면 제목만
+        # 말한 요청(모델이 검색 문장을 비움)이 이전 추천 문장으로 찾기에 들어간다
+        restart = True
     if marks.detail_intent == "agree_unclear" and revised.outcome == "no_change":
         # 문맥이 없는 동의는 되묻는다. 직전 안내가 있으면 이전 조건을 유지한 refine으로 안내를 이어간다(5.1절)
         intent = "refine" if request.previousConditionNoticeCode else "clarify"
@@ -1124,7 +1148,7 @@ def interpreted(
         "mark_errors": list(revised.mark_errors),
         "explicit": frozenset(),  # 최종 필터가 정해진 뒤 아래에서 채운다
         "outer_intent": intent,
-        "prompt_version": prompt_version(request, with_exclusions),
+        "prompt_version": prompt_version(request, with_exclusions, plot),
     }
     # 직전 변경이 적용되지 않은 요청에서, 근거가 없어 버린 해제가 있으면 남은 표시만 적용하지 않는다. 일반 후속
     # 요청은 그 해제만 버리고 나머지를 적용하지만, 여기서는 요청의 일부만 적용되면 무엇이 적용됐는지 알 수 없다.
@@ -1239,23 +1263,26 @@ async def interpret(
     app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime
 ) -> base.Interpreted:
     with_exclusions = settings.exclusion_filters_enabled
+    plot = settings.plot_search_enabled
     raw, metrics = await generate_json(
         app,
         settings,
-        system(situations(request, labels), bool(request.previousChangeNotApplied), with_exclusions),
+        system(situations(request, labels), bool(request.previousChangeNotApplied), with_exclusions, plot),
         user_input(request, labels, with_exclusions),
         EXCLUSION_RESPONSE_SCHEMA if with_exclusions else RESPONSE_SCHEMA,
         deadline,
-        label=("interpret", prompt_version(request, with_exclusions)),
+        label=("interpret", prompt_version(request, with_exclusions, plot)),
         trace_output=True,
     )
     track = {"intent": None}  # 상한을 잰 시점의 최종 intent
     try:
-        return interpreted(request, raw, metrics, track, labels, mapping_rules(app, settings, request), with_exclusions)
+        return interpreted(
+            request, raw, metrics, track, labels, mapping_rules(app, settings, request), with_exclusions, plot
+        )
     except base.LimitExceeded:
         if base._limit_notice_allowed(settings, request, track["intent"]):
             notice = base._change_notice(request, metrics, condition_notice.LIMIT_EXCEEDED)
             notice.outer_intent = track["intent"]
-            notice.prompt_version = prompt_version(request, with_exclusions)
+            notice.prompt_version = prompt_version(request, with_exclusions, plot)
             return notice
         raise  # 그 밖의 상한 초과는 값을 자르거나 검색하지 않고 검색 전 502(5.1절)
