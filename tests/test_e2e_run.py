@@ -1242,3 +1242,13 @@ def test_run_does_not_start_when_the_loop_never_confirms(data, monkeypatch, opti
     summary = summary_of(data)
     assert "준비 점검 루프" in summary["stopped"] and what in summary["stopped"]
     assert summary["done"] == 0 and summary["finished"] is False and summary["sent"] == {"generate": 0, "embed": 0}
+
+
+def test_plot_search_option_turns_on_the_plot_switch_with_the_two_interpretation_switches():
+    """줄거리 찾기(이슈 #110)는 두 해석 스위치가 켜진 환경에서만 켤 수 있다. 옵션이 셋을 함께 켠다."""
+    off = e2e.fixed_settings("", "")
+    on = e2e.fixed_settings("", "", plot_search=True)
+    names = ("plot_search_enabled", "exclusion_filters_enabled", "followup_marks_enabled")
+    assert [getattr(off, name) for name in names] == [False, False, False]
+    assert [getattr(on, name) for name in names] == [True, True, True]
+    assert on.reference_title_search_enabled is False and on.search_enabled is True

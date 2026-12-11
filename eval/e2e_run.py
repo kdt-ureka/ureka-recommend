@@ -81,7 +81,10 @@ UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 LABEL_KINDS = {"GENRE": "genres", "SITUATION": "situations", "MOOD": "moods", "ERA": "eras"}
 ROOT = Path(__file__).resolve().parents[1]
 # 서버와 같게 고정하는 스위치(결정 L-065). 서버의 값은 기록 기준이며, 바뀌면 여기를 고친다.
-# reference_title_search_enabled만 실행 옵션(--reference-title)으로 켤 수 있다. 다른 값은 옵션으로 바꾸지 않는다
+# reference_title_search_enabled만 실행 옵션(--reference-title)으로 켤 수 있다. 줄거리 찾기(--plot-search)는
+# plot_search_enabled와 그 스위치에 필요한 두 해석 스위치(exclusion_filters_enabled·followup_marks_enabled)를 함께 켠다.
+# 다른 값은 옵션으로 바꾸지 않는다
+PLOT_SWITCHES = {"plot_search_enabled": True, "exclusion_filters_enabled": True, "followup_marks_enabled": True}
 SWITCHES = {
     "mock_mode": False,
     "search_enabled": True,
@@ -279,13 +282,14 @@ class FixedSettings(Settings):
         return (init_settings,)
 
 
-def fixed_settings(key: str, dsn: str, reference_title: bool = False) -> Settings:
+def fixed_settings(key: str, dsn: str, reference_title: bool = False, plot_search: bool = False) -> Settings:
     """서비스 설정. 환경 변수와 .env를 따르지 않고 여기 고정한 값만 쓴다.
 
-    reference_title은 실행 옵션으로 받은 유사 작품 검색 스위치다. 주지 않으면 고정값(꺼짐) 그대로다."""
+    reference_title은 실행 옵션으로 받은 유사 작품 검색 스위치다. 주지 않으면 고정값(꺼짐) 그대로다.
+    plot_search는 줄거리 찾기 스위치다(이슈 #110). 켜면 그 스위치가 요구하는 두 해석 스위치도 켠다."""
     defaults = {name: Settings.model_fields[name].default for name in DEFAULTS}
     return FixedSettings(
-        **(SWITCHES | {"reference_title_search_enabled": reference_title}),
+        **(SWITCHES | {"reference_title_search_enabled": reference_title} | (PLOT_SWITCHES if plot_search else {})),
         **defaults,
         gemini_api_key=key,
         pg_dsn=dsn,
@@ -694,6 +698,11 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
         action="store_true",
         help="유사 작품 검색(기준 작품·제목 제외)을 켠다. --readiness를 포함한다. 두 입력을 지원하는 DB가 필요하다",
     )
+    parser.add_argument(
+        "--plot-search",
+        action="store_true",
+        help="줄거리 찾기(이슈 #110)를 켠다. 제외 칸·변경 표시 해석 스위치도 함께 켠다",
+    )
     a = parser.parse_args(argv)
 
     if not RUN_NAME.fullmatch(a.run):
@@ -749,7 +758,10 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
     providers = dict(reading("OTT", lambda: db.rows(statement)))
     labels = reading("화면 선택지", lambda: labels_from(db))
     settings = fixed_settings(
-        os.environ.get(KEY_ENV, "") if not a.dry_run else "", os.environ.get(DSN_ENV, ""), a.reference_title
+        os.environ.get(KEY_ENV, "") if not a.dry_run else "",
+        os.environ.get(DSN_ENV, ""),
+        a.reference_title,
+        a.plot_search,
     )
     guard = Guard(cap) if transport is None else Guard(cap, lambda: transport)
     try:
