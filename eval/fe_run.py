@@ -90,7 +90,7 @@ def parse_approve(value: str) -> int:
 
 
 def load_dataset(path: Path, only: set[str]) -> list[dict]:
-    """대화 목록. 형식은 handoffs의 작성 지침·check_fe.py와 같다. 어긋나면 내용 없이 대화 번호와 사유만 알린다."""
+    """대화 목록. 형식은 eval/README.md의 "후속 요청 끝까지 연결 평가". 어긋나면 내용 없이 대화 번호와 사유만 알린다."""
     rows = []
     for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip():

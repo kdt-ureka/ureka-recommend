@@ -738,7 +738,22 @@ python -m eval.e2e_score --data ~/ureka_data/eval_v4 --run e2e-1 --name score-2 
 
 1. ureka-local을 평가할 설정으로 띄운다(recommend·chat 스위치는 이 도구가 바꾸지 않는다. 띄운 설정이 평가 조건이고
    결과 `summary.json`의 `recommendSettings`에 남는다). chat 페르소나 생성에 Gemini 키가 필요하다
-2. 데이터 폴더(저장소 밖)에 `dataset-fe.jsonl`. 형식은 루트 하네스의 작성 지침(`check_fe.py`로 검사)과 같다
+2. 데이터 폴더(저장소 밖)에 `dataset-fe.jsonl`. 한 줄에 대화 하나이고, 어긋나면 `fe_run`이 내용 없이 대화 번호와
+   사유만 알리고 멈춘다
+
+```json
+{"cid": "FE-001", "group": "genre-change", "onboarding": {"genres": ["미스터리", "드라마", "로맨스"], "otts": []},
+ "turns": [{"text": "사용자 문장",
+            "expect": {"responseType": "RECOMMEND", "filters": {"media": "movie", "genresAny": [18]},
+                       "mustNotInResults": {}, "releasedWords": []}}],
+ "note": "근거 메모"}
+```
+
+   - `group`: 묶음 이름(`fe_run.GROUPS`). `onboarding.genres`는 화면 이름 3개, `otts`는 화면 이름 목록
+   - `expect.filters`: 그 턴 뒤 해석의 최종 조건(응답 `interpretation.filters`와 같은 camelCase 칸).
+     `responseType`이 `RECOMMEND`가 아닌 턴은 응답 종류만 본다
+   - `mustNotInResults`: 조건 밖에서 추천 작품에 없어야 할 것(`genres`·`countries`·`languages`·`titles`). `releasedWords`: 풀린 조건의 말로,
+     검색 문장에 남으면 잔존으로 센다
 
 ### 실행
 
