@@ -234,3 +234,12 @@ def test_notice_turn_record_comes_from_message(monkeypatch):
     monkeypatch.setattr(fe_run, "psql", fake_psql)
     record = fe_run.run_record("db", "0" * 8 + "-0000-0000-0000-" + "0" * 12)
     assert record["execution_versions"]["responseType"] == "CONDITION_NOTICE" and len(calls) == 2
+
+
+def test_notice_turn_is_scored_by_response_type_only():
+    expect = {"responseType": "CONDITION_NOTICE", "filters": {"scopeNote": "episode"}}
+    expect |= {"mustNotInResults": {}, "releasedWords": []}
+    got = {"responseType": "CONDITION_NOTICE", "interpretation": {"filters": {"scopeNote": "episode", "seasonsMin": 2}}}
+    assert fe_score.score_turn(expect, got, {})["filtersOk"] is True
+    got["responseType"] = "RECOMMEND"
+    assert fe_score.score_turn(expect, got, {})["filtersOk"] is False

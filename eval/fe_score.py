@@ -151,7 +151,9 @@ def content_rows(container: str, ids: list[str]) -> dict[str, dict]:
 def score_turn(expect: dict, result: dict, contents: dict[str, dict]) -> dict:
     interpretation = result.get("interpretation")
     type_ok = result.get("responseType") == expect["responseType"]
-    diff = filter_diff(expect["filters"], (interpretation or {}).get("filters"))
+    # 안내 턴의 조건은 검색에 쓰이지 않는다. 응답 종류만 맞으면 조건 정답으로 본다(L-286).
+    notice = expect["responseType"] != "RECOMMEND"
+    diff = [] if notice else filter_diff(expect["filters"], (interpretation or {}).get("filters"))
     per_item = []
     for content_id in result.get("contentIds") or []:
         row = contents.get(content_id)
