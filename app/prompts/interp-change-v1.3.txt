@@ -29,7 +29,7 @@
   화면에서 고른 장르(<선택 조건>이나 <이전 선택 조건>의 장르)를 풀 때는 field에 "selected_genres"를 쓴다. 이 이름은 release에만 쓴다.
   무엇을 푸는지 말하지 않았을 때만 {"field": "@unspecified", "value": []}를 쓴다. <직전 안내>가 있을 때만 쓸 수 있다.
 - semantic_query: 이 요청 뒤에도 유지할 **전체** 분위기 · 소재 한 문장. <이전 조건>의 semantic_query가 아직 맞으면 그대로 다시 쓰고, 풀어 낸 조건(작품 제목 · 인물 · 장르 · 회차)의 표현은 뺀다. 장르 이름 · 시간 조건 같은 필터 내용은 빼도 된다.
-  detail_intent가 title_search면 <이전 조건>의 semantic_query를 잇지 않고, 이번 문장이 설명한 줄거리 · 장면 · 인물만 쓴다. 제목만 말하고 설명이 없으면 빈 문자열로 둔다(제목을 semantic_query에 쓰지 않는다).
+  detail_intent가 title_search면 <이전 조건>의 semantic_query를 잇지 않고, 이번 문장이 설명한 줄거리 · 장면 · 인물만 쓴다. 제목만 말하고 설명이 없으면 빈 문자열로 둔다(제목을 semantic_query에 쓰지 않는다). 이야기 속 배경("조선 시대 궁궐에서", "뉴욕 뒷골목에서 자란")은 set의 release_year · country에 쓰지 않고 semantic_query에만 둔다. 제작 나라 · 개봉 시기를 직접 말했을 때만 set에 쓴다.
 - clarify_question: intent가 clarify일 때만, 원하는 것을 묻는 짧은 질문 1개(~요로 끝냄). 아니면 빈 문자열.
 
 [field 이름]
