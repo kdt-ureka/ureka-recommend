@@ -127,17 +127,19 @@ def test_switch_is_off_by_default_and_needs_the_two_interpretation_switches(monk
 
 
 def test_new_prompts_differ_from_the_current_ones_only_in_the_title_search_lines():
-    old, new = (
-        (PROMPTS / "interp-v3.4.txt").read_text().splitlines(),
-        (PROMPTS / "interp-v3.5.txt").read_text().splitlines(),
-    )
-    changed = [(a, b) for a, b in zip(old, new, strict=True) if a != b]
-    assert [a.split(":")[0] for a, _ in changed] == ["- semantic_query", "- reference_titles"]
-    assert all("title_search" in b for _, b in changed)
-    old, new = (PROMPTS / "interp-change-v1.2.txt").read_text(), (PROMPTS / "interp-change-v1.3.txt").read_text()
-    extra = [line for line in new.splitlines() if line not in old.splitlines()]
-    assert len(extra) == 1 and "detail_intent가 title_search면" in extra[0]
-    assert new.replace(extra[0] + "\n", "") == old
+    """v3.4 → v3.5: 필드 설명 두 줄과 규칙 14 하나. v1.2 → v1.3: 검색 문장 설명 한 줄과 규칙 14 하나(L-293·L-294)."""
+    for before, after, count, changed in (
+        ("interp-v3.4", "interp-v3.5", 3, 2),
+        ("interp-change-v1.2", "interp-change-v1.3", 2, 0),
+    ):
+        old = (PROMPTS / f"{before}.txt").read_text().splitlines()
+        new = (PROMPTS / f"{after}.txt").read_text().splitlines()
+        gone = [line for line in old if line not in new]
+        added = [line for line in new if line not in old]
+        assert len(added) == count and all("title_search" in line for line in added)
+        assert len(gone) == changed  # 바뀐 설명 줄(v3.4는 두 줄을 고쳤고 v1.2는 줄을 더하기만 했다)
+        assert [line for line in new if line in old] == [line for line in old if line not in gone]
+        assert any(line.startswith("14. intent가 title_search면") for line in added)
 
 
 def test_new_prompts_are_used_only_when_the_switch_is_on():

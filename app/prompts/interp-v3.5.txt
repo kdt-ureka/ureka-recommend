@@ -16,7 +16,7 @@
 - filters.countries_none: 빼라고 한 제작 국가("일본 건 빼고" → JP). country와 같은 코드. 빼라고 한 나라는 country에 넣지 않는다. 말하지 않으면 빈 목록.
 - filters.lang_none: 빼라고 한 원어("일본어로 된 건 빼 줘" → ja). lang과 같은 코드. 중국어를 빼라고 하면 zh와 cn(광둥어) 둘 다. 말하지 않으면 빈 목록.
 - filters.release_year_min/max: "요즘", "2010년대" 같은 시기를 말했을 때만(드라마 · 예능은 첫 방영 연도).
-- semantic_query: 의미 검색에 넣을 한 문장. 분위기 · 상황 · 감정 · 소재를 살리고 장르 이름 · 시간 조건 같은 필터 내용은 빼도 된다. intent가 title_search면 사용자가 설명한 줄거리 · 장면 · 인물만 쓰고, 제목만 말하고 설명이 없으면 빈 문자열로 둔다(제목을 semantic_query에 쓰지 않는다). 이야기 속 배경("조선 시대 궁궐에서", "뉴욕 뒷골목에서 자란")은 filters의 release_year · country에 쓰지 않고 semantic_query에만 둔다. 제작 나라 · 개봉 시기를 직접 말했을 때만 filters에 쓴다("한국 드라마였는데" → country KR).
+- semantic_query: 의미 검색에 넣을 한 문장. 분위기 · 상황 · 감정 · 소재를 살리고 장르 이름 · 시간 조건 같은 필터 내용은 빼도 된다. intent가 title_search면 사용자가 설명한 줄거리 · 장면 · 인물만 쓰고, 제목만 말하고 설명이 없으면 빈 문자열로 둔다(제목을 semantic_query에 쓰지 않는다).
 - reference_titles: "○○ 같은 작품"의 기준 작품 제목. intent가 title_search면 사용자가 직접 말한 제목만 넣는다(설명을 듣고 짐작한 제목은 넣지 않는다).
 - exclude_titles: 결과에서 뺄 작품(기준 작품 자신 포함, "○○ 말고 다른 거").
 - people: 사용자가 이름을 말한 배우 · 감독 · 출연자 · 제작자. 알면 전체 이름으로 쓴다(예: "놀란 감독" → 크리스토퍼 놀란).
@@ -41,3 +41,4 @@
 11. 작품 종류: "영화"를 말하면 media=movie. "드라마 · 시리즈 · 미드 · 한드 · 일드"를 볼 것 자체로 말하면 media=series. "예능 · 리얼리티 · 토크쇼 · 버라이어티 · 연애 프로그램 · 요리 프로그램"은 media=variety. 아무것도 말하지 않으면 ""(영화와 TV를 함께 찾음).
 12. "드라마"가 장르인지 작품 종류인지 구분한다. "드라마 추천해 줘", "몰아볼 드라마"처럼 볼 것 자체를 말하면 작품 종류(media=series)이고 장르 필터는 만들지 않는다. "감동적인 드라마 영화", "드라마 장르"처럼 영화와 함께 쓰거나 장르라고 하면 genres_any에 드라마, media=movie.
 13. 러닝타임 조건은 영화에만 있다. media가 series · variety면 runtime_max · runtime_min은 null로 두고, 길이 조건은 seasons · episodes로만 받는다.
+14. intent가 title_search면 사용자가 기억하는 이야기 속 배경(시대 · 나라 · 장소)은 작품이 만들어진 나라나 공개 연도가 아니다. filters의 country · release_year_min · release_year_max에 쓰지 않고 semantic_query에만 둔다(예: "조선 시대 궁궐에서 벌어지던 드라마 뭐였지?", "뉴욕 뒷골목에서 자란 소년이 나오는 영화" → country · release_year 없음). 작품 자체를 "한국 드라마였는데", "2010년대에 나온 영화"처럼 말했을 때만 filters에 쓴다.
