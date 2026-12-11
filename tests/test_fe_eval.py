@@ -196,3 +196,10 @@ def test_wrong_response_type_is_not_a_filter_pass():
     expect = {"responseType": "CONDITION_NOTICE", "filters": {}, "mustNotInResults": {}, "releasedWords": []}
     scored = fe_score.score_turn(expect, {"responseType": "RECOMMEND", "interpretation": {"filters": {}}}, {})
     assert scored["typeOk"] is False and scored["filtersOk"] is False
+
+
+def test_seconds_median_averages_two_middle_values():
+    base = {"group": "release", "typeOk": True, "filtersOk": True, "violated": False, "violations": []}
+    rows = [base | {"seconds": s, "residue": [], "error": None, "shortage": False} for s in (5.07, 5.27)]
+    summary = fe_score.summarize(rows)
+    assert summary["secondsMedian"] == pytest.approx(5.17) and summary["secondsMax"] == 5.27

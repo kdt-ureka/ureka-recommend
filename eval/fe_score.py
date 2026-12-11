@@ -14,6 +14,7 @@
 import argparse
 import json
 import re
+import statistics
 import subprocess
 import sys
 from collections import Counter, defaultdict
@@ -167,7 +168,7 @@ def summarize(scored: list[dict]) -> dict:
         "residueTurns": sum(bool(item["residue"]) for item in scored),
         "errors": sum(item["error"] is not None for item in scored),
         "shortageTurns": sum(bool(item["shortage"]) for item in scored),
-        "secondsMedian": seconds[len(seconds) // 2] if seconds else None,
+        "secondsMedian": statistics.median(seconds) if seconds else None,
         "secondsMax": seconds[-1] if seconds else None,
         "byGroup": {name: dict(counts) for name, counts in sorted(by_group.items())},
     }
