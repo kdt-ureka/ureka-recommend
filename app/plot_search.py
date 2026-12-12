@@ -157,18 +157,17 @@ class Answer:
 
 
 def parse_find(raw: object) -> list[Answer] | None:
-    """문구 결과의 모양을 확인한다. 항목 하나라도 모양이 틀리면 전체를 None(형식 오류 = 모두 실패)으로 본다."""
+    """문구 결과에서 읽을 수 있는 항목만 모은다. 응답 전체를 읽을 수 없으면 None(모두 실패)이다.
+
+    항목 하나의 모양이 틀려도(문구가 null이거나 빠짐, 작품 키가 없음) 다른 항목의 문구는 버리지 않는다. 읽지 못한
+    항목의 작품은 `picks_for`가 고정 문구로 채운다(5.2절: 일부 실패는 그 작품만 고정 문구, PR #111 리뷰).
+    """
     if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
         return None
     answers = []
     for item in raw["items"]:
-        if (
-            not isinstance(item, dict)
-            or type(item.get("content_key")) is not str
-            or type(item.get("reason")) is not str
-        ):
-            return None
-        answers.append(Answer(item["content_key"], item["reason"]))
+        if isinstance(item, dict) and type(item.get("content_key")) is str and type(item.get("reason")) is str:
+            answers.append(Answer(item["content_key"], item["reason"]))
     return answers
 
 

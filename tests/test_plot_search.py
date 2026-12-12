@@ -229,6 +229,35 @@ def test_card_text_too_long_for_one_work_is_the_same_partial_failure(world):
     assert data["recommendations"][2]["reason"] == FALLBACK_REASON and data["messageCode"] is None
 
 
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"content_key": "movie:102", "reason": None},  # 문구가 null
+        {"content_key": "movie:102"},  # 문구 칸이 없음
+        {"reason": "작품 키가 없는 문구예요."},  # 어느 작품인지 알 수 없음
+        "movie:102",  # 항목이 객체가 아님
+    ],
+)
+def test_one_malformed_item_does_not_throw_away_the_other_card_texts(world, broken):
+    """PR #111 리뷰: 한 항목의 모양이 틀려도 나머지 문구와 순서는 지키고 그 카드만 고정 문구다."""
+    reply = find_reply(*TOP3)
+    reply["items"][1] = broken
+    fake, client = world([plot_output(), reply])
+    data = valid(post(client, body(query=ASK)))
+    assert [r["contentId"] for r in data["recommendations"]] == [uid(1, 4), uid(2, 4), uid(3, 4)]
+    reasons = [r["reason"] for r in data["recommendations"]]
+    assert reasons[1] == FALLBACK_REASON and FALLBACK_REASON not in (reasons[0], reasons[2])
+    assert (data["aiGenerated"], data["messageCode"]) == (False, None)
+
+
+def test_every_item_malformed_is_m5(world):
+    reply = {"items": [{"content_key": key, "reason": None} for key in TOP3]}
+    fake, client = world([plot_output(), reply])
+    data = valid(post(client, body(query=ASK)))
+    assert {r["reason"] for r in data["recommendations"]} == {FALLBACK_REASON}
+    assert (data["aiGenerated"], data["messageCode"]) == (False, "M5")
+
+
 @pytest.mark.parametrize("reply", [{"items": "x"}, httpx.Response(500, json={})])
 def test_card_text_failing_for_every_work_is_m5(world, reply):
     fake, client = world([plot_output(), reply])
