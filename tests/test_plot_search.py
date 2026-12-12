@@ -35,7 +35,7 @@ def found(spec, relevance=3, famous=1):
 
 def plot_output(semantic=PLOT, **changes):
     """첫 요청(interp-v3.5)의 찾기 해석 출력."""
-    return model_output(intent="title_search", semantic_query=semantic, **changes)
+    return model_output(**{"intent": "title_search", "semantic_query": semantic, "find_by": "plot", **changes})
 
 
 def find_reply(*keys, reason="형사 둘이 무전기로 사건을 푸는 내용이에요."):
@@ -126,28 +126,25 @@ def test_switch_is_off_by_default_and_needs_the_two_interpretation_switches(monk
     ).plot_search_enabled
 
 
-def test_new_prompts_differ_from_the_current_ones_only_in_the_title_search_lines():
-    """v3.4 → v3.5: reference_titles 설명 한 줄을 고치고 규칙 14를 더했다. v1.2 → v1.3: 검색 문장 설명 한 줄만 더했다.
+def test_new_prompts_only_add_lines_to_the_current_ones():
+    """v3.4 → v3.5: `find_by` 칸 설명 한 줄과 규칙 14(배경) 한 줄을 더했다. v1.2 → v1.3: `find_by` 칸 설명 한 줄만.
 
-    회귀 측정(12/13)에서 semantic_query 설명 줄을 고친 것과 후속 프롬프트의 규칙 14가 줄거리와 관계없는 문항을 바꿔,
-    일반 요청이 읽는 설명 줄은 v3.4 그대로 두고 후속 프롬프트에는 규칙 14를 두지 않는다.
+    기존 줄은 하나도 고치지 않는다. 회귀 측정(12/13)에서 설명 줄을 고친 것과 후속 프롬프트의 배경 규칙이 줄거리와
+    관계없는 문항의 해석을 바꿨다(L-296).
     """
-    cases = (("interp-v3.4", "interp-v3.5", 2, 1, True), ("interp-change-v1.2", "interp-change-v1.3", 1, 0, False))
-    for before, after, count, changed, rule in cases:
+    cases = (
+        ("interp-v3.4", "interp-v3.5", ["- find_by:", "14. "]),
+        ("interp-change-v1.2", "interp-change-v1.3", ["- find_by:"]),
+    )
+    for before, after, starts in cases:
         old = (PROMPTS / f"{before}.txt").read_text().splitlines()
         new = (PROMPTS / f"{after}.txt").read_text().splitlines()
-        gone = [line for line in old if line not in new]
         added = [line for line in new if line not in old]
-        assert len(added) == count and all("title_search" in line for line in added)
-        assert len(gone) == changed
-        assert [line for line in new if line in old] == [line for line in old if line not in gone]
-        assert any(line.startswith("14. intent가 title_search면") for line in added) is rule
-    semantic = [
-        line for line in (PROMPTS / "interp-v3.5.txt").read_text().splitlines() if line.startswith("- semantic_query:")
-    ]
-    assert semantic == [
-        line for line in (PROMPTS / "interp-v3.4.txt").read_text().splitlines() if line.startswith("- semantic_query:")
-    ]
+        assert [line for line in new if line in old] == old  # 기존 줄은 순서까지 그대로
+        assert len(added) == len(starts) and all(
+            line.startswith(start) for line, start in zip(added, starts, strict=True)
+        )
+        assert all("title_search" in line for line in added)
 
 
 def test_new_prompts_are_used_only_when_the_switch_is_on():
@@ -156,7 +153,17 @@ def test_new_prompts_are_used_only_when_the_switch_is_on():
     assert interpret.prompt_parts(True)[0] == "interp-v3.4"
     assert interpret.prompt_parts(True, True)[:2] == ("interp-v3.5", interpret.PLOT_SYSTEM)
     assert interpret.prompt_parts(False, True)[0] == "interp-v3.2.1"  # 제외 칸 프롬프트가 아니면 바꾸지 않는다
-    assert interpret.prompt_parts(True, True)[2] == interpret.prompt_parts(True)[2]  # 응답 형식은 같다
+    plain_schema, plot_schema = interpret.prompt_parts(True)[2], interpret.prompt_parts(True, True)[2]
+    assert set(plot_schema["properties"]) - set(plain_schema["properties"]) == {"find_by"}  # 칸 하나만 더 있다
+    assert (
+        plot_schema["properties"]["find_by"]["enum"] == ["title", "plot", "none"]
+        and "find_by" in plot_schema["required"]
+    )
+    assert "find_by" not in plain_schema["properties"] and "find_by" not in followup.response_schema(True)["properties"]
+    assert set(followup.response_schema(True, True)["properties"]) - set(
+        followup.response_schema(True)["properties"]
+    ) == {"find_by"}
+    assert followup.response_schema(False, True) == followup.RESPONSE_SCHEMA
     assert followup.prompt_version(plain, True, True) == "interp-change-v1.3"
     assert followup.prompt_version(flagged, True, True) == "interp-change-v1.3.1"
     assert followup.prompt_version(plain, True) == "interp-change-v1.2"
@@ -285,15 +292,31 @@ def test_a_guessed_title_is_not_used_as_a_reference_work(world):
 # ------------------------------------------------------------------ 제목만 말한 요청과 스위치 꺼짐
 
 
-def test_title_only_request_keeps_the_title_search_unavailable_answer(world):
-    fake, client = world([plot_output(semantic="", reference_titles=["기생충"])])
+@pytest.mark.parametrize("semantic", ["", "기생충", "기생충 영화"])
+def test_title_request_keeps_the_title_search_unavailable_answer_whatever_the_sentence(world, semantic):
+    """모델이 제목으로 찾는 요청(find_by=title)이라고 답하면 검색 문장에 무엇을 썼든 기존 안내다."""
+    fake, client = world([plot_output(semantic=semantic, find_by="title", reference_titles=["기생충"])])
     data = valid(post(client, body(query="기생충 찾아줘")))
     assert (data["responseType"], data["messageCode"]) == ("OUT_OF_SCOPE", "TITLE_SEARCH_UNAVAILABLE")
     assert fake.db_calls == [] and fake.embed_texts == []
 
 
+@pytest.mark.parametrize("answer", ["none", "PLOT", None, "missing"])
+def test_title_search_without_a_plot_answer_is_not_searched(world, answer):
+    """칸이 없거나 plot이 아니면 찾기로 보지 않는다(엉뚱한 카드를 내지 않는 쪽)."""
+    output = plot_output()
+    if answer == "missing":
+        del output["find_by"]
+    else:
+        output["find_by"] = answer
+    fake, client = world([output])
+    data = valid(post(client, body(query=ASK)))
+    assert data["messageCode"] == "TITLE_SEARCH_UNAVAILABLE" and fake.db_calls == []
+
+
 @pytest.mark.parametrize("semantic", ["기생충", " 기생충 ", "기생충!"])
 def test_title_written_into_the_search_sentence_is_caught_by_the_safety_check(world, semantic):
+    """모델이 plot이라고 답했어도 검색 문장이 말한 제목 그대로면 제목으로 찾는 요청이다."""
     fake, client = world([plot_output(semantic=semantic, reference_titles=["기생충"])])
     data = valid(post(client, body(query="기생충 찾아줘")))
     assert data["messageCode"] == "TITLE_SEARCH_UNAVAILABLE" and fake.db_calls == []
@@ -342,7 +365,12 @@ def test_a_new_request_after_a_find_goes_back_to_recommendation(world):
 
 
 def test_describing_another_plot_starts_a_new_find_without_the_previous_conditions(world):
-    output = wire(intent="title_search", detail_intent="title_search", semantic_query="우주선에서 혼자 남은 우주비행사")
+    output = wire(
+        intent="title_search",
+        detail_intent="title_search",
+        find_by="plot",
+        semantic_query="우주선에서 혼자 남은 우주비행사",
+    )
     fake, client = world([output, find_reply(*TOP3)])
     previous = interpretation(filters={"genresAny": [10749]}, semanticQuery="설레는 로맨스")
     data = valid(
@@ -353,11 +381,28 @@ def test_describing_another_plot_starts_a_new_find_without_the_previous_conditio
     assert "genresAny" not in state["filters"]  # 이전 추천의 장르를 잇지 않는다
 
 
-def test_title_only_follow_up_does_not_borrow_the_previous_sentence(world):
-    output = wire(intent="title_search", detail_intent="title_search", semantic_query="")
+@pytest.mark.parametrize(
+    "output",
+    [
+        wire(intent="title_search", detail_intent="title_search", find_by="title", semantic_query=""),
+        # 실제 모델이 낸 모양(12/13): 제목을 검색 문장과 제외 제목 칸에 썼다
+        wire(intent="title_search", detail_intent="title_search", find_by="title", semantic_query="기생충",
+             set=[{"field": "exclude_titles", "op": "add", "value": ["기생충"]}]),
+        wire(intent="title_search", detail_intent="title_search", find_by="title", semantic_query="바닐라 지붕 수첩"),
+        wire(intent="title_search", detail_intent="title_search", semantic_query="기생충"),  # 칸이 없음
+    ],
+)  # fmt: skip
+@pytest.mark.parametrize("previous", ["find", "recommend"])
+def test_title_follow_up_is_never_searched_and_never_a_condition_notice(world, output, previous):
+    saved = (
+        plot_state()
+        if previous == "find"
+        else interpretation(filters={"genresAny": [10749]}, semanticQuery="설레는 로맨스")
+    )
     fake, client = world([output])
-    data = valid(post(client, body(query="기생충 찾아줘", previousInterpretation=plot_state())))
-    assert data["messageCode"] == "TITLE_SEARCH_UNAVAILABLE" and fake.db_calls == []
+    data = valid(post(client, body(query="기생충 찾아줘", previousInterpretation=saved)))
+    assert (data["responseType"], data["messageCode"]) == ("OUT_OF_SCOPE", "TITLE_SEARCH_UNAVAILABLE")
+    assert fake.db_calls == []
 
 
 def test_previous_find_with_the_switch_off_is_continued_as_a_normal_interpretation(world):

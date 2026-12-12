@@ -30,9 +30,10 @@ EXCLUSION_SYSTEM = (
     .read_text(encoding="utf-8")
     .replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
 )
-# 줄거리 찾기(공통 스키마 5.2절)를 켠 환경의 첫 요청 프롬프트. v3.4에 title_search의 두 칸 규칙만 바꿨다: 제목만
-# 말하면 semantic_query를 비우고, reference_titles에는 사용자가 직접 말한 제목만 넣는다(L-293). PLOT_SEARCH_ENABLED가
-# 켜졌을 때만 쓴다(그 스위치는 EXCLUSION_FILTERS_ENABLED가 켜진 환경에서만 켤 수 있다)
+# 줄거리 찾기(공통 스키마 5.2절)를 켠 환경의 첫 요청 프롬프트. v3.4에 응답 칸 `find_by`(제목으로 찾는지 줄거리로
+# 찾는지)의 설명 한 줄과 규칙 14(이야기 속 배경은 필터로 쓰지 않음)를 더했다(L-294·L-296). 다른 줄은 v3.4 그대로다:
+# 설명 줄을 고치는 방식은 줄거리와 관계없는 문항의 해석을 바꿨다(12/13 회귀). PLOT_SEARCH_ENABLED가 켜졌을 때만 쓴다
+# (그 스위치는 EXCLUSION_FILTERS_ENABLED가 켜진 환경에서만 켤 수 있다)
 PLOT_PROMPT_VERSION = "interp-v3.5"
 PLOT_SYSTEM = (
     (Path(__file__).parent / "prompts" / f"{PLOT_PROMPT_VERSION}.txt")
@@ -113,6 +114,22 @@ EXCLUSION_RESPONSE_SCHEMA = {
     "properties": {**RESPONSE_SCHEMA["properties"], "filters": EXCLUSION_FILTER_SCHEMA},
 }
 
+# 줄거리 찾기를 켠 응답 형식: 제외 칸 형식에 `find_by` 한 칸을 더한다. 빈 문자열은 enum에 넣을 수 없어(Gemini 400)
+# 해당 없음은 "none"이다. title_search가 제목으로 찾는지(title) 줄거리로 찾는지(plot)를 모델이 직접 고른다(L-296)
+FIND_BY = ("title", "plot", "none")
+FIND_BY_SCHEMA = {"type": "STRING", "enum": list(FIND_BY)}
+PLOT_RESPONSE_SCHEMA = {
+    **EXCLUSION_RESPONSE_SCHEMA,
+    "properties": {**EXCLUSION_RESPONSE_SCHEMA["properties"], "find_by": FIND_BY_SCHEMA},
+}
+PLOT_RESPONSE_SCHEMA["required"] = list(PLOT_RESPONSE_SCHEMA["properties"])
+
+
+def find_by(raw: object) -> str | None:
+    """모델 응답의 `find_by`. 칸이 없거나(스위치 꺼짐) 허용 밖 값이면 None이다(찾기로 보지 않는다)."""
+    value = raw.get("find_by") if isinstance(raw, dict) else None
+    return value if value in FIND_BY else None
+
 
 def uses_exclusion_prompt(settings: Settings, request: RagRequest) -> bool:
     """이 경로(조건 전체 다시 쓰기)에서 제외 칸이 있는 프롬프트(interp-v3.4)를 쓰는가: 스위치가 켜졌고 첫 요청일 때만.
@@ -127,10 +144,10 @@ def uses_exclusion_prompt(settings: Settings, request: RagRequest) -> bool:
 def prompt_parts(with_exclusions: bool, plot: bool = False) -> tuple[str, str, dict]:
     """(버전, 지시문, 응답 형식). 제외 칸을 쓰지 않으면 지금 해석(interp-v3.2.1) 그대로다.
 
-    `plot`은 줄거리 찾기 스위치다. 제외 칸 프롬프트를 쓰는 요청에서만 v3.5로 바꾼다(응답 형식은 v3.4와 같다).
+    `plot`은 줄거리 찾기 스위치다. 제외 칸 프롬프트를 쓰는 요청에서만 v3.5로 바꾼다(응답 형식에 `find_by` 칸이 더 있다).
     """
     if with_exclusions and plot:
-        return PLOT_PROMPT_VERSION, PLOT_SYSTEM, EXCLUSION_RESPONSE_SCHEMA
+        return PLOT_PROMPT_VERSION, PLOT_SYSTEM, PLOT_RESPONSE_SCHEMA
     if with_exclusions:
         return EXCLUSION_PROMPT_VERSION, EXCLUSION_SYSTEM, EXCLUSION_RESPONSE_SCHEMA
     return PROMPT_VERSION, SYSTEM, RESPONSE_SCHEMA
@@ -152,6 +169,7 @@ class Interpreted:
     mark_errors: list[str] | None = None  # 표시 오류로 변경을 보류한 사유
     explicit: frozenset[str] | None = None  # 이번 문장이 말한 조건의 표시 필드 이름
     outer_intent: str | None = None  # 이번 문장의 최종 intent(이전 해석을 그대로 돌려준 응답에서도 정확하다)
+    find_by: str | None = None  # 줄거리 찾기 스위치를 켠 응답의 `find_by`(title·plot·none). 칸이 없으면 None
 
 
 def screen_text(selected: dict, labels: dict[str, dict[str, str]]) -> str:
@@ -1297,4 +1315,4 @@ def _interpreted(
             # 저장된 값과 새 값을 합쳐 목록·해석 크기 상한을 넘었다. 새 값을 버리고 이어가지 않는다
             raise LimitExceeded() from None
         raise SearchError(502, "AI_UPSTREAM_ERROR") from None
-    return Interpreted(interpretation, question, ignored, metrics)
+    return Interpreted(interpretation, question, ignored, metrics, find_by=find_by(raw))

@@ -61,8 +61,9 @@ EXCLUSION_RULES = (
     .replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
 )
 EXCLUSION_NOT_APPLIED_VERSION = "interp-change-v1.2.1"  # v1.2의 규칙·예시 + v1.0.1의 문단
-# 줄거리 찾기(공통 스키마 5.2절)를 켠 환경의 규칙. v1.2에 title_search의 검색 문장 규칙 한 문장을 더했다(L-293):
-# 이전 문장을 잇지 않고 이번 설명만, 제목만 말하면 비운다. PLOT_SEARCH_ENABLED가 켜졌을 때만 쓴다(예시·문단은 같다)
+# 줄거리 찾기(공통 스키마 5.2절)를 켠 환경의 규칙. v1.2에 응답 칸 `find_by`(제목으로 찾는지 줄거리로 찾는지)의 설명
+# 한 줄만 더했다(L-296). 배경 규칙은 두지 않는다: 이 프롬프트에 넣으면 나라·언어·제목 조건의 표시가 흔들렸다
+# (12/13 회귀). PLOT_SEARCH_ENABLED가 켜졌을 때만 쓴다(예시·문단은 같다)
 PLOT_PROMPT_VERSION = "interp-change-v1.3"
 PLOT_RULES = (
     (Path(__file__).parent / "prompts" / f"{PLOT_PROMPT_VERSION}.txt")
@@ -70,6 +71,13 @@ PLOT_RULES = (
     .replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
 )
 PLOT_NOT_APPLIED_VERSION = "interp-change-v1.3.1"  # v1.3의 규칙·예시 + v1.0.1의 문단
+
+
+def response_schema(with_exclusions: bool = False, plot: bool = False) -> dict:
+    """모델 응답 형식. 줄거리 찾기 스위치는 제외 칸 형식을 쓰는 요청에서만 `find_by` 칸을 더한다."""
+    if with_exclusions:
+        return PLOT_RESPONSE_SCHEMA if plot else EXCLUSION_RESPONSE_SCHEMA
+    return RESPONSE_SCHEMA
 
 
 def prompt_version(request: RagRequest, with_exclusions: bool = False, plot: bool = False) -> str:
@@ -128,6 +136,11 @@ EXCLUSION_RESPONSE_SCHEMA = copy.deepcopy(RESPONSE_SCHEMA)
 for _part in ("set", "release"):
     _field = EXCLUSION_RESPONSE_SCHEMA["properties"][_part]["items"]["properties"]["field"]
     _field["enum"] = [*_field["enum"], *exclusions.WIRE]
+# 줄거리 찾기를 켠 응답 형식: 제외 칸 형식에 `find_by` 한 칸을 더한다(첫 요청 형식과 같은 칸)
+PLOT_RESPONSE_SCHEMA = copy.deepcopy(EXCLUSION_RESPONSE_SCHEMA)
+PLOT_RESPONSE_SCHEMA["properties"]["find_by"] = dict(base.FIND_BY_SCHEMA)
+if "required" in PLOT_RESPONSE_SCHEMA:
+    PLOT_RESPONSE_SCHEMA["required"] = [*PLOT_RESPONSE_SCHEMA["required"], "find_by"]
 
 RUNTIME_PAIRS = (("runtimeMin", "minRuntimeMinutes"), ("runtimeMax", "maxRuntimeMinutes"))
 # 응답 필터 이름(camelCase) → 표시 필드 이름(snake_case)
@@ -1149,6 +1162,7 @@ def interpreted(
         "explicit": frozenset(),  # 최종 필터가 정해진 뒤 아래에서 채운다
         "outer_intent": intent,
         "prompt_version": prompt_version(request, with_exclusions, plot),
+        "find_by": base.find_by(raw),
     }
     # 직전 변경이 적용되지 않은 요청에서, 근거가 없어 버린 해제가 있으면 남은 표시만 적용하지 않는다. 일반 후속
     # 요청은 그 해제만 버리고 나머지를 적용하지만, 여기서는 요청의 일부만 적용되면 무엇이 적용됐는지 알 수 없다.
@@ -1269,7 +1283,7 @@ async def interpret(
         settings,
         system(situations(request, labels), bool(request.previousChangeNotApplied), with_exclusions, plot),
         user_input(request, labels, with_exclusions),
-        EXCLUSION_RESPONSE_SCHEMA if with_exclusions else RESPONSE_SCHEMA,
+        response_schema(with_exclusions, plot),
         deadline,
         label=("interpret", prompt_version(request, with_exclusions, plot)),
         trace_output=True,

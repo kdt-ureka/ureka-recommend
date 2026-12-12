@@ -77,8 +77,8 @@ def _bare(text: str) -> str:
 def title_only(state: dict) -> bool:
     """검색 문장이 사용자가 말한 제목과 같은가(안전장치, L-293).
 
-    프롬프트(interp-v3.5·interp-change-v1.3)는 제목만 말하면 검색 문장을 비운다. 모델이 이를 놓치고 제목을
-    검색 문장에 그대로 쓴 경우만 여기서 막는다. 제목을 조금 바꿔 쓴 문장은 프롬프트가 맡는다.
+    제목으로 찾는지는 모델이 `find_by` 칸으로 답한다(`settle`). 모델이 plot이라고 답했는데 검색 문장이 말한 제목
+    그대로인 경우만 여기서 한 번 더 막는다.
     """
     semantic = _bare(str(state.get("semanticQuery") or ""))
     titles = state.get("filters", {}).get("referenceTitles") or []
@@ -101,23 +101,23 @@ def finalize(state: dict) -> None:
 def settle(result: Interpreted, follows_plot: bool) -> None:
     """스위치가 켜졌을 때 이번 응답의 intent와 조건을 정한다(제자리 수정).
 
-    직전이 찾기 결과이고 이번 해석이 이어가는 요청(조건 그대로·좁힘·해제·안내 뒤 변경)이면 찾기를 유지한다.
-    새 요청·새로 시작이면 일반 추천이다. 이번 해석이 title_search면 새 찾기다. 제목만 말한 찾기는 검색 문장을
-    비워 기존 OUT_OF_SCOPE로 보낸다.
+    - 이번 해석이 title_search면 새 찾기다. 모델이 `find_by`를 plot(줄거리로 찾음)이라고 답했을 때만 검색한다.
+      title(제목으로 찾음)이거나 칸이 없으면 검색 문장을 비워 기존 OUT_OF_SCOPE로 보낸다(L-296).
+    - 직전이 찾기 결과이고 이번 해석이 이어가는 요청(조건 그대로·좁힘·해제·안내 뒤 변경)이면 찾기를 유지한다.
+      새 요청·새로 시작이면 일반 추천이다.
     """
     state = result.interpretation
     intent = state["intent"]
-    if follows_plot and intent in ("recommend", "refine"):
+    if intent == "title_search":
+        if result.find_by != "plot" or title_only(state):
+            state["semanticQuery"] = ""
+    elif follows_plot and intent in ("recommend", "refine"):
         if result.detail_intent is not None:
             fresh = result.detail_intent in FRESH_DETAILS
         else:
             fresh = intent == "recommend"
         if not fresh:
             state["intent"] = "title_search"
-    if state["intent"] != "title_search":
-        return
-    if title_only(state):
-        state["semanticQuery"] = ""
     if is_plot(state):
         finalize(state)
 
