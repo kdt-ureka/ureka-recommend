@@ -127,13 +127,13 @@ def test_switch_is_off_by_default_and_needs_the_two_interpretation_switches(monk
 
 
 def test_new_prompts_only_add_lines_to_the_current_ones():
-    """v3.4 → v3.5: `find_by` 칸 설명 한 줄과 규칙 14(배경) 한 줄을 더했다. v1.2 → v1.3: `find_by` 칸 설명 한 줄만.
+    """v3.4 → v3.5, v1.2 → v1.3 모두 `find_by` 칸 설명 한 줄만 더했다(v3.5의 줄에는 배경 문장이 붙어 있다).
 
     기존 줄은 하나도 고치지 않는다. 회귀 측정(12/13)에서 설명 줄을 고친 것과 후속 프롬프트의 배경 규칙이 줄거리와
     관계없는 문항의 해석을 바꿨다(L-296).
     """
     cases = (
-        ("interp-v3.4", "interp-v3.5", ["- find_by:", "14. "]),
+        ("interp-v3.4", "interp-v3.5", ["- find_by:"]),
         ("interp-change-v1.2", "interp-change-v1.3", ["- find_by:"]),
     )
     for before, after, starts in cases:
