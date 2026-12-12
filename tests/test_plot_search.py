@@ -127,19 +127,27 @@ def test_switch_is_off_by_default_and_needs_the_two_interpretation_switches(monk
 
 
 def test_new_prompts_differ_from_the_current_ones_only_in_the_title_search_lines():
-    """v3.4 → v3.5: 필드 설명 두 줄과 규칙 14 하나. v1.2 → v1.3: 검색 문장 설명 한 줄과 규칙 14 하나(L-293·L-294)."""
-    for before, after, count, changed in (
-        ("interp-v3.4", "interp-v3.5", 3, 2),
-        ("interp-change-v1.2", "interp-change-v1.3", 2, 0),
-    ):
+    """v3.4 → v3.5: reference_titles 설명 한 줄을 고치고 규칙 14를 더했다. v1.2 → v1.3: 검색 문장 설명 한 줄만 더했다.
+
+    회귀 측정(12/13)에서 semantic_query 설명 줄을 고친 것과 후속 프롬프트의 규칙 14가 줄거리와 관계없는 문항을 바꿔,
+    일반 요청이 읽는 설명 줄은 v3.4 그대로 두고 후속 프롬프트에는 규칙 14를 두지 않는다.
+    """
+    cases = (("interp-v3.4", "interp-v3.5", 2, 1, True), ("interp-change-v1.2", "interp-change-v1.3", 1, 0, False))
+    for before, after, count, changed, rule in cases:
         old = (PROMPTS / f"{before}.txt").read_text().splitlines()
         new = (PROMPTS / f"{after}.txt").read_text().splitlines()
         gone = [line for line in old if line not in new]
         added = [line for line in new if line not in old]
         assert len(added) == count and all("title_search" in line for line in added)
-        assert len(gone) == changed  # 바뀐 설명 줄(v3.4는 두 줄을 고쳤고 v1.2는 줄을 더하기만 했다)
+        assert len(gone) == changed
         assert [line for line in new if line in old] == [line for line in old if line not in gone]
-        assert any(line.startswith("14. intent가 title_search면") for line in added)
+        assert any(line.startswith("14. intent가 title_search면") for line in added) is rule
+    semantic = [
+        line for line in (PROMPTS / "interp-v3.5.txt").read_text().splitlines() if line.startswith("- semantic_query:")
+    ]
+    assert semantic == [
+        line for line in (PROMPTS / "interp-v3.4.txt").read_text().splitlines() if line.startswith("- semantic_query:")
+    ]
 
 
 def test_new_prompts_are_used_only_when_the_switch_is_on():
