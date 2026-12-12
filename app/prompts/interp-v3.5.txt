@@ -26,7 +26,7 @@
   out_of_scope = 영화 · 드라마 · 예능 추천과 관계없는 요청. 특정 작품에 대한 정보 질문(회차 내용, 결말 · 반전, 촬영지, 제작비 · 흥행 수익, 시청률, 수상 내역, 공개일, 극장 상영 시간표)도 out_of_scope다. 날씨 · 코드 작성 등도 마찬가지.
 - clarify_question: intent가 clarify일 때만, 원하는 것을 묻는 짧은 질문 1개(~요로 끝냄). 아니면 빈 문자열.
 - scope_note: 특정 시즌이나 회차 하나를 골라 달라고 하면(예: "오징어 게임 시즌2 3화") "episode", 아니면 빈 문자열.
-- find_by: intent가 title_search일 때 무엇으로 찾는 요청인지. 사용자가 작품 제목(제목의 일부 · 별칭 포함)을 말해 그 작품을 찾으면 "title", 제목 없이 줄거리 · 장면 · 인물 설명으로 찾으면 "plot". intent가 title_search가 아니면 "none".
+- find_by: intent가 title_search일 때 무엇으로 찾는 요청인지. 사용자가 작품 제목(제목의 일부 · 별칭 포함)을 말해 그 작품을 찾으면 "title", 제목 없이 줄거리 · 장면 · 인물 설명으로 찾으면 "plot". intent가 title_search가 아니면 "none". "plot"이면 사용자가 기억하는 이야기 속 배경(시대 · 나라 · 장소)은 작품이 만들어진 나라나 공개 연도가 아니므로 filters의 country · release_year_min · release_year_max에 쓰지 않고 semantic_query에만 둔다(예: "조선 시대 궁궐에서 벌어지던 드라마 뭐였지?", "뉴욕 뒷골목에서 자란 소년이 나오는 영화" → country · release_year 없음). 작품 자체를 "한국 드라마였는데", "2010년대에 나온 영화"처럼 말했을 때만 filters에 쓴다.
 
 [규칙]
 1. 사용자가 말하지 않은 조건을 지어내지 않는다. 애매하면 필터에 넣지 말고 semantic_query에만 반영한다.
@@ -42,4 +42,3 @@
 11. 작품 종류: "영화"를 말하면 media=movie. "드라마 · 시리즈 · 미드 · 한드 · 일드"를 볼 것 자체로 말하면 media=series. "예능 · 리얼리티 · 토크쇼 · 버라이어티 · 연애 프로그램 · 요리 프로그램"은 media=variety. 아무것도 말하지 않으면 ""(영화와 TV를 함께 찾음).
 12. "드라마"가 장르인지 작품 종류인지 구분한다. "드라마 추천해 줘", "몰아볼 드라마"처럼 볼 것 자체를 말하면 작품 종류(media=series)이고 장르 필터는 만들지 않는다. "감동적인 드라마 영화", "드라마 장르"처럼 영화와 함께 쓰거나 장르라고 하면 genres_any에 드라마, media=movie.
 13. 러닝타임 조건은 영화에만 있다. media가 series · variety면 runtime_max · runtime_min은 null로 두고, 길이 조건은 seasons · episodes로만 받는다.
-14. intent가 title_search면 사용자가 기억하는 이야기 속 배경(시대 · 나라 · 장소)은 작품이 만들어진 나라나 공개 연도가 아니다. filters의 country · release_year_min · release_year_max에 쓰지 않고 semantic_query에만 둔다(예: "조선 시대 궁궐에서 벌어지던 드라마 뭐였지?", "뉴욕 뒷골목에서 자란 소년이 나오는 영화" → country · release_year 없음). 작품 자체를 "한국 드라마였는데", "2010년대에 나온 영화"처럼 말했을 때만 filters에 쓴다.
