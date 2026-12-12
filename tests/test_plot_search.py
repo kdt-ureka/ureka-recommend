@@ -404,3 +404,41 @@ def test_recommend_answer_with_a_title_search_needs_a_search_sentence():
     response["interpretation"] = interpretation(intent="title_search", semanticQuery="")
     with pytest.raises(ValidationError):
         RagResponse.model_validate(response)
+
+
+def test_limit_exceeded_after_a_find_returns_the_find_interpretation_unchanged(world):
+    saved = plot_state(filters={"people": [f"배우 {n}" for n in range(99)]})
+    saved["conditionSources"] = {"filters.people": "CURRENT_TEXT"}
+    output = wire(intent="refine", detail_intent="change", set=[put("people", "새 배우 1", "새 배우 2", op="add")])
+    fake, client = world([output])
+    data = valid(post(client, body(query="새 배우 1이랑 새 배우 2도 나왔어", previousInterpretation=saved)))
+    assert (data["responseType"], data["messageCode"]) == ("CONDITION_NOTICE", "CONDITION_LIMIT_EXCEEDED")
+    assert data["interpretation"] == saved and fake.db_calls == []
+
+
+def test_a_change_after_the_not_applied_notice_is_applied_and_continues_the_find(world):
+    output = wire(intent="refine", detail_intent="change", set=[put("country", "KR")], semantic_query=PLOT)
+    fake, client = world([output, find_reply(*TOP3)])
+    payload = body(query="한국 드라마였어", previousInterpretation=plot_state(), previousChangeNotApplied=True)
+    data = valid(post(client, payload))
+    assert data["responseType"] == "RECOMMEND" and data["interpretation"]["intent"] == "title_search"
+    assert data["interpretation"]["filters"]["countries"] == ["KR"]
+    assert data["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.3.1"
+
+
+def test_search_function_v3_also_gets_an_empty_taste():
+    from app import search_v3
+    from app.candidates import SearchSpec
+
+    spec = SearchSpec(
+        query=PLOT, filters={}, conditions={}, excluded_ids=[], preferences=None, genre_explicit=False,
+        era_explicit=False, trace="t",
+    ).model_copy(update=plot_search.search_spec_update())  # fmt: skip
+    taste = search_v3.build_preference(spec, {"genres": {}})
+    assert (taste["genre_ids"], taste["country_codes"], taste["clicks"], taste["ignored_content_ids"]) == (
+        [],
+        [],
+        [],
+        [],
+    )
+    assert taste["genre_enabled"] is False
