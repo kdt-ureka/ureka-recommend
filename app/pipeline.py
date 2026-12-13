@@ -3,7 +3,7 @@ from datetime import datetime
 from fastapi import FastAPI
 from pydantic import ValidationError
 
-from app import catalog, condition_notice, mock, retrieval
+from app import catalog, condition_notice, mock, plot_search, retrieval
 from app.config import Settings
 from app.embedding import remaining
 from app.errors import SearchError
@@ -81,7 +81,7 @@ def condition_notice_response(settings: Settings, result: Interpreted, code: str
 
 
 def non_search_response(settings: Settings, result: Interpreted) -> dict:
-    """검색 없이 끝나는 분기: 되묻기(CLARIFY), 서비스 밖·제목 찾기(OUT_OF_SCOPE)."""
+    """검색 없이 끝나는 분기: 되묻기(CLARIFY), 서비스 밖·제목 찾기(OUT_OF_SCOPE). 줄거리 찾기는 검색한다(5.2절)."""
     state = result.interpretation
     metadata = {
         "resultCount": 0,
@@ -138,18 +138,32 @@ async def run(app: FastAPI, settings: Settings, request: RagRequest, deadline: d
             await retrieval.search_and_recommend(app, settings, request, interpreted, labels, deadline), deadline
         )
     labels = await catalog.labels(app, settings, deadline)
-    result = await interpret(app, settings, request, labels, deadline)
+    # 이전 해석이 줄거리 찾기 해석이면 해석 단계에는 수정 해석으로 보인 요청을 넘긴다(안내 전달·복원·상한 규칙이
+    # 같게 적용된다, 5.2절). 스위치가 꺼져 있으면 그대로 일반 해석으로 이어 처리한다
+    follows_plot = plot_search.continuing(request)
+    view = plot_search.as_refine(request) if follows_plot else request
+    result = await interpret(app, settings, view, labels, deadline)
     if result.change_code is not None:
         # 상한 초과·대상 불명: 이번 변경을 적용하지 않고 검색 없이 안내로 끝낸다. 네 미지원 조건 안내보다 앞선다
+        if follows_plot:
+            # 해석은 요청의 이전 해석 그대로다(찾기 해석이면 intent=title_search 그대로)
+            previous = request.previousInterpretation
+            assert previous is not None
+            result.interpretation = previous.model_dump(exclude_unset=True)
         response = condition_notice_response(settings, result, result.change_code)
         return checked_change_notice(response, request, deadline)
-    if result.interpretation["intent"] in ("recommend", "refine"):
+    if settings.plot_search_enabled:
+        plot_search.settle(result, follows_plot)
+    state = result.interpretation
+    plot = settings.plot_search_enabled and plot_search.is_plot(state)
+    if state["intent"] in ("recommend", "refine") or plot:
         # 최종 조건에 미지원 조건이 남았으면 검색하지 않고 안내로 끝낸다. 스위치가 꺼져 있으면 안내를 만들지 않는다.
         # 이 검사는 검색 스위치와 상관없이 항상 검색보다 앞이다(조건을 임의로 빼고 검색하지 않는다).
         # 기준 작품·제목 제외는 이 요청에서 검색 함수에 넘길 수 있으면 미지원으로 세지 않는다(5.1절 전환).
         # 안내 코드를 고르는 곳, 내보내기 전 확인, 검색 요청이 모두 같은 판단(titles)을 쓴다.
-        titles = retrieval.title_search_supported(app, settings, result.interpretation)
-        code = condition_notice.first_code(result.interpretation, titles_supported=titles)
+        # 줄거리 찾기도 같은 판정을 거친다(5.2절). 안내의 해석은 찾기 해석(intent=title_search) 그대로다
+        titles = retrieval.title_search_supported(app, settings, state)
+        code = condition_notice.first_code(state, titles_supported=titles)
         if code is not None:
             if settings.condition_notice_enabled:
                 response = condition_notice_response(settings, result, code)
@@ -158,8 +172,11 @@ async def run(app: FastAPI, settings: Settings, request: RagRequest, deadline: d
         # 검색 스위치가 꺼져 있으면 지금처럼 503이다(docs#48 6절). 켜져 있으면 v2 검색 → 선택 → 이유.
         if not settings.search_enabled:
             raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
-        response = await retrieval.search_and_recommend(
-            app, settings, request, result, labels, deadline, send_titles=titles
-        )
+        if plot:
+            response = await retrieval.search_and_find(app, settings, view, result, deadline, send_titles=titles)
+        else:
+            response = await retrieval.search_and_recommend(
+                app, settings, view, result, labels, deadline, send_titles=titles
+            )
         return checked(response, deadline, titles_supported=titles)
     return checked(non_search_response(settings, result), deadline)

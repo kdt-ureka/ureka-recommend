@@ -73,6 +73,13 @@ class Settings(BaseSettings):
     # 받고 저장·복원하도록 배포 → 이 스위치(계약의 배포 순서 ②). 두 칸이 대화에 저장되기 시작한 뒤에는 두 칸을 받는
     # 버전 아래로 내리지 않는다. 검색 함수 v2는 이 필터를 받지 않아 검색에는 넘기지 않는다(안내 없음, 알려진 한계)
     exclusion_filters_enabled: bool = False
+    # 채팅 줄거리 찾기(공통 스키마 5.2절, L-290·L-291·L-293). 꺼 두고 병합한다. 꺼져 있으면 intent=title_search는
+    # 지금처럼 OUT_OF_SCOPE + TITLE_SEARCH_UNAVAILABLE이고, 이전 해석으로 온 찾기 해석은 일반 해석으로 이어 처리한다.
+    # 제목만 말한 요청을 가르는 규칙은 interp-v3.5·interp-change-v1.3에만 있어 EXCLUSION_FILTERS_ENABLED와
+    # FOLLOWUP_MARKS_ENABLED가 켜진 환경에서만 켤 수 있다(아니면 시작하지 않는다). 켜는 순서: chat 수신기 배포 →
+    # recommend 배포(꺼짐) → 모든 chat이 새 수신기이고 시청 목록을 watchedContentIds로 따로 보내는지 확인 → 이 스위치.
+    # 되돌릴 때는 이 스위치를 먼저 끈다.
+    plot_search_enabled: bool = False
     # 섞은 질의 벡터에서 기준 작품 쪽의 비중(검색 함수 v2 정의서 3.5절). 함수에는 기본값이 없어 항상 보낸다.
     reference_weight: float = Field(default=0.5, ge=0, le=1)
     # Gemini 호출 기록(단계·프롬프트 버전·모델·토큰·지연·시도·오류 코드)을 Langfuse에 보낸다(이슈 #61).
@@ -110,6 +117,12 @@ class Settings(BaseSettings):
             raise ValueError("SEARCH_POLICY_V3 must be 1-100 characters and not blank")
         if value != value.strip():
             raise ValueError("SEARCH_POLICY_V3 must not start or end with whitespace")
+        return self
+
+    @model_validator(mode="after")
+    def plot_search_prompts(self) -> "Settings":
+        if self.plot_search_enabled and not (self.exclusion_filters_enabled and self.followup_marks_enabled):
+            raise ValueError("PLOT_SEARCH_ENABLED needs EXCLUSION_FILTERS_ENABLED and FOLLOWUP_MARKS_ENABLED")
         return self
 
     @model_validator(mode="after")

@@ -12,7 +12,7 @@ from datetime import datetime
 
 from fastapi import FastAPI
 
-from app import conditions, exclusions, readiness
+from app import conditions, exclusions, plot_search, readiness
 from app.candidates import SearchSpec
 from app.config import Settings
 from app.errors import SearchError
@@ -256,3 +256,29 @@ async def search_and_recommend(
         spec, deadline, exclusions_now=lambda: exclusions_sendable(app, settings)
     )
     return await recommend(app, settings, request, interpreted, candidates, deadline, labels)
+
+
+async def search_and_find(
+    app: FastAPI,
+    settings: Settings,
+    request: RagRequest,
+    interpreted: Interpreted,
+    deadline: datetime,
+    *,
+    send_titles: bool = False,
+) -> dict:
+    """줄거리 찾기(공통 스키마 5.2절): 취향·OTT 없이 같은 검색 함수로 후보를 받아 관련도 1~3위에 문구를 붙인다.
+
+    사용자가 말한 조건의 필터, 확정 제외, 같은 collection 제외는 일반 추천과 같다(`build_spec`)."""
+    send_exclusions = exclusions_sendable(app, settings)
+    spec = build_spec(
+        request,
+        interpreted,
+        send_titles=send_titles,
+        reference_weight=settings.reference_weight,
+        send_exclusions=send_exclusions,
+    ).model_copy(update=plot_search.search_spec_update())
+    candidates = await SearchV2Source(app, settings).fetch(
+        spec, deadline, exclusions_now=lambda: exclusions_sendable(app, settings)
+    )
+    return await plot_search.find(app, settings, request, interpreted, candidates, deadline)
