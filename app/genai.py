@@ -14,7 +14,7 @@ from datetime import datetime
 import httpx
 from fastapi import FastAPI
 
-from app import observability
+from app import llm_metrics, observability
 from app.config import Settings
 from app.embedding import RETRYABLE_STATUS, remaining, retry_delay
 from app.errors import SearchError
@@ -54,19 +54,25 @@ async def generate_json(
     last = SearchError(503, "AI_UNAVAILABLE")
     sleep = getattr(app.state, "genai_sleep", asyncio.sleep)
     stage, prompt_version = label or ("generate_json", None)
-    with observability.model_call(app, stage, settings.generation_model, prompt_version) as record:
-        try:
-            result = await _attempts(app, settings, body, deadline, metrics, started, last, sleep)
-        except SearchError as exc:
-            # 실패해도 시도 횟수를 알 수 있게 실행 기록을 오류에 붙인다
-            exc.metrics = metrics
+    ok = False
+    try:
+        with observability.model_call(app, stage, settings.generation_model, prompt_version) as record:
+            try:
+                result = await _attempts(app, settings, body, deadline, metrics, started, last, sleep)
+            except SearchError as exc:
+                # 실패해도 시도 횟수를 알 수 있게 실행 기록을 오류에 붙인다
+                exc.metrics = metrics
+                record.metrics(metrics)
+                record.failed(exc.status, exc.code)
+                raise
             record.metrics(metrics)
-            record.failed(exc.status, exc.code)
-            raise
-        record.metrics(metrics)
-        if trace_output:
-            record.answer(result[0])
-        return result
+            if trace_output:
+                record.answer(result[0])
+            ok = True
+            return result
+    finally:
+        # 지표(이슈 #116). 요청 마감으로 호출이 중간에 끊겨도(취소) 보낸 시도는 실패로 센다
+        llm_metrics.record(app, stage, ok, metrics)
 
 
 async def _attempts(app, settings, body, deadline, metrics, started, last, sleep) -> tuple[dict, dict]:

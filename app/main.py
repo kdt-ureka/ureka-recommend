@@ -10,11 +10,11 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.exceptions import HTTPException
 from starlette.responses import Response
 
-from app import mock, observability, readiness
+from app import llm_metrics, mock, observability, readiness
 from app.config import Settings, get_settings
 from app.errors import MESSAGES, SearchError
 from app.pipeline import run
@@ -31,6 +31,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     ):  # 같은 앱 객체를 다시 시작해도 이전 성공·매핑 스냅샷을 이어받지 않는다
         if hasattr(application.state, name):
             delattr(application.state, name)
+    application.state.llm_metrics = llm_metrics.LlmMetrics()  # 프로세스가 시작할 때 0부터 센다(이슈 #116)
     task = None
     if not settings.mock_mode and settings.search_enabled:
         task = asyncio.create_task(readiness.monitor(application, settings))
@@ -95,6 +96,14 @@ def internal(settings: SettingsDep, x_internal_token: Annotated[str | None, Head
         raise SearchError(401, "AUTH_UNAUTHORIZED")
 
 
+def metrics_auth(settings: SettingsDep, authorization: Annotated[str | None, Header()] = None) -> None:
+    """지표 전용 토큰(`RECOMMEND_METRICS_TOKEN`, Bearer). 추천 요청의 내부 토큰과 따로 둔다. 미설정이면 항상 401이다."""
+    expected = settings.recommend_metrics_token.get_secret_value()
+    given = (authorization or "").encode()
+    if not expected or not secrets.compare_digest(f"Bearer {expected}".encode(), given):
+        raise SearchError(401, "AUTH_UNAUTHORIZED")
+
+
 @app.get("/healthz")
 async def healthz() -> dict:
     return {"status": "ok"}
@@ -110,6 +119,14 @@ async def readyz(request: Request, settings: SettingsDep) -> JSONResponse:
     return JSONResponse(
         {"status": "ok" if ready else "not_ready", "mode": "mock" if settings.mock_mode else "real"},
         status_code=200 if ready else 503,
+    )
+
+
+@app.get("/internal/v1/metrics", dependencies=[Depends(metrics_auth)], include_in_schema=False)
+async def metrics(request: Request) -> PlainTextResponse:
+    """AI 호출 수·시도 횟수·토큰 수(Prometheus 글 형식, 이슈 #116). 파드마다 따로 세고 재시작하면 0부터다."""
+    return PlainTextResponse(
+        llm_metrics.of(request.app).render(), media_type="text/plain; version=0.0.4; charset=utf-8"
     )
 
 

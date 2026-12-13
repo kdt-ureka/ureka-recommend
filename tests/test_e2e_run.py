@@ -245,7 +245,8 @@ def test_every_setting_is_either_fixed_here_or_a_secret():
         "langfuse_environment",
         "mock_content_ids",
         "legacy_internal_token",
-    }  # 꺼 둔 기능과 모의 모드의 값
+        "recommend_metrics_token",
+    }  # 꺼 둔 기능과 모의 모드의 값, 지표 주소(HTTP 진입점)에서만 쓰는 토큰(이슈 #116)
     assert set(e2e.Settings.model_fields) - known == not_used
 
 
