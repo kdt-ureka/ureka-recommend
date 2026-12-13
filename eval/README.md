@@ -770,3 +770,60 @@ python -m eval.fe_score --data <폴더> --run fe-1 --score s1        # 무료
 - 채점: 응답 종류와 해석의 최종 조건(정답 대조), 추천 작품의 조건 위반(제외 장르·나라·원어·제목, 매체, 포함 조건,
   영화 시간), 풀린 조건의 말이 검색 문장에 남았는지, 편수·부족·오류·시간. 관련성(LLM 판정)은 이 도구에 없다
 - 화면에는 수와 대화 번호만 찍는다. 문장·작품은 결과 파일에만 남는다
+
+## ragas 지표 (`ragas_eval.py`, 이슈 #112)
+
+검색 평가가 남긴 결과를 [ragas](https://docs.ragas.io)의 ID 기반 지표로 한 번 더 계산합니다. 검색도 모델도 부르지 않으므로
+비용이 없습니다. 읽는 것은 검색 실행의 결과 파일과 정답표뿐입니다.
+
+- **정답표만 쓴 검산입니다.** 판단에 쓰는 지표는 판정을 채운 P@10(검색 평가)이고, 이 도구는 그것을 대신하지 않습니다.
+- ragas는 평가 전용 의존성입니다. 서버 이미지와 CI에는 없습니다.
+
+### 지표
+
+| ragas 지표 | 뜻 | 옆에 적는 검색 평가의 값 |
+|---|---|---|
+| `IDBasedContextPrecision` (상위 10편) | 돌려받은 상위 10편 중 정답표 작품의 비율. 분모는 **돌려받은 편수** | P@10(정답표만). 분모는 항상 10 |
+| `IDBasedContextRecall` (상위 20편) | 정답표 작품 중 상위 20편 안에 든 비율 | Recall@20 |
+
+재현율은 정의가 같아 두 값이 같아야 합니다. 정밀도는 결과가 10편보다 적은 문항에서만 다릅니다(예: 4편을 돌려받아 2편이
+정답이면 ragas는 0.5, 검색 평가는 0.2). 이 차이는 `분모 차이` 열에 적고 어긋남으로 세지 않습니다. 결과가 없는 문항은
+ragas에 넣지 않고 값을 비워 둡니다(분모가 0).
+
+### 준비물
+
+1. 검색 평가를 돌린 데이터 폴더. `questions.csv`와 `out/<검색 실행 이름>/`의 세 파일(`results.jsonl`, `per_question.csv`,
+   `summary.json`)을 읽습니다. 문항 파일이 검색 때와 다르면(해시 불일치) 멈춥니다.
+2. ragas 설치. langchain·openai 등이 함께 설치되므로 평소 쓰는 가상 환경(`.venv`)과 나누고, 저장소 밖에 만듭니다
+   (저장소 안에 다른 이름으로 두면 린트가 그 폴더까지 읽습니다).
+
+```sh
+python3.12 -m venv ~/.venvs/ureka-ragas
+~/.venvs/ureka-ragas/bin/python -m pip install --require-hashes -r requirements-dev.txt -r requirements-ragas.txt
+~/.venvs/ureka-ragas/bin/python -m eval.ragas_eval --data ...   # 저장소 폴더에서 실행
+```
+
+두 지표는 ragas 0.4에서 "1.0에서 없어질 예정"으로 표시돼 있어(새 묶음에 대응 지표 없음) 의존성을 0.4대로 묶어 두었습니다.
+
+ragas는 사용 통계를 기본으로 외부에 보냅니다. 이 도구는 ragas를 불러오기 전에 `RAGAS_DO_NOT_TRACK=true`를 넣어 끕니다.
+
+### 실행
+
+```sh
+python -m eval.ragas_eval --data ~/ureka_data/eval_v4 --search-run <검색 실행 이름> --run <실행 이름>
+```
+
+`<data>/out/<실행 이름>/`에 두 파일이 남습니다. 화면에는 건수와 결과 위치만 찍습니다.
+
+| 파일 | 내용 |
+|---|---|
+| `summary.json` | 전체·유형별 평균, ragas 버전, 입력 파일과 스크립트의 해시, 결과 없는 문항(`noResult`), 분모가 다른 문항(`denominatorDiffers`), 어긋난 문항과 사유(`mismatch`) |
+| `per_question.csv` | 문항별 ragas 값과 검색 평가의 값, `분모 차이`, `차이` |
+
+어긋난 문항이 있으면 종료 코드가 1입니다. 어긋남은 세 가지입니다: ragas 값이 같은 정의로 계산한 값과 다름, ragas 값이
+0~1의 숫자가 아님, 검색 실행이 적어 둔 값이 지금 다시 계산한 값과 다름.
+
+### 시험
+
+`tests/test_ragas_eval.py`. 입력 변환·비교·경로 거부는 ragas 없이 돕니다. ragas를 실제로 부르는 시험 두 개는 ragas가
+설치된 환경에서만 돌고 CI에서는 건너뜁니다.

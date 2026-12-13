@@ -19,6 +19,11 @@ dev = [
   "ruff>=0.8,<1",
   "langfuse>=5.2,<6",  # 로컬·평가 전용(이슈 #61). 서버 이미지에는 넣지 않는다
 ]
+# ragas 지표 계산(eval/ragas_eval.py, 이슈 #112)에만 쓴다. langchain·openai 등이 함께 설치되므로 dev와 나눠 둔다.
+# 서버 이미지와 CI는 설치하지 않는다(고정 파일 requirements-ragas.txt)
+ragas = [
+  "ragas>=0.4.4,<0.5",
+]
 
 [build-system]
 requires = ["setuptools>=75"]
