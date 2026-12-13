@@ -108,9 +108,11 @@ async def _embed_attempts(
                     raise SearchError(502, "AI_UPSTREAM_ERROR")
                 else:
                     payload = response.json()
-                    vector = validate_vector(payload["embedding"]["values"])
-                    sent["inputTokens"] = input_tokens(payload)
-                    return vector, attempt
+                    # 벡터 검사보다 먼저 더한다. 응답은 왔지만 쓸 수 없어 버리는 경우에도 그 토큰은 쓴 것이다(이슈 #116)
+                    tokens = input_tokens(payload)
+                    if tokens is not None:
+                        sent["inputTokens"] = (sent.get("inputTokens") or 0) + tokens
+                    return validate_vector(payload["embedding"]["values"]), attempt
             except (httpx.TimeoutException, TimeoutError):
                 last = SearchError(504, "AI_TIMEOUT")
             except httpx.TransportError:

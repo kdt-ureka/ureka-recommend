@@ -149,6 +149,40 @@ def test_embedding_counts_attempts_and_adds_tokens_only_when_the_reply_has_them(
     assert row(application, "embed", "failure") == {"calls": 1, "attempts": 3, "input": 0, "output": 0}
 
 
+def test_embedding_reply_that_fails_the_vector_check_still_adds_its_tokens():
+    """응답은 왔지만 벡터가 쓸 수 없는 경우(PR #117 리뷰). 토큰은 검사보다 먼저 더한다."""
+    application = bare_app()
+    short = {"embedding": {"values": [1.0, 0.0]}, "usageMetadata": {"promptTokenCount": 12}}
+    with pytest.raises(SearchError) as error:
+        call_embed(application, lambda request: httpx.Response(200, json=short))
+    assert error.value.status == 502
+    assert row(application, "embed", "failure") == {"calls": 1, "attempts": 1, "input": 12, "output": 0}
+    assert row(application, "embed", "success") == {"calls": 0, "attempts": 0, "input": 0, "output": 0}
+    # 내보내는 지표 줄에도 실패 쪽 토큰으로 나온다
+    text = llm_metrics.of(application).render()
+    assert 'ohp_llm_tokens_total{stage="embed",outcome="failure",type="input"} 12\n' in text
+    assert 'ohp_llm_tokens_total{stage="embed",outcome="success",type="input"} 0\n' in text
+    assert 'ohp_llm_calls_total{stage="embed",outcome="failure"} 1\n' in text
+
+
+def test_embedding_adds_the_tokens_of_every_reply_it_received():
+    """형식이 틀린 응답 뒤 다시 보내 성공하면 두 응답의 토큰을 모두 더한다. 200이 아닌 응답은 읽지 않는다."""
+    application = bare_app()
+    broken = {"usageMetadata": {"promptTokenCount": 5}}  # embedding 칸이 없어 다시 보낸다
+    good = {"embedding": {"values": VECTOR}, "usageMetadata": {"promptTokenCount": 12}}
+    replies = [
+        httpx.Response(200, json=broken),
+        httpx.Response(503, json={"usageMetadata": {"promptTokenCount": 99}}),
+        httpx.Response(200, json=good),
+    ]
+    call_embed(application, lambda request: replies.pop(0))
+    assert row(application, "embed", "success") == {"calls": 1, "attempts": 3, "input": 17, "output": 0}
+    # 끝까지 쓸 수 있는 응답을 받지 못하면 실패이고, 받은 응답들의 토큰은 실패 쪽에 더한다
+    with pytest.raises(SearchError):
+        call_embed(application, lambda request: httpx.Response(200, json=broken))
+    assert row(application, "embed", "failure") == {"calls": 1, "attempts": 3, "input": 15, "output": 0}
+
+
 @pytest.mark.parametrize("value", [None, True, 1.5, -1, "7", 10**12])
 def test_values_that_cannot_be_added_count_as_zero(value):
     metrics = llm_metrics.LlmMetrics()
