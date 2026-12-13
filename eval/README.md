@@ -827,3 +827,64 @@ python -m eval.ragas_eval --data ~/ureka_data/eval_v4 --search-run <검색 실�
 
 `tests/test_ragas_eval.py`. 입력 변환·비교·경로 거부는 ragas 없이 돕니다. ragas를 실제로 부르는 시험 두 개는 ragas가
 설치된 환경에서만 돌고 CI에서는 건너뜁니다.
+
+## 추천 이유의 ragas Faithfulness (`ragas_faith.py`, 이슈 #112)
+
+끝까지 실행한 결과의 추천 이유를 ragas Faithfulness로 채점하고, 우리 추천 이유 판정(`reason_judge.py`의 `supported`)과
+추천별로 맞춰 봅니다. **LLM 호출은 유료입니다.** 승인한 횟수 안에서만 보냅니다.
+
+- **대조 자료입니다.** 판단에 쓰는 충실도는 우리 판정이고, 이 값은 표준 지표와 어디서 다른지를 보는 용도입니다.
+- ragas는 추천 이유 하나에 두 번 묻습니다: 이유를 주장으로 나누고, 주장마다 작품 정보에 근거가 있는지 판정합니다.
+  점수는 근거가 있는 주장의 비율(0~1)입니다. 우리 판정의 "모든 사실 주장이 뒷받침됨"에 맞추어 **점수 1.0을 근거
+  있음**으로 보고 일치를 셉니다. 이유가 짧아 주장이 1~2개라 점수는 0·0.5·1에 몰리므로, 평균보다 1.0의 비율과 일치율로
+  읽습니다.
+- 대상과 작품 정보는 추천 이유 판정과 같습니다(추천 문항에서 AI가 쓴 추천 이유, 같은 작품 카드). 그래서 추천을 같은
+  `id`로 찾습니다.
+- 채점 모델은 Gemini입니다. Google의 OpenAI 호환 주소(`generativelanguage.googleapis.com/v1beta/openai/`)에 `openai`
+  클라이언트로 붙고, 주소는 코드에 고정돼 있습니다. 다른 주소로 가는 요청은 보내지 않습니다.
+- ragas가 몇 번 부를지는 이 도구가 정하지 못합니다. 그래서 **실제로 나가는 HTTP 요청을 세어** 승인한 횟수에 닿으면
+  보내지 않고 멈춥니다. 클라이언트의 자동 재시도는 끕니다.
+
+### 준비물
+
+실행 도구·채점 도구의 준비물, ragas 설치(위 "ragas 지표"의 준비물), 환경 변수 `GEMINI_API_KEY`. 우리 판정 기록
+(`reason_judgments_v2.csv`)이 있으면 맞춰 보고, 없으면 ragas 점수만 남깁니다.
+
+| 파일 | 내용 |
+|---|---|
+| `ragas_faithfulness.csv` | 채점 기록(`id`, 점수, 주장 수, 근거 있는 주장 수). 없으면 첫 본 실행이 만듭니다. 추가만 합니다 |
+| `ragas_faithfulness.meta.json` | 채점 기록의 기준(모델, ragas 버전, 주소, 문항 파일의 해시). 하나라도 다르면 이어 쓰지 않습니다 |
+
+### 실행
+
+```bash
+# 1. 모의 실행: 아무것도 보내지 않고 건수를 셉니다
+python -m eval.ragas_faith --data ~/ureka_data/eval_v4 --run faith-dry --e2e-run e2e-1 --docker <DB 컨테이너> --dry-run
+
+# 2. 한 건 확인: 앞의 1건만 채점해 연결과 요청 수를 봅니다
+python -m eval.ragas_faith --data ~/ureka_data/eval_v4 --run faith-one --e2e-run e2e-1 --docker <DB 컨테이너> --limit 1 --approve calls6
+
+# 3. 본 실행: 승인받은 전송 횟수를 넣습니다
+python -m eval.ragas_faith --data ~/ureka_data/eval_v4 --run faith-1 --e2e-run e2e-1 --docker <DB 컨테이너> --approve calls420
+```
+
+- `--approve calls<N>`의 N은 실제로 나가는 요청 수의 상한입니다. 추천 이유 하나에 2회라, N이 `채점할 이유 × 2`보다
+  적으면 시작하지 않습니다. 닿으면 그 자리에서 멈추고 그때까지의 채점은 남습니다.
+- 점수와 주장별 판정이 서로 맞지 않거나 오류가 난 추천은 기록하지 않고 `남은 이유`로 셉니다. 다음 실행이 다시 묻습니다.
+  연달아 3번 실패하거나 모델이 요청을 거절하면(키·모델 이름 등) 멈춥니다.
+- 이유가 글자까지 같으면 다시 묻지 않습니다(같은 `id`).
+
+### 결과
+
+`<data>/out/<실행 이름>/`에 남습니다. 화면에는 건수만 찍습니다.
+
+| 파일 | 내용 |
+|---|---|
+| `summary.json` | 건수, 전송 횟수, 기준, `comparison`(ragas 평균·1.0의 비율, 같은 추천의 우리 충실도, 일치율, 2×2 표, 주장 없음·우리 판정 없음의 수) |
+| `comparison.csv` | 추천별 ragas 점수, 주장 수, 우리 판정, 일치 여부 |
+| `calls.jsonl` | 추천별 요청 수와 ragas가 나눈 주장·주장별 판정·사유(어디서 다른지 볼 때 씁니다) |
+
+### 시험
+
+`tests/test_ragas_faith.py`. 대상·기록·상한·비교는 가짜 채점기로, ragas를 거치는 길은 가짜 HTTP 응답으로 봅니다(ragas가
+설치된 환경에서만). 실제 호출은 없습니다.
