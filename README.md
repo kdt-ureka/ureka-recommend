@@ -140,6 +140,7 @@ chat의 모의 content는 유지하고 추천 요청만 **실제 recommend 컨�
 | REFERENCE_WEIGHT | 기본 0.5. 섞은 질의 벡터에서 기준 작품 쪽의 비중(0~1). 검색 함수에 기본값이 없어 기준 제목과 항상 함께 보냅니다 |
 | MOCK_CONTENT_IDS | mock 추천 작품 ID 목록(JSON, 소문자 UUID). 기본 지어낸 값 3개 |
 | INTERNAL_SERVICE_TOKEN | 내부 요청 토큰. 미설정/불일치이면 검색 요청401 |
+| RECOMMEND_METRICS_TOKEN | 지표 주소(`GET /internal/v1/metrics`) 전용 토큰(이슈 #116). 수집기가 `Authorization: Bearer`로 보냅니다. 미설정/불일치이면 401. 아래 "AI 호출·토큰 지표" 절 |
 | GEMINI_API_KEY | Gemini 키(임베딩·해석 공용), SecretStr 처리 |
 | GENERATION_MODEL | 해석·생성 모델, 기본 gemini-3.1-flash-lite |
 | CONTENT_BASE_URL | 화면 선택지 이름을 받을 content 주소(API-CONTENT-001). 실제 모드 필수 |
@@ -178,6 +179,26 @@ chat의 모의 content는 유지하고 추천 요청만 **실제 recommend 컨�
 - readiness가 외부 키의 실제 유료 호출·검색 품질 검증을 대신하지는 않습니다.
 
 임베딩 REST 형식·1024차원 정규화는 [Gemini 공식 문서](https://ai.google.dev/gemini-api/docs/embeddings)를 따릅니다. 실제 키와 검색 데이터가 없어 라이브 임베딩·실제 RAG 품질은 아직 검증하지 않았습니다.
+
+## AI 호출·토큰 지표 (이슈 #116)
+
+recommend가 직접 부른 AI 호출을 세어 `GET /internal/v1/metrics`로 내보냅니다(Prometheus 글 형식). 추천 요청·응답은 바뀌지 않습니다.
+
+| 지표 | 뜻 |
+|---|---|
+| `ohp_llm_calls_total{stage,outcome}` | AI 호출 수. 재시도는 한 번으로 셉니다 |
+| `ohp_llm_attempts_total{stage,outcome}` | 실제로 보낸 횟수(재시도 포함) |
+| `ohp_llm_tokens_total{stage,outcome,type}` | 토큰 수. `type`은 `input`·`output` |
+
+- `stage`: `interpret`(문장 해석), `generate`(추천 이유, 줄거리 찾기 문구 포함), `backfill`(부족분 보충), `embed`(검색용 임베딩). 그 밖의 이름은 `other`로 묶습니다. `outcome`: `success`·`failure`.
+- 인증: `RECOMMEND_METRICS_TOKEN`을 `Authorization: Bearer <토큰>`으로 보냅니다. 추천 요청의 내부 토큰(`X-Internal-Token`)과 다른 값이며, 그 토큰으로는 들어올 수 없습니다. 설정하지 않으면 항상 401입니다.
+- 값은 프로세스 메모리에 둡니다. **파드마다 따로 세고 재시작하면 0부터** 다시 셉니다. 수집하는 쪽에서 파드별 값을 `sum`으로 더합니다(chat은 모든 파드가 같은 DB 합계를 내보내 `max`로 묶습니다). chat의 옛 기록에도 `interpret` 단계가 있으므로 서비스 구분(job)으로 나눠 봅니다.
+- 실제로 보낸 호출만 셉니다. 키가 없거나 마감이 이미 지나 한 번도 보내지 못한 호출은 세지 않습니다. 요청 마감으로 중간에 끊긴 호출은 실패로 셉니다.
+- 토큰은 제공자가 응답에 알려 준 값만 더합니다. 시간 초과처럼 응답이 없는 시도는 더하지 않고 추정하지 않습니다. 응답은 왔지만 형식이 틀려 버린 호출은 실패로 세고 그 토큰은 더합니다(임베딩은 벡터 검사에서 버린 응답도 포함). 임베딩은 응답에 토큰 수가 있을 때만 더합니다. 그래서 청구 금액과 정확히 같지 않습니다.
+- 200이 아닌 응답(429·5xx 등, 재시도 대상)의 본문은 읽지 않습니다. 그 시도는 횟수(`attempts`)에만 들어가고 토큰은 더하지 않습니다.
+- 컨테이너는 uvicorn 워커 1개로 띄웁니다(`Dockerfile` 그대로). 워커를 여러 개로 늘리면 워커마다 따로 세어, 수집할 때마다 다른 워커의 값이 나옵니다. 늘려야 하면 집계 방식을 먼저 바꿉니다.
+- 라벨에 사용자 문장, 요청 ID, 모델 이름, 프롬프트 버전은 넣지 않습니다.
+- 모의 모드는 AI를 부르지 않으므로 모든 값이 0입니다.
 
 ## Langfuse 추적과 프롬프트 등록 (이슈 #61, 기본 꺼짐)
 

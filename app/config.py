@@ -13,6 +13,9 @@ class Settings(BaseSettings):
     )
     mock_mode: bool = True
     internal_service_token: SecretStr = Field(default=SecretStr(""), validation_alias="INTERNAL_SERVICE_TOKEN")
+    # 지표 주소(`GET /internal/v1/metrics`) 전용 토큰(이슈 #116). 수집기가 `Authorization: Bearer`로 보낸다.
+    # 추천 요청의 내부 토큰과 따로 둔다. 비어 있으면 지표 주소는 항상 401이다
+    recommend_metrics_token: SecretStr = SecretStr("")
     gemini_api_key: SecretStr = SecretStr("")
     pg_dsn: SecretStr = SecretStr("")
     mapping_file: str = ""

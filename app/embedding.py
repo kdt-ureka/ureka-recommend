@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 import httpx
 from fastapi import FastAPI
 
-from app import observability
+from app import llm_metrics, observability
 from app.config import Settings
 from app.errors import SearchError
 
@@ -46,21 +46,34 @@ def validate_vector(values: object) -> list[float]:
     return [x / norm for x in values]
 
 
+def input_tokens(payload: object) -> int | None:
+    """임베딩 응답이 알려 준 입력 토큰 수. 응답에 없으면 None이다(추정하지 않는다). 지표에만 쓴다(이슈 #116)."""
+    usage = payload.get("usageMetadata") if isinstance(payload, dict) else None
+    value = usage.get("promptTokenCount") if isinstance(usage, dict) else None
+    return value if type(value) is int and value >= 0 else None
+
+
 async def embed(
     app: FastAPI, settings: Settings, query: str, deadline: datetime, trace: str
 ) -> tuple[list[float], int]:
     if settings.embedding_model != "gemini-embedding-001" or not settings.gemini_api_key.get_secret_value():
         raise SearchError(503, "AI_UNAVAILABLE")
     sent = {"count": 0}  # 실제로 보낸 횟수. 기한이 지나 보내지 못한 경우(0)와 보냈지만 실패한 경우를 구별한다
-    with observability.model_call(app, "embed", settings.embedding_model) as record:
-        try:
-            vector, attempts = await _embed_attempts(app, settings, query, deadline, sent)
-        except SearchError as exc:
-            record.attempts(sent["count"])
-            record.failed(exc.status, exc.code)
-            raise
-        record.attempts(attempts)
-        return vector, attempts
+    ok = False
+    try:
+        with observability.model_call(app, "embed", settings.embedding_model) as record:
+            try:
+                vector, attempts = await _embed_attempts(app, settings, query, deadline, sent)
+            except SearchError as exc:
+                record.attempts(sent["count"])
+                record.failed(exc.status, exc.code)
+                raise
+            record.attempts(attempts)
+            ok = True
+            return vector, attempts
+    finally:
+        # 지표(이슈 #116). 요청 마감으로 호출이 중간에 끊겨도(취소) 보낸 시도는 실패로 센다
+        llm_metrics.record(app, "embed", ok, {"attempts": sent["count"], "inputTokens": sent.get("inputTokens")})
 
 
 async def _embed_attempts(
@@ -94,7 +107,12 @@ async def _embed_attempts(
                 elif response.status_code != 200:
                     raise SearchError(502, "AI_UPSTREAM_ERROR")
                 else:
-                    return validate_vector(response.json()["embedding"]["values"]), attempt
+                    payload = response.json()
+                    # 벡터 검사보다 먼저 더한다. 응답은 왔지만 쓸 수 없어 버리는 경우에도 그 토큰은 쓴 것이다(이슈 #116)
+                    tokens = input_tokens(payload)
+                    if tokens is not None:
+                        sent["inputTokens"] = (sent.get("inputTokens") or 0) + tokens
+                    return validate_vector(payload["embedding"]["values"]), attempt
             except (httpx.TimeoutException, TimeoutError):
                 last = SearchError(504, "AI_TIMEOUT")
             except httpx.TransportError:
