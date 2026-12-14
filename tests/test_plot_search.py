@@ -173,14 +173,10 @@ def test_new_prompts_are_used_only_when_the_switch_is_on():
     assert "find_by" not in plain_schema["properties"] and "find_by" not in followup.response_schema(True)["properties"]
     assert set(followup.response_schema(True, True)["properties"]) - set(
         followup.response_schema(True)["properties"]
-    ) == {"find_by", "after_find"}
-    after = followup.response_schema(True, True)
-    assert after["properties"]["after_find"]["enum"] == ["find", "recommend", "none"]
-    assert "after_find" in after["required"]
-    assert "after_find" not in plot_schema["properties"]  # 첫 요청 형식에는 없다(후속 해석에만 묻는다)
+    ) == {"find_by"}
     assert followup.response_schema(False, True) == followup.RESPONSE_SCHEMA
-    assert followup.prompt_version(plain, True, True) == "interp-change-v1.4"
-    assert followup.prompt_version(flagged, True, True) == "interp-change-v1.4.1"
+    assert followup.prompt_version(plain, True, True) == "interp-change-v1.3"
+    assert followup.prompt_version(flagged, True, True) == "interp-change-v1.3.1"
     assert followup.prompt_version(plain, True) == "interp-change-v1.2"
     assert followup.system(with_exclusions=True, plot=True).startswith(followup.PLOT_RULES)
     assert followup.system(with_exclusions=True, plot=True).removeprefix(followup.PLOT_RULES) == followup.system(
@@ -382,10 +378,45 @@ def test_a_new_request_after_a_find_goes_back_to_recommendation(world):
 RECOMMEND3 = (pick("movie:101"), pick("movie:102"), pick("movie:121", "famous"))
 
 
+def test_the_after_find_prompt_and_answer_field_are_used_only_right_after_a_find():
+    """직전이 찾기 결과인 요청만 v1.4와 `after_find` 칸을 쓴다. 다른 후속 요청은 v1.3 그대로다(L-307).
+
+    모든 후속 요청에 칸과 설명을 더한 판은 찾기와 관계없는 문항의 표시를 바꿨다(12/14 회귀 740행에서 6문항).
+    """
+    plain = RagRequest.model_validate(body(previousInterpretation=interpretation()))
+    flagged = RagRequest.model_validate(body(previousInterpretation=interpretation(), previousChangeNotApplied=True))
+    usual, after = followup.response_schema(True, True), followup.response_schema(True, True, True)
+    assert usual == followup.PLOT_RESPONSE_SCHEMA and "after_find" not in usual["properties"]
+    assert set(after["properties"]) - set(usual["properties"]) == {"after_find"}
+    assert after["properties"]["after_find"]["enum"] == ["find", "recommend", "none"]
+    assert after["required"] == [*usual["required"], "after_find"]
+    assert followup.prompt_version(plain, True, True, True) == "interp-change-v1.4"
+    assert followup.prompt_version(flagged, True, True, True) == "interp-change-v1.4.1"
+    assert followup.system(with_exclusions=True, plot=True, after_find=True).startswith(followup.AFTER_FIND_RULES)
+    assert followup.system(with_exclusions=True, plot=True).startswith(followup.PLOT_RULES)
+    # 스위치가 꺼져 있거나 제외 칸 형식이 아니면 직전이 찾기여도 지금 것 그대로다
+    assert followup.response_schema(True, False, True) == followup.EXCLUSION_RESPONSE_SCHEMA
+    assert followup.response_schema(False, True, True) == followup.RESPONSE_SCHEMA
+    assert followup.prompt_version(plain, True, False, True) == "interp-change-v1.2"
+    assert "after_find" not in interpret.prompt_parts(True, True)[2]["properties"]  # 첫 요청 형식에는 없다
+
+
+def test_a_follow_up_that_is_not_after_a_find_is_sent_exactly_as_before(world):
+    fake, client = world([wire(find_by="none"), gen(*RECOMMEND3)], db_result=lambda spec: make_result(spec, 2, 1, 0.0))
+    data = valid(post(client, body(query="다른 거", previousInterpretation=interpretation())))
+    call = fake.gemini_calls[0]
+    assert data["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.3"
+    assert call["generationConfig"]["responseSchema"] == followup.PLOT_RESPONSE_SCHEMA
+    assert system_of(fake).startswith(followup.PLOT_RULES) and "after_find" not in system_of(fake)
+    assert "<이전 요청>" not in user_of(fake)
+
+
 def test_the_model_is_told_the_previous_request_was_a_find_only_after_a_find(world):
     fake, client = world([wire(semantic_query=PLOT, find_by="none", after_find="find"), find_reply(*TOP3)])
     valid(post(client, body(query="다른 3개 보기", previousInterpretation=plot_state())))
     assert user_of(fake).splitlines()[-1] == followup.AFTER_FIND_NOTE
+    assert system_of(fake).startswith(followup.AFTER_FIND_RULES)
+    assert fake.gemini_calls[0]["generationConfig"]["responseSchema"] == followup.AFTER_FIND_RESPONSE_SCHEMA
     # 직전이 일반 추천이면 입력은 지금과 같다(한 줄을 더하지 않는다)
     fake, client = world([wire(find_by="none", after_find="none"), gen(*RECOMMEND3)],
                          db_result=lambda spec: make_result(spec, 2, 1, 0.0))  # fmt: skip

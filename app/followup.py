@@ -61,17 +61,26 @@ EXCLUSION_RULES = (
     .replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
 )
 EXCLUSION_NOT_APPLIED_VERSION = "interp-change-v1.2.1"  # v1.2의 규칙·예시 + v1.0.1의 문단
-# 줄거리 찾기(공통 스키마 5.2절)를 켠 환경의 규칙. v1.2에 응답 칸 설명을 한 줄씩만 더했다: v1.3은 `find_by`(제목으로
-# 찾는지 줄거리로 찾는지, L-296), v1.4는 `after_find`(찾기 뒤의 말이 찾기를 이어 가는지 추천을 받으려는지, L-307).
-# 배경 규칙은 두지 않는다: 이 프롬프트에 넣으면 나라·언어·제목 조건의 표시가 흔들렸다(12/13 회귀).
-# PLOT_SEARCH_ENABLED가 켜졌을 때만 쓴다(예시·문단은 같다)
-PLOT_PROMPT_VERSION = "interp-change-v1.4"
+# 줄거리 찾기(공통 스키마 5.2절)를 켠 환경의 규칙. v1.2에 응답 칸 `find_by`(제목으로 찾는지 줄거리로 찾는지)의 설명
+# 한 줄만 더했다(L-296). 배경 규칙은 두지 않는다: 이 프롬프트에 넣으면 나라·언어·제목 조건의 표시가 흔들렸다
+# (12/13 회귀). PLOT_SEARCH_ENABLED가 켜졌을 때만 쓴다(예시·문단은 같다)
+PLOT_PROMPT_VERSION = "interp-change-v1.3"
 PLOT_RULES = (
     (Path(__file__).parent / "prompts" / f"{PLOT_PROMPT_VERSION}.txt")
     .read_text(encoding="utf-8")
     .replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
 )
-PLOT_NOT_APPLIED_VERSION = "interp-change-v1.4.1"  # v1.4의 규칙·예시 + v1.0.1의 문단
+PLOT_NOT_APPLIED_VERSION = "interp-change-v1.3.1"  # v1.3의 규칙·예시 + v1.0.1의 문단
+# 직전이 줄거리 찾기 결과인 요청에만 쓰는 규칙. v1.3에 응답 칸 `after_find`(찾기 뒤의 말이 찾기를 이어 가는지 추천을
+# 받으려는지)의 설명 한 줄만 더했다(L-307). 직전이 찾기가 아닌 후속 요청에는 쓰지 않는다: 모든 후속 요청에 칸과
+# 설명을 더했더니 찾기와 관계없는 문항의 표시가 바뀌었다(12/14 회귀 740행에서 6문항). 그 요청들은 v1.3 그대로다
+AFTER_FIND_PROMPT_VERSION = "interp-change-v1.4"
+AFTER_FIND_RULES = (
+    (Path(__file__).parent / "prompts" / f"{AFTER_FIND_PROMPT_VERSION}.txt")
+    .read_text(encoding="utf-8")
+    .replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
+)
+AFTER_FIND_NOT_APPLIED_VERSION = "interp-change-v1.4.1"  # v1.4의 규칙·예시 + v1.0.1의 문단
 # 직전이 줄거리 찾기 결과인 요청에만 모델 입력에 더하는 줄. 이전 해석을 수정 해석으로 보여 주므로
 # (`plot_search.as_refine`) 이 줄이 없으면 모델은 직전이 찾기였다는 것을 모른다
 AFTER_FIND_NOTE = "<이전 요청>줄거리로 작품 찾기</이전 요청>"
@@ -80,15 +89,24 @@ AFTER_FIND_NOTE = "<이전 요청>줄거리로 작품 찾기</이전 요청>"
 LEAVES_FIND = ("change", "release", "same_again")
 
 
-def response_schema(with_exclusions: bool = False, plot: bool = False) -> dict:
-    """모델 응답 형식. 줄거리 찾기 스위치는 제외 칸 형식을 쓰는 요청에서만 `find_by`·`after_find` 칸을 더한다."""
+def response_schema(with_exclusions: bool = False, plot: bool = False, after_find: bool = False) -> dict:
+    """모델 응답 형식. 줄거리 찾기 스위치는 제외 칸 형식을 쓰는 요청에서만 `find_by` 칸을 더한다.
+
+    `after_find`(직전이 찾기 결과인 요청)에는 `after_find` 칸이 하나 더 있다. 다른 후속 요청의 형식은 그대로다.
+    """
+    if with_exclusions and plot and after_find:
+        return AFTER_FIND_RESPONSE_SCHEMA
     if with_exclusions:
         return PLOT_RESPONSE_SCHEMA if plot else EXCLUSION_RESPONSE_SCHEMA
     return RESPONSE_SCHEMA
 
 
-def prompt_version(request: RagRequest, with_exclusions: bool = False, plot: bool = False) -> str:
+def prompt_version(
+    request: RagRequest, with_exclusions: bool = False, plot: bool = False, after_find: bool = False
+) -> str:
     """이 요청의 해석에 쓰는 지시문의 버전 이름(응답의 promptVersions.interpret와 호출 기록에 남는다)."""
+    if with_exclusions and plot and after_find:
+        return AFTER_FIND_NOT_APPLIED_VERSION if request.previousChangeNotApplied else AFTER_FIND_PROMPT_VERSION
     if with_exclusions and plot:
         return PLOT_NOT_APPLIED_VERSION if request.previousChangeNotApplied else PLOT_PROMPT_VERSION
     if with_exclusions:
@@ -143,12 +161,16 @@ EXCLUSION_RESPONSE_SCHEMA = copy.deepcopy(RESPONSE_SCHEMA)
 for _part in ("set", "release"):
     _field = EXCLUSION_RESPONSE_SCHEMA["properties"][_part]["items"]["properties"]["field"]
     _field["enum"] = [*_field["enum"], *exclusions.WIRE]
-# 줄거리 찾기를 켠 응답 형식: 제외 칸 형식에 `find_by`(첫 요청 형식과 같은 칸)와 `after_find` 두 칸을 더한다
+# 줄거리 찾기를 켠 응답 형식: 제외 칸 형식에 `find_by` 한 칸을 더한다(첫 요청 형식과 같은 칸)
 PLOT_RESPONSE_SCHEMA = copy.deepcopy(EXCLUSION_RESPONSE_SCHEMA)
 PLOT_RESPONSE_SCHEMA["properties"]["find_by"] = dict(base.FIND_BY_SCHEMA)
-PLOT_RESPONSE_SCHEMA["properties"]["after_find"] = dict(base.AFTER_FIND_SCHEMA)
 if "required" in PLOT_RESPONSE_SCHEMA:
-    PLOT_RESPONSE_SCHEMA["required"] = [*PLOT_RESPONSE_SCHEMA["required"], "find_by", "after_find"]
+    PLOT_RESPONSE_SCHEMA["required"] = [*PLOT_RESPONSE_SCHEMA["required"], "find_by"]
+# 직전이 찾기 결과인 요청의 응답 형식: 위 형식에 `after_find` 한 칸을 더한다(L-307)
+AFTER_FIND_RESPONSE_SCHEMA = copy.deepcopy(PLOT_RESPONSE_SCHEMA)
+AFTER_FIND_RESPONSE_SCHEMA["properties"]["after_find"] = dict(base.AFTER_FIND_SCHEMA)
+if "required" in AFTER_FIND_RESPONSE_SCHEMA:
+    AFTER_FIND_RESPONSE_SCHEMA["required"] = [*AFTER_FIND_RESPONSE_SCHEMA["required"], "after_find"]
 
 RUNTIME_PAIRS = (("runtimeMin", "minRuntimeMinutes"), ("runtimeMax", "maxRuntimeMinutes"))
 # 응답 필터 이름(camelCase) → 표시 필드 이름(snake_case)
@@ -274,14 +296,16 @@ def system(
     not_applied: bool = False,
     with_exclusions: bool = False,
     plot: bool = False,
+    after_find: bool = False,
 ) -> str:
     """모델에 보내는 지시문: 규칙 + 이 상황의 예시. 상황을 주지 않으면 예시를 모두 붙인 글이다.
 
     `not_applied`는 직전 변경이 적용되지 않은 요청이다. 그 요청에만 끝에 문단 하나를 덧붙인다. 다른 요청의 지시문은
     글자 하나 바뀌지 않는다. `with_exclusions`는 규칙만 제외 칸이 있는 버전으로 바꾼다(예시·문단은 같다).
     """
-    # `plot`(줄거리 찾기 스위치)은 제외 칸 규칙을 쓰는 요청에서만 v1.3으로 바꾼다
-    rules = (PLOT_RULES if plot else EXCLUSION_RULES) if with_exclusions else RULES
+    # `plot`(줄거리 찾기 스위치)은 제외 칸 규칙을 쓰는 요청에서만 v1.3으로 바꾼다. 그중 직전이 찾기 결과인 요청만 v1.4다
+    plot_rules = AFTER_FIND_RULES if after_find else PLOT_RULES
+    rules = (plot_rules if plot else EXCLUSION_RULES) if with_exclusions else RULES
     text = rules + "\n" + prompt_examples.render(prompt_examples.pick(EXAMPLES, found))
     return text + "\n" + NOT_APPLIED_NOTE if not_applied else text
 
@@ -1191,7 +1215,7 @@ def interpreted(
         "mark_errors": list(revised.mark_errors),
         "explicit": frozenset(),  # 최종 필터가 정해진 뒤 아래에서 채운다
         "outer_intent": intent,
-        "prompt_version": prompt_version(request, with_exclusions, plot),
+        "prompt_version": prompt_version(request, with_exclusions, plot, after_find),
         "find_by": base.find_by(raw),
         "after_find": base.after_find(raw),
     }
@@ -1324,11 +1348,11 @@ async def interpret(
     raw, metrics = await generate_json(
         app,
         settings,
-        system(situations(request, labels), bool(request.previousChangeNotApplied), with_exclusions, plot),
+        system(situations(request, labels), bool(request.previousChangeNotApplied), with_exclusions, plot, after_find),
         user_input(request, labels, with_exclusions, after_find),
-        response_schema(with_exclusions, plot),
+        response_schema(with_exclusions, plot, after_find),
         deadline,
-        label=("interpret", prompt_version(request, with_exclusions, plot)),
+        label=("interpret", prompt_version(request, with_exclusions, plot, after_find)),
         trace_output=True,
     )
     track = {"intent": None}  # 상한을 잰 시점의 최종 intent
@@ -1348,6 +1372,6 @@ async def interpret(
         if base._limit_notice_allowed(settings, request, track["intent"]):
             notice = base._change_notice(request, metrics, condition_notice.LIMIT_EXCEEDED)
             notice.outer_intent = track["intent"]
-            notice.prompt_version = prompt_version(request, with_exclusions, plot)
+            notice.prompt_version = prompt_version(request, with_exclusions, plot, after_find)
             return notice
         raise  # 그 밖의 상한 초과는 값을 자르거나 검색하지 않고 검색 전 502(5.1절)

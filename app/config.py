@@ -78,7 +78,7 @@ class Settings(BaseSettings):
     exclusion_filters_enabled: bool = False
     # 채팅 줄거리 찾기(공통 스키마 5.2절, L-290·L-291·L-293). 꺼 두고 병합한다. 꺼져 있으면 intent=title_search는
     # 지금처럼 OUT_OF_SCOPE + TITLE_SEARCH_UNAVAILABLE이고, 이전 해석으로 온 찾기 해석은 일반 해석으로 이어 처리한다.
-    # 제목만 말한 요청을 가르는 규칙은 interp-v3.5·interp-change-v1.4에만 있어 EXCLUSION_FILTERS_ENABLED와
+    # 제목만 말한 요청을 가르는 규칙은 interp-v3.5·interp-change-v1.3에만 있어 EXCLUSION_FILTERS_ENABLED와
     # FOLLOWUP_MARKS_ENABLED가 켜진 환경에서만 켤 수 있다(아니면 시작하지 않는다). 켜는 순서: chat 수신기 배포 →
     # recommend 배포(꺼짐) → 모든 chat이 새 수신기이고 시청 목록을 watchedContentIds로 따로 보내는지 확인 → 이 스위치.
     # 되돌릴 때는 이 스위치를 먼저 끈다.
