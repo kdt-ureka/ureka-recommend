@@ -433,6 +433,18 @@ def test_leaving_a_find_does_not_search_with_the_old_plot(world, semantic):
     assert data["interpretation"]["semanticQuery"] == "됐고 볼 만한 거 골라 줘"
 
 
+def test_leaving_a_find_works_when_the_model_writes_recommend_with_a_same_again_mark(world):
+    """모델이 intent는 recommend, 세부 의도는 다시 보여 주기로 어긋나게 써도 새 요청으로 돌아간다(12/14 실제 답)."""
+    output = wire(intent="recommend", detail_intent="same_again", semantic_query=PLOT, find_by="none",
+                  after_find="recommend")  # fmt: skip
+    fake, client = world([output, gen(*RECOMMEND3)], db_result=lambda spec: make_result(spec, 2, 1, 0.0))
+    previous = plot_state(filters={"media": "movie"}, conditionSources={"filters.media": "CURRENT_TEXT"})
+    data = valid(post(client, body(query="됐고 볼 만한 거 골라 줘", previousInterpretation=previous)))
+    state = data["interpretation"]
+    assert state["intent"] == "recommend" and state["filters"] == {}
+    assert state["semanticQuery"] == "됐고 볼 만한 거 골라 줘"
+
+
 @pytest.mark.parametrize("answer", ["find", "none", "RECOMMEND", None, "missing"])
 def test_only_the_recommend_answer_leaves_the_find(world, answer):
     output = wire(intent="refine", detail_intent="change", set=[put("country", "KR")], semantic_query=PLOT)

@@ -1157,11 +1157,11 @@ def interpreted(
         and base.after_find(raw) == "recommend"
         and marks.intent in ("recommend", "refine")
         and marks.detail_intent in LEAVES_FIND
-        and not revised.mark_errors
     ):
         # 줄거리 찾기 뒤에 추천을 받으려는 말(5.2절 "새 요청", L-307): 모델이 조건 변경이나 다시 보여 주기로 표시했어도
-        # 새 요청으로 처리한다. 이전 찾기의 조건·검색 문장을 잇지 않고 이번 문장이 말한 조건만 쓴다. 새 요청으로
-        # 다시 적용한 표시에 오류가 있으면 찾기에 둔다(지금 동작)
+        # 새 요청으로 처리한다. 이전 찾기의 조건·검색 문장을 잇지 않고 이번 문장이 말한 조건만 쓴다. 모델이 이 칸에
+        # 답하면서 intent를 recommend로 쓰고 세부 의도는 다시 보여 주기로 두는 일이 있어(12/14 확인) 원래 표시의
+        # 오류는 보지 않는다. 새 요청으로 다시 적용한 표시에 오류가 있으면 찾기에 둔다(지금 동작)
         fresh = copy.copy(marks)
         fresh.detail_intent, fresh.intent = "new", "recommend"
         _, again = apply_marks(request, fresh, labels)
