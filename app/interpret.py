@@ -125,6 +125,18 @@ PLOT_RESPONSE_SCHEMA = {
 PLOT_RESPONSE_SCHEMA["required"] = list(PLOT_RESPONSE_SCHEMA["properties"])
 
 
+# 줄거리 찾기 뒤의 후속 요청이 찾기를 이어 가는 말인지(find) 추천을 받으려는 말인지(recommend)를 모델이 직접 고른다
+# (L-307). 후속 해석의 응답 형식에만 있는 칸이다(`app/followup.py`)
+AFTER_FIND = ("find", "recommend", "none")
+AFTER_FIND_SCHEMA = {"type": "STRING", "enum": list(AFTER_FIND)}
+
+
+def after_find(raw: object) -> str | None:
+    """모델 응답의 `after_find`. 칸이 없거나 허용 밖 값이면 None이다(찾기를 떠나는 말로 보지 않는다)."""
+    value = raw.get("after_find") if isinstance(raw, dict) else None
+    return value if value in AFTER_FIND else None
+
+
 def find_by(raw: object) -> str | None:
     """모델 응답의 `find_by`. 칸이 없거나(스위치 꺼짐) 허용 밖 값이면 None이다(찾기로 보지 않는다)."""
     value = raw.get("find_by") if isinstance(raw, dict) else None
@@ -170,6 +182,7 @@ class Interpreted:
     explicit: frozenset[str] | None = None  # 이번 문장이 말한 조건의 표시 필드 이름
     outer_intent: str | None = None  # 이번 문장의 최종 intent(이전 해석을 그대로 돌려준 응답에서도 정확하다)
     find_by: str | None = None  # 줄거리 찾기 스위치를 켠 응답의 `find_by`(title·plot·none). 칸이 없으면 None
+    after_find: str | None = None  # 같은 스위치의 후속 응답 `after_find`(find·recommend·none). 칸이 없으면 None
 
 
 def screen_text(selected: dict, labels: dict[str, dict[str, str]]) -> str:
@@ -1261,21 +1274,24 @@ def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict
 
 
 async def interpret(
-    app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime
+    app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime, after_find: bool = False
 ) -> Interpreted:
-    """해석 단계. ID를 아는 인물의 짝(`personRefs`)은 떼어 두었다가 해석이 끝난 뒤 최종 인물 조건에 맞춰 붙인다."""
-    result = await _interpret(app, settings, without_person_refs(request), labels, deadline)
+    """해석 단계. ID를 아는 인물의 짝(`personRefs`)은 떼어 두었다가 해석이 끝난 뒤 최종 인물 조건에 맞춰 붙인다.
+
+    `after_find`는 직전이 줄거리 찾기 결과인 요청이다(스위치가 켜졌을 때만 참으로 온다, `app/pipeline.py`).
+    """
+    result = await _interpret(app, settings, without_person_refs(request), labels, deadline, after_find)
     return with_person_refs(request, result)
 
 
 async def _interpret(
-    app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime
+    app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime, after_find: bool = False
 ) -> Interpreted:
     from app import followup  # 변경 표시 경로. 이 모듈이 interpret를 가져다 쓰므로 여기서 가져온다
 
     if followup.applies(request, settings):
         # 이전 추천·수정 해석이 있는 후속 요청: 모델은 바뀐 것만 표시하고 코드가 이전 조건에 적용한다
-        return await followup.interpret(app, settings, request, labels, deadline)
+        return await followup.interpret(app, settings, request, labels, deadline, after_find)
     with_exclusions = uses_exclusion_prompt(settings, request)
     version, system, schema = prompt_parts(with_exclusions, settings.plot_search_enabled)
     raw, metrics = await generate_json(

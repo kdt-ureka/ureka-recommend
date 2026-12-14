@@ -142,7 +142,9 @@ async def run(app: FastAPI, settings: Settings, request: RagRequest, deadline: d
     # 같게 적용된다, 5.2절). 스위치가 꺼져 있으면 그대로 일반 해석으로 이어 처리한다
     follows_plot = plot_search.continuing(request)
     view = plot_search.as_refine(request) if follows_plot else request
-    result = await interpret(app, settings, view, labels, deadline)
+    # 직전이 찾기 결과였다는 것을 해석에 알린다. 이번 말이 찾기를 이어 가는지 추천을 받으려는지 모델이 고른다(L-307)
+    after_find = follows_plot and settings.plot_search_enabled
+    result = await interpret(app, settings, view, labels, deadline, after_find)
     if result.change_code is not None:
         # 상한 초과·대상 불명: 이번 변경을 적용하지 않고 검색 없이 안내로 끝낸다. 네 미지원 조건 안내보다 앞선다
         if follows_plot:

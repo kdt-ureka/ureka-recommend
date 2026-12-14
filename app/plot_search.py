@@ -104,7 +104,9 @@ def settle(result: Interpreted, follows_plot: bool) -> None:
     - 이번 해석이 title_search면 새 찾기다. 모델이 `find_by`를 plot(줄거리로 찾음)이라고 답했을 때만 검색한다.
       title(제목으로 찾음)이거나 칸이 없으면 검색 문장을 비워 기존 OUT_OF_SCOPE로 보낸다(L-296).
     - 직전이 찾기 결과이고 이번 해석이 이어가는 요청(조건 그대로·좁힘·해제·안내 뒤 변경)이면 찾기를 유지한다.
-      새 요청·새로 시작이면 일반 추천이다.
+      새 요청·새로 시작이면 일반 추천이다. 모델이 조건 변경·다시 보여 주기로 표시했어도 `after_find` 칸에 추천을
+      받으려는 말이라고 답했으면 해석 단계(`followup.interpreted`)가 새 요청으로 바꿔 두므로 여기서는 새 요청이다
+      (L-307).
     """
     state = result.interpretation
     intent = state["intent"]

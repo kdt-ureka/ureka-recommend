@@ -1316,13 +1316,16 @@ def test_prompt_lists_the_genres_and_the_schema_matches_the_marks():
 def test_the_module_reads_the_user_sentence_only_to_build_the_model_input():
     # 사용자 문장을 낱말 규칙으로 읽지 않는다. 사용자 문장은 모델 입력을 만들 때와, 모델이 해제의 근거로 옮겨 적은
     # 구절이 문장에 있는지·인용 부호로 싼 구간 안에만 있는지 대조할 때(뜻은 보지 않는다)만 쓴다.
-    # 제외 칸(이슈 #90)의 해제도 다른 칸과 같은 표시로 같은 대조를 받는다(L-267)
+    # 제외 칸(이슈 #90)의 해제도 다른 칸과 같은 표시로 같은 대조를 받는다(L-267).
+    # 줄거리 찾기를 떠나는 요청에서 모델이 이전 줄거리를 검색 문장으로 그대로 쓰면 사용자 문장을 통째로 검색
+    # 문장으로 쓴다(L-307). 이때도 문장의 낱말을 읽어 뜻을 정하지 않는다
     source = inspect.getsource(followup)
     uses = [line for line in source.splitlines() if "request.query" in line]
     assert uses == [
         '    lines = [f"<사용자 요청>{request.query}</사용자 요청>"]',
         '        parsed = own_words(parsed, request.query or "")',
         "    checked = quoted(parsed, request.query)",
+        '        said = (request.query or "").strip()',
     ]
     # 정규식은 검색 문장(모델이 쓴 문장·이전 문장)에 남은 시간 표현을 지우는 한 곳에만 쓴다
     assert [line.strip() for line in source.splitlines() if " re." in line and "import" not in line] == [
