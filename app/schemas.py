@@ -103,6 +103,25 @@ class PublicConditions(StrictModel):
         return self
 
 
+class PersonRef(StrictModel):
+    """ID를 아는 인물 한 명(공통 스키마 2절 `person`, 3절 `personRefs`, docs #191 1단계).
+
+    `name`은 content가 돌려준 이름 그대로다. 앞뒤 공백을 지우거나 글자를 정규화(NFC)하지 않는다: DB에 NFC가 아닌
+    이름이 있고 검색 함수는 글자를 정규화하지 않아, 바꾸면 그 인물을 찾지 못한다. 그래서 앞뒤에 공백이 있는 이름은
+    고쳐 받지 않고 거절한다(`Nonblank`는 공백을 지우므로 쓰지 않는다).
+    """
+
+    personId: Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,17}$")]
+    name: Annotated[str, StringConstraints(min_length=1, max_length=100)]
+
+    @field_validator("name")
+    @classmethod
+    def name_as_given(cls, value: str) -> str:
+        if value != value.strip():
+            raise ValueError("Person name has surrounding whitespace")
+        return value
+
+
 class Filters(StrictModel):
     media: Literal["movie", "series", "variety", "tv"] | None = None
     genresAny: PositiveInts | None = None
@@ -136,11 +155,17 @@ class Filters(StrictModel):
     referenceTitles: Names | None = None
     excludeTitles: Names | None = None
     scopeNote: Literal["episode"] | None = None
+    # `people` 가운데 ID를 아는 인물(공통 스키마 3절, docs #191 1단계). recommend만 만들고 chat은 저장했다가 다음
+    # 요청의 이전 해석으로 돌려준다. 검색 함수에는 보내지 않는다(1단계의 검색은 이름으로 한다)
+    personRefs: Annotated[list[PersonRef], Field(min_length=1, max_length=100)] | None = None
 
     @model_validator(mode="after")
     def fields_and_ranges(self) -> Self:
         for name in self.model_fields_set:
             value = getattr(self, name)
+            if name == "personRefs" and value is not None:
+                self._check_person_refs(value)
+                continue
             if value is None or (isinstance(value, list) and len(value) != len(set(value))):
                 raise ValueError("Null or duplicate filter")
         for stem in ("runtime", "releaseYear", "seasons", "episodes"):
@@ -148,6 +173,15 @@ class Filters(StrictModel):
             if low is not None and high is not None and low > high:
                 raise ValueError("Invalid filter range")
         return self
+
+    def _check_person_refs(self, refs: list[PersonRef]) -> None:
+        """각 이름은 같은 해석의 `people`에 같은 글자로 있어야 하고, ID와 이름은 각각 중복하지 않는다."""
+        ids = [ref.personId for ref in refs]
+        names = [ref.name for ref in refs]
+        if len(set(ids)) != len(ids) or len(set(names)) != len(names):
+            raise ValueError("Duplicate person reference")
+        if not set(names) <= set(self.people or []):
+            raise ValueError("Person reference without a matching name")
 
 
 class Interpretation(StrictModel):
@@ -258,6 +292,9 @@ class RagRequest(BaseModel):
     # 선택 필드(ureka-docs#155, 이슈 #91): 채팅 추천의 클릭 취향 요약. 생략은 허용하고 명시 null은 거절한다.
     # 검색 함수 v3 전에는 받기만 하고 쓰지 않는다.
     clickPreference: ClickPreference = None  # type: ignore[assignment]
+    # 선택 필드(ureka-docs#191 1단계, 이슈 #114): 체류시간 Agent의 인물 추천에서만 chat이 보내는 정해진 인물 한 명.
+    # 첫 요청(이전 해석 없음)의 CHAT에서만 받는다. 생략은 허용하고 명시 null은 거절한다.
+    person: PersonRef = None  # type: ignore[assignment]
     targetCount: StrictInt
 
     @field_validator("deadlineAt", mode="before")
@@ -292,6 +329,10 @@ class RagRequest(BaseModel):
             raise ValueError("Too many excluded IDs")
         if self.targetCount != 3:
             raise ValueError("targetCount is fixed to 3")
+        if "person" in self.model_fields_set and (
+            self.requestKind == "GENRE" or self.previousInterpretation is not None
+        ):
+            raise ValueError("person is only for the first CHAT request")
         if self.requestKind == "GENRE":
             if "clickPreference" in self.model_fields_set:
                 raise ValueError("GENRE has no click preference")
