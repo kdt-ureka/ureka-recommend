@@ -16,7 +16,7 @@ from app.config import Settings, get_settings
 from app.main import app
 from app.messages import FALLBACK_REASON, ZERO_NOTICE, shortage_notice
 from app.schemas import RagRequest, RagResponse
-from tests.test_followup import drop, put, wire
+from tests.test_followup import add, drop, put, user_of, wire
 from tests.test_interpret import model_output
 from tests.test_rag_api import TOKEN, body, interpretation
 from tests.test_recommend import gen, pick
@@ -145,6 +145,17 @@ def test_new_prompts_only_add_lines_to_the_current_ones():
             line.startswith(start) for line, start in zip(added, starts, strict=True)
         )
         assert all("title_search" in line for line in added)
+
+
+def test_follow_up_prompt_v1_4_only_adds_the_after_find_line():
+    """v1.3 → v1.4는 `after_find` 칸 설명 한 줄만 더했다. 기존 줄은 순서까지 그대로다(L-307)."""
+    old = (PROMPTS / "interp-change-v1.3.txt").read_text().splitlines()
+    new = (PROMPTS / "interp-change-v1.4.txt").read_text().splitlines()
+    added = [line for line in new if line not in old]
+    assert [line for line in new if line in old] == old
+    assert len(added) == 1 and added[0].startswith("- after_find:")
+    assert new[new.index(added[0]) - 1].startswith("- find_by:")
+    assert "<이전 요청>" in added[0] and followup.AFTER_FIND_NOTE.startswith("<이전 요청>")
 
 
 def test_new_prompts_are_used_only_when_the_switch_is_on():
@@ -341,7 +352,7 @@ def test_show_three_more_keeps_finding_and_excludes_what_was_shown(world):
     assert data["interpretation"]["intent"] == "title_search" and data["interpretation"]["semanticQuery"] == PLOT
     assert fake.db_calls[0]["excluded_content_ids"] == shown and fake.db_calls[0]["ott_provider_ids"] == []
     assert data["metadata"]["promptVersions"] == {
-        "interpret": "interp-change-v1.3",
+        "interpret": "interp-change-v1.4",
         "generate": "find-v1",
         "backfill": None,
     }
@@ -362,6 +373,159 @@ def test_a_new_request_after_a_find_goes_back_to_recommendation(world):
     data = valid(post(client, body(query="예능 추천해줘", previousInterpretation=plot_state())))
     assert data["interpretation"]["intent"] == "recommend"
     assert data["metadata"]["promptVersions"]["generate"] == "gen-v4.4.1"
+
+
+RECOMMEND3 = (pick("movie:101"), pick("movie:102"), pick("movie:121", "famous"))
+
+
+def test_the_after_find_prompt_and_answer_field_are_used_only_right_after_a_find():
+    """직전이 찾기 결과인 요청만 v1.4와 `after_find` 칸을 쓴다. 다른 후속 요청은 v1.3 그대로다(L-307).
+
+    모든 후속 요청에 칸과 설명을 더한 판은 찾기와 관계없는 문항의 표시를 바꿨다(12/14 회귀 740행에서 6문항).
+    """
+    plain = RagRequest.model_validate(body(previousInterpretation=interpretation()))
+    flagged = RagRequest.model_validate(body(previousInterpretation=interpretation(), previousChangeNotApplied=True))
+    usual, after = followup.response_schema(True, True), followup.response_schema(True, True, True)
+    assert usual == followup.PLOT_RESPONSE_SCHEMA and "after_find" not in usual["properties"]
+    assert set(after["properties"]) - set(usual["properties"]) == {"after_find"}
+    assert after["properties"]["after_find"]["enum"] == ["find", "recommend", "none"]
+    assert after["required"] == [*usual["required"], "after_find"]
+    assert followup.prompt_version(plain, True, True, True) == "interp-change-v1.4"
+    assert followup.prompt_version(flagged, True, True, True) == "interp-change-v1.4.1"
+    assert followup.system(with_exclusions=True, plot=True, after_find=True).startswith(followup.AFTER_FIND_RULES)
+    assert followup.system(with_exclusions=True, plot=True).startswith(followup.PLOT_RULES)
+    # 스위치가 꺼져 있거나 제외 칸 형식이 아니면 직전이 찾기여도 지금 것 그대로다
+    assert followup.response_schema(True, False, True) == followup.EXCLUSION_RESPONSE_SCHEMA
+    assert followup.response_schema(False, True, True) == followup.RESPONSE_SCHEMA
+    assert followup.prompt_version(plain, True, False, True) == "interp-change-v1.2"
+    assert "after_find" not in interpret.prompt_parts(True, True)[2]["properties"]  # 첫 요청 형식에는 없다
+
+
+def test_a_follow_up_that_is_not_after_a_find_is_sent_exactly_as_before(world):
+    fake, client = world([wire(find_by="none"), gen(*RECOMMEND3)], db_result=lambda spec: make_result(spec, 2, 1, 0.0))
+    data = valid(post(client, body(query="다른 거", previousInterpretation=interpretation())))
+    call = fake.gemini_calls[0]
+    assert data["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.3"
+    assert call["generationConfig"]["responseSchema"] == followup.PLOT_RESPONSE_SCHEMA
+    assert system_of(fake).startswith(followup.PLOT_RULES) and "after_find" not in system_of(fake)
+    assert "<이전 요청>" not in user_of(fake)
+
+
+def test_the_model_is_told_the_previous_request_was_a_find_only_after_a_find(world):
+    fake, client = world([wire(semantic_query=PLOT, find_by="none", after_find="find"), find_reply(*TOP3)])
+    valid(post(client, body(query="다른 3개 보기", previousInterpretation=plot_state())))
+    assert user_of(fake).splitlines()[-1] == followup.AFTER_FIND_NOTE
+    assert system_of(fake).startswith(followup.AFTER_FIND_RULES)
+    assert fake.gemini_calls[0]["generationConfig"]["responseSchema"] == followup.AFTER_FIND_RESPONSE_SCHEMA
+    # 직전이 일반 추천이면 입력은 지금과 같다(한 줄을 더하지 않는다)
+    fake, client = world([wire(find_by="none", after_find="none"), gen(*RECOMMEND3)],
+                         db_result=lambda spec: make_result(spec, 2, 1, 0.0))  # fmt: skip
+    valid(post(client, body(query="다른 거", previousInterpretation=interpretation())))
+    assert "<이전 요청>" not in user_of(fake) and user_of(fake).splitlines()[-1].startswith("<직전 안내>")
+
+
+def test_switch_off_never_adds_the_previous_request_line(world):
+    output = wire(semantic_query=PLOT)
+    fake, client = world([output, gen(*RECOMMEND3)], plot=False, db_result=lambda spec: make_result(spec, 2, 1, 0.0))
+    valid(post(client, body(query="다른 3개 보기", previousInterpretation=plot_state())))
+    assert "<이전 요청>" not in user_of(fake)
+    assert "after_find" not in fake.gemini_calls[0]["generationConfig"]["responseSchema"]["properties"]
+
+
+def test_a_recommendation_request_after_a_find_leaves_the_find(world):
+    """모델이 조건 변경으로 표시했어도 `after_find`가 recommend면 새 요청이다(5.2절 "새 요청", L-307)."""
+    output = wire(intent="refine", detail_intent="change", set=[add("genres_any", "코미디")],
+                  semantic_query="코미디 영화", find_by="none", after_find="recommend")  # fmt: skip
+    fake, client = world([output, gen(*RECOMMEND3)], db_result=lambda spec: make_result(spec, 2, 1, 0.0))
+    previous = plot_state(filters={"media": "tv", "countries": ["KR"]})
+    preferences = {"genreIds": [], "ottProviderIds": [OTT1], "eraIds": []}
+    payload = body(query="그냥 코미디로 골라 줘", previousInterpretation=previous, preferences=preferences)
+    data = valid(post(client, payload))
+    state = data["interpretation"]
+    assert data["responseType"] == "RECOMMEND" and state["intent"] == "recommend"
+    assert state["semanticQuery"] == "코미디 영화"
+    assert "media" not in state["filters"] and "countries" not in state["filters"]  # 찾기의 조건을 잇지 않는다
+    assert state["filters"]["genresAny"]  # 이번 문장이 말한 장르만
+    assert data["metadata"]["promptVersions"] == {
+        "interpret": "interp-change-v1.4",
+        "generate": "gen-v4.4.1",
+        "backfill": None,
+    }
+    assert fake.db_calls[0]["ott_provider_ids"] == [OTT1]  # 일반 추천의 검색 입력이다(회원의 OTT로 거른다)
+
+
+@pytest.mark.parametrize("semantic", [PLOT, PLOT + " ", ""])
+def test_leaving_a_find_does_not_search_with_the_old_plot(world, semantic):
+    """모델이 이전 줄거리를 검색 문장으로 그대로 쓰거나 비우면 이번 사용자 문장으로 검색한다(L-307 ②)."""
+    output = wire(detail_intent="same_again", semantic_query=semantic, find_by="none", after_find="recommend")
+    fake, client = world([output, gen(*RECOMMEND3)], db_result=lambda spec: make_result(spec, 2, 1, 0.0))
+    data = valid(post(client, body(query="됐고 볼 만한 거 골라 줘", previousInterpretation=plot_state())))
+    assert data["interpretation"]["intent"] == "recommend"
+    assert data["interpretation"]["semanticQuery"] == "됐고 볼 만한 거 골라 줘"
+
+
+@pytest.mark.parametrize("detail", ["new", "restart"])
+def test_a_new_request_after_a_find_does_not_search_with_the_old_plot_either(world, detail):
+    """모델이 스스로 새 요청이라고 표시하고도 이전 줄거리를 검색 문장으로 쓰면 사용자 문장으로 검색한다."""
+    output = wire(intent="recommend", detail_intent=detail, semantic_query=PLOT, find_by="none", after_find="recommend")
+    fake, client = world([output, gen(*RECOMMEND3)], db_result=lambda spec: make_result(spec, 2, 1, 0.0))
+    data = valid(post(client, body(query="볼 만한 작품 몇 편만 골라 줘", previousInterpretation=plot_state())))
+    assert data["interpretation"]["intent"] == "recommend"
+    assert data["interpretation"]["semanticQuery"] == "볼 만한 작품 몇 편만 골라 줘"
+
+
+def test_a_new_request_after_a_recommendation_keeps_the_sentence_the_model_wrote(world):
+    """직전이 찾기가 아니면 이 규칙을 쓰지 않는다(일반 후속 요청은 지금과 같다)."""
+    output = wire(
+        intent="recommend", detail_intent="new", semantic_query="잔잔한 영화", find_by="none", after_find="none"
+    )
+    fake, client = world([output, gen(*RECOMMEND3)], db_result=lambda spec: make_result(spec, 2, 1, 0.0))
+    data = valid(post(client, body(query="아무거나 골라 줘", previousInterpretation=interpretation())))
+    assert data["interpretation"]["semanticQuery"] == "잔잔한 영화"
+
+
+def test_leaving_a_find_works_when_the_model_writes_recommend_with_a_same_again_mark(world):
+    """모델이 intent는 recommend, 세부 의도는 다시 보여 주기로 어긋나게 써도 새 요청으로 돌아간다(12/14 실제 답)."""
+    output = wire(intent="recommend", detail_intent="same_again", semantic_query=PLOT, find_by="none",
+                  after_find="recommend")  # fmt: skip
+    fake, client = world([output, gen(*RECOMMEND3)], db_result=lambda spec: make_result(spec, 2, 1, 0.0))
+    previous = plot_state(filters={"media": "movie"}, conditionSources={"filters.media": "CURRENT_TEXT"})
+    data = valid(post(client, body(query="됐고 볼 만한 거 골라 줘", previousInterpretation=previous)))
+    state = data["interpretation"]
+    assert state["intent"] == "recommend" and state["filters"] == {}
+    assert state["semanticQuery"] == "됐고 볼 만한 거 골라 줘"
+
+
+@pytest.mark.parametrize("answer", ["find", "none", "RECOMMEND", None, "missing"])
+def test_only_the_recommend_answer_leaves_the_find(world, answer):
+    output = wire(intent="refine", detail_intent="change", set=[put("country", "KR")], semantic_query=PLOT)
+    if answer != "missing":
+        output["after_find"] = answer
+    fake, client = world([output, find_reply(*TOP3)])
+    data = valid(post(client, body(query="한국 드라마였던 것 같아", previousInterpretation=plot_state())))
+    assert data["interpretation"]["intent"] == "title_search"
+    assert data["interpretation"]["filters"]["countries"] == ["KR"]
+
+
+def test_the_recommend_answer_is_ignored_when_the_previous_request_was_not_a_find(world):
+    output = wire(intent="refine", detail_intent="change", set=[put("country", "KR")],
+                  semantic_query="잔잔한 영화", find_by="none", after_find="recommend")  # fmt: skip
+    fake, client = world([output, gen(*RECOMMEND3)], db_result=lambda spec: make_result(spec, 2, 1, 0.0))
+    previous = interpretation(intent="refine", filters={"media": "movie"})
+    data = valid(post(client, body(query="한국 걸로", previousInterpretation=previous)))
+    state = data["interpretation"]
+    assert state["intent"] == "refine" and state["filters"]["media"] == "movie"  # 이전 조건을 그대로 잇는다
+    assert state["filters"]["countries"] == ["KR"]
+
+
+@pytest.mark.parametrize("detail", ["agree_unclear", "out_of_scope"])
+def test_non_search_answers_after_a_find_are_not_turned_into_a_recommendation(world, detail):
+    intent = "clarify" if detail == "agree_unclear" else "out_of_scope"
+    output = wire(intent=intent, detail_intent=detail, semantic_query="", clarify_question="어떤 작품을 찾으세요?",
+                  find_by="none", after_find="recommend")  # fmt: skip
+    fake, client = world([output])
+    data = valid(post(client, body(query="응", previousInterpretation=plot_state())))
+    assert data["responseType"] != "RECOMMEND" and fake.db_calls == []
 
 
 def test_describing_another_plot_starts_a_new_find_without_the_previous_conditions(world):
@@ -505,7 +669,7 @@ def test_a_change_after_the_not_applied_notice_is_applied_and_continues_the_find
     data = valid(post(client, payload))
     assert data["responseType"] == "RECOMMEND" and data["interpretation"]["intent"] == "title_search"
     assert data["interpretation"]["filters"]["countries"] == ["KR"]
-    assert data["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.3.1"
+    assert data["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.4.1"
 
 
 def test_search_function_v3_also_gets_an_empty_taste():
