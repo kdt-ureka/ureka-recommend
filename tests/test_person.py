@@ -302,6 +302,26 @@ class TestMarkedFollowup:
         state = marked(self.follow("송강호도 넣어줘", person), output)
         assert state["filters"]["people"] == [NFD_NAME, "송강호"] and state["filters"]["personRefs"] == [person]
 
+    @pytest.mark.parametrize("said", [NFD_NAME, unicodedata.normalize("NFC", NFD_NAME)])
+    def test_releasing_a_name_that_is_not_nfc_drops_the_pair(self, said):
+        person = {"personId": "4130529", "name": NFD_NAME}
+        output = wire(detail_intent="release", release=[drop("people", said)])
+        state = marked(self.follow("조찬현은 빼줘", person, genresAny=[28]), output)
+        assert "people" not in state["filters"] and "personRefs" not in state["filters"]
+        assert "filters.personRefs" not in state["conditionSources"]
+
+    def test_releasing_one_of_two_keeps_the_other_name_that_is_not_nfc(self):
+        person = {"personId": "4130529", "name": NFD_NAME}
+        output = wire(detail_intent="release", release=[drop("people", "Michael Paré")])
+        state = marked(self.follow("Michael Paré는 빼줘", PARE, person), output)
+        assert state["filters"]["people"] == [NFD_NAME] and state["filters"]["personRefs"] == [person]
+
+    def test_releasing_the_name_that_is_not_nfc_keeps_the_other(self):
+        person = {"personId": "4130529", "name": NFD_NAME}
+        output = wire(detail_intent="release", release=[drop("people", "조찬현")])
+        state = marked(self.follow("조찬현은 빼줘", PARE, person), output)
+        assert state["filters"]["people"] == ["Michael Paré"] and state["filters"]["personRefs"] == [PARE]
+
     def test_starting_over_drops_the_pair(self):
         output = wire(intent="recommend", detail_intent="restart", set=[put("genres_any", "액션")])
         state = marked(self.follow("처음부터 다시, 액션 영화로"), output)

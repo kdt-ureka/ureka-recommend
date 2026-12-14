@@ -1090,12 +1090,20 @@ def without_person_refs(request: RagRequest) -> RagRequest:
 
     해석 단계의 기존 코드는 이 칸을 보지 않는다. 짝은 조건이 아니라 `people`에 딸린 표시라서, 해석이 끝난 뒤
     `with_person_refs`가 최종 인물 조건에 맞춰 다시 붙인다. 짝이 없는 요청은 그대로 돌려준다.
+
+    짝이 있는 이름은 해석 동안만 NFC로 맞춘다. 해석은 모델이 낸 이름을 NFC로 정리해 이전 이름과 글자 그대로
+    견주므로, 자모가 풀려 저장된 이름(NFD)을 그대로 두면 "그 사람은 빼줘"가 대상을 찾지 못한다. 받은 글자는
+    `with_person_refs`가 끝에서 되돌린다.
     """
     previous = request.previousInterpretation
     if previous is None or previous.filters.personRefs is None:
         return request
     data = previous.model_dump(exclude_unset=True)
-    data["filters"].pop("personRefs")
+    paired = {ref["name"] for ref in data["filters"].pop("personRefs")}
+    people = data["filters"].get("people") or []
+    composed = [unicodedata.normalize("NFC", name) if name in paired else name for name in people]
+    if len(set(composed)) == len(people):  # 표기만 다른 같은 이름이 따로 있으면 겹치므로 그대로 둔다
+        data["filters"]["people"] = composed
     data["conditionSources"].pop("filters.personRefs", None)
     return request.model_copy(update={"previousInterpretation": Interpretation.model_validate(data)})
 
