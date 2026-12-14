@@ -1150,7 +1150,6 @@ def interpreted(
         fresh = copy.copy(marks)
         fresh.detail_intent, fresh.intent = "new", "recommend"
         _, revised = apply_marks(request, fresh, labels)
-    leaving = False
     if (
         plot
         and after_find
@@ -1166,7 +1165,7 @@ def interpreted(
         fresh.detail_intent, fresh.intent = "new", "recommend"
         _, again = apply_marks(request, fresh, labels)
         if not again.mark_errors:
-            marks, revised, leaving = fresh, again, True
+            marks, revised = fresh, again
     held = bool(revised.mark_errors)  # 표시 오류: 이번 변경 전체를 보류한다(조건·출처·검색 문장·명시 판정 모두)
     # 조건을 바꾸지 않는 요청(같은 조건 다시·동의, 같은 값을 다시 말한 것 포함): 이전 필터와 문장을 그대로 둔다.
     # 같은 이름을 replace로 다시 말했다고 이름 없는 이전 값이 사라지면 안 된다
@@ -1215,9 +1214,11 @@ def interpreted(
     _, cleaned, said, question = base.clean(
         _raw_from_flat(revised.conditions, intent, marks.semantic_query, marks.clarify_question), zero_ok
     )
-    if leaving and (not said or _letters(said) == _letters(previous.semanticQuery)):
-        # 모델이 이전 줄거리를 검색 문장으로 그대로 썼거나 비웠다. 그대로 추천하면 찾던 작품과 비슷한 것만 나오므로
-        # 이번 사용자 문장을 검색 문장으로 쓴다(L-307 ②)
+    left_find = plot and after_find and restart and intent in ("recommend", "refine")
+    if left_find and (not said or _letters(said) == _letters(previous.semanticQuery)):
+        # 찾기를 떠나 일반 추천으로 돌아가는데 모델이 이전 줄거리를 검색 문장으로 그대로 썼거나 비웠다. 그대로
+        # 추천하면 찾던 작품과 비슷한 것만 나오므로 이번 사용자 문장을 검색 문장으로 쓴다(L-307 ②). 모델이 스스로
+        # 새 요청이라고 표시한 요청도 같다(12/14 처음 보는 문항에서 새 요청인데 이전 줄거리를 그대로 쓴 답이 있었다)
         said = (request.query or "").strip()
     runtime = {camel for camel, _ in RUNTIME_PAIRS}  # 시간 경계는 combine이 층으로 정한다
     kept = {key: value for key, value in previous.filters.model_dump(exclude_unset=True).items() if key not in runtime}

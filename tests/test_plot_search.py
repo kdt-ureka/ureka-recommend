@@ -433,6 +433,26 @@ def test_leaving_a_find_does_not_search_with_the_old_plot(world, semantic):
     assert data["interpretation"]["semanticQuery"] == "됐고 볼 만한 거 골라 줘"
 
 
+@pytest.mark.parametrize("detail", ["new", "restart"])
+def test_a_new_request_after_a_find_does_not_search_with_the_old_plot_either(world, detail):
+    """모델이 스스로 새 요청이라고 표시하고도 이전 줄거리를 검색 문장으로 쓰면 사용자 문장으로 검색한다."""
+    output = wire(intent="recommend", detail_intent=detail, semantic_query=PLOT, find_by="none", after_find="recommend")
+    fake, client = world([output, gen(*RECOMMEND3)], db_result=lambda spec: make_result(spec, 2, 1, 0.0))
+    data = valid(post(client, body(query="볼 만한 작품 몇 편만 골라 줘", previousInterpretation=plot_state())))
+    assert data["interpretation"]["intent"] == "recommend"
+    assert data["interpretation"]["semanticQuery"] == "볼 만한 작품 몇 편만 골라 줘"
+
+
+def test_a_new_request_after_a_recommendation_keeps_the_sentence_the_model_wrote(world):
+    """직전이 찾기가 아니면 이 규칙을 쓰지 않는다(일반 후속 요청은 지금과 같다)."""
+    output = wire(
+        intent="recommend", detail_intent="new", semantic_query="잔잔한 영화", find_by="none", after_find="none"
+    )
+    fake, client = world([output, gen(*RECOMMEND3)], db_result=lambda spec: make_result(spec, 2, 1, 0.0))
+    data = valid(post(client, body(query="아무거나 골라 줘", previousInterpretation=interpretation())))
+    assert data["interpretation"]["semanticQuery"] == "잔잔한 영화"
+
+
 def test_leaving_a_find_works_when_the_model_writes_recommend_with_a_same_again_mark(world):
     """모델이 intent는 recommend, 세부 의도는 다시 보여 주기로 어긋나게 써도 새 요청으로 돌아간다(12/14 실제 답)."""
     output = wire(intent="recommend", detail_intent="same_again", semantic_query=PLOT, find_by="none",
