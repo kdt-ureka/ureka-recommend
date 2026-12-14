@@ -1085,6 +1085,74 @@ def strip_episode(semantic: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def without_person_refs(request: RagRequest) -> RagRequest:
+    """이전 해석에서 `personRefs`(ID를 아는 인물의 짝)를 떼어 낸 요청.
+
+    해석 단계의 기존 코드는 이 칸을 보지 않는다. 짝은 조건이 아니라 `people`에 딸린 표시라서, 해석이 끝난 뒤
+    `with_person_refs`가 최종 인물 조건에 맞춰 다시 붙인다. 짝이 없는 요청은 그대로 돌려준다.
+
+    짝이 있는 이름은 해석 동안만 NFC로 맞춘다. 해석은 모델이 낸 이름을 NFC로 정리해 이전 이름과 글자 그대로
+    견주므로, 자모가 풀려 저장된 이름(NFD)을 그대로 두면 "그 사람은 빼줘"가 대상을 찾지 못한다. 받은 글자는
+    `with_person_refs`가 끝에서 되돌린다.
+    """
+    previous = request.previousInterpretation
+    if previous is None or previous.filters.personRefs is None:
+        return request
+    data = previous.model_dump(exclude_unset=True)
+    paired = {ref["name"] for ref in data["filters"].pop("personRefs")}
+    people = data["filters"].get("people") or []
+    composed = [unicodedata.normalize("NFC", name) if name in paired else name for name in people]
+    if len(set(composed)) == len(people):  # 표기만 다른 같은 이름이 따로 있으면 겹치므로 그대로 둔다
+        data["filters"]["people"] = composed
+    data["conditionSources"].pop("filters.personRefs", None)
+    return request.model_copy(update={"previousInterpretation": Interpretation.model_validate(data)})
+
+
+def with_person_refs(request: RagRequest, result: "Interpreted") -> "Interpreted":
+    """해석 결과에 `personRefs`를 정해 붙인다(공통 스키마 2절 "정해진 인물 전달", 3절). `request`는 떼기 전 요청이다.
+
+    짝의 출처는 둘뿐이다: 이번 요청의 `person`(첫 요청, 추천으로 해석됐을 때만) 또는 이전 해석의 `personRefs`.
+    최종 `people`에 이름이 남은 짝만 남긴다. 그래서 인물 조건을 유지하거나 더하면 남고, 풀거나 바꾸면 빠진다.
+    유지·해제·교체·추가의 판단은 그 환경의 후속 해석이 정한 `people`을 그대로 따른다.
+
+    이름은 받은 글자 그대로 둔다. 이어받는 길에 이름 정리(NFC)를 거쳐 표기만 달라진 같은 이름은 짝의 이름으로
+    되돌린다(검색 함수는 글자를 정규화하지 않아, 달라진 표기로는 그 인물을 찾지 못한다).
+    이번 변경을 적용하지 않는 안내(상한 초과·대상 불명)는 이전 해석을 그대로 돌려주므로 짝도 그대로다.
+    """
+    previous = request.previousInterpretation
+    if result.change_code is not None and previous is not None:
+        result.interpretation = previous.model_dump(exclude_unset=True)
+        return result
+    state = result.interpretation
+    before = previous.filters.model_dump(exclude_unset=True) if previous else {}
+    fresh = request.person is not None
+    if fresh:
+        refs = [request.person.model_dump()] if state["intent"] in ("recommend", "refine") else []
+    else:
+        refs = list(before.get("personRefs") or [])
+    if not refs:
+        return result
+    filters, sources = state["filters"], state["conditionSources"]
+    people = filters.get("people") or []
+    as_given = {unicodedata.normalize("NFC", ref["name"]): ref["name"] for ref in refs}
+    restored = list(dict.fromkeys(as_given.get(unicodedata.normalize("NFC", name), name) for name in people))
+    if restored != people:
+        filters["people"] = restored
+        if not fresh and before.get("people") == restored:
+            sources["filters.people"] = "PREVIOUS_INTERPRETATION"
+    kept = [ref for ref in refs if ref["name"] in restored]
+    if not kept:
+        return result
+    filters["personRefs"] = kept
+    inherited = not fresh and kept == before.get("personRefs")
+    sources["filters.personRefs"] = "PREVIOUS_INTERPRETATION" if inherited else "CURRENT_TEXT"
+    try:
+        Interpretation.model_validate(state)  # 짝을 붙인 뒤의 모양과 크기 상한을 다시 본다
+    except ValueError:
+        raise SearchError(502, "AI_UPSTREAM_ERROR") from None
+    return result
+
+
 def released_titles(request: RagRequest, filters: dict) -> list[str]:
     """직전 안내를 받은 뒤 이번 해석에서 기준 작품·제외 작품 어느 쪽에도 남지 않은 제목(해제된 조건)."""
     previous = request.previousInterpretation
@@ -1195,6 +1263,14 @@ def combine(request: RagRequest, intent: str, filters: dict) -> tuple[dict, dict
 async def interpret(
     app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime
 ) -> Interpreted:
+    """해석 단계. ID를 아는 인물의 짝(`personRefs`)은 떼어 두었다가 해석이 끝난 뒤 최종 인물 조건에 맞춰 붙인다."""
+    result = await _interpret(app, settings, without_person_refs(request), labels, deadline)
+    return with_person_refs(request, result)
+
+
+async def _interpret(
+    app: FastAPI, settings: Settings, request: RagRequest, labels: dict, deadline: datetime
+) -> Interpreted:
     from app import followup  # 변경 표시 경로. 이 모듈이 interpret를 가져다 쓰므로 여기서 가져온다
 
     if followup.applies(request, settings):
@@ -1278,6 +1354,10 @@ def _interpreted(
             previous.semanticQuery,
         )
     track["intent"] = intent
+    if request.person is not None and intent in ("recommend", "refine"):
+        # 정해진 인물(공통 스키마 2절): 해석이 뽑은 이름은 쓰지 않고 받은 이름 하나로 정한다. 모델 출력의 이름 정리
+        # (`_names`: NFC·공백)를 거치지 않게 여기서 넣는다. 검색 문장은 고치지 않는다
+        filters = {**filters, "people": [request.person.name]}
     if intent in ("recommend", "refine"):
         filters = hold_unsupported(request, filters)
     released = released_titles(request, filters)

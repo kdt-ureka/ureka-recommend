@@ -73,6 +73,9 @@ FILTER_FIELDS = {
 # 알린 칸만 retrieval이 넘기고(`exclusions_sendable`), 아니면 해석에만 남는다(공통 스키마 3절의 알려진 한계)
 EXCLUSION_FIELDS = {"countriesNone": "countries_none", "languagesNone": "languages_none"}
 EXCLUSION_FILTERS = tuple(EXCLUSION_FIELDS.values())
+# 해석에만 두고 검색 함수에는 보내지 않는 칸. `personRefs`는 `people` 가운데 ID를 아는 인물의 짝이다(공통 스키마 3절,
+# docs #191 1단계). 1단계의 검색은 `people`의 이름으로 하고, ID 검색은 검색 함수가 ID 조건을 받게 된 뒤다
+CARRIED_ONLY_FIELDS = ("personRefs",)
 # v2가 받지 않는 조건. 값이 남아 있으면 검색하지 않는다(조건을 임의로 빼지 않는다).
 # 정상 경로에서는 해석 단계가 먼저 거른다.
 UNSUPPORTED_FIELDS = ("referenceTitles", "excludeTitles", "scopeNote")
@@ -204,7 +207,9 @@ def build_filters(spec: SearchSpec) -> dict:
         value = source.get(name)
         if value is not None and value != []:
             raise violation("UNSUPPORTED_CONDITION_PRESENT")
-    unknown = set(source) - set(FILTER_FIELDS) - set(EXCLUSION_FIELDS) - set(UNSUPPORTED_FIELDS)
+    unknown = (
+        set(source) - set(FILTER_FIELDS) - set(EXCLUSION_FIELDS) - set(UNSUPPORTED_FIELDS) - set(CARRIED_ONLY_FIELDS)
+    )
     if unknown:
         raise violation("UNKNOWN_FILTER_KEY")
 

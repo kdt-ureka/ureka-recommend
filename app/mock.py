@@ -158,6 +158,26 @@ def respond(settings: Settings, request: RagRequest) -> dict:
         "messageCode": "M1" if count == 0 else ("M5" if fallback else None),
         "aiGenerated": bool(items) and not fallback,
         "shortage": count < 3,
-        "interpretation": _interpretation("recommend", query, effective, sources),
+        "interpretation": _person_applied(request, _interpretation("recommend", query, effective, sources)),
         "metadata": _metadata(count, searched=True),
+    }
+
+
+def _person_applied(request: RagRequest, state: dict) -> dict:
+    """정해진 인물(공통 스키마 2절 `person`)이 있으면 실제 모드와 같은 모양으로 담는다.
+
+    chat이 모의 recommend로도 `personRefs`의 저장과 다음 요청 전달을 시험할 수 있게 한다. 모의 응답은 이전 해석의
+    필터를 이어받지 않으므로(늘 빈 필터), 후속 요청의 응답에는 `personRefs`가 없다.
+    """
+    if request.person is None:
+        return state
+    ref = request.person.model_dump()
+    return {
+        **state,
+        "filters": {"people": [ref["name"]], "personRefs": [ref]},
+        "conditionSources": {
+            **state["conditionSources"],
+            "filters.people": "CURRENT_TEXT",
+            "filters.personRefs": "CURRENT_TEXT",
+        },
     }
