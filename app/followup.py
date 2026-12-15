@@ -64,23 +64,23 @@ EXCLUSION_NOT_APPLIED_VERSION = "interp-change-v1.2.1"  # v1.2의 규칙·예시
 # 줄거리 찾기(공통 스키마 5.2절)를 켠 환경의 규칙. v1.2에 응답 칸 `find_by`(제목으로 찾는지 줄거리로 찾는지)의 설명
 # 한 줄만 더했다(L-296). 배경 규칙은 두지 않는다: 이 프롬프트에 넣으면 나라·언어·제목 조건의 표시가 흔들렸다
 # (12/13 회귀). PLOT_SEARCH_ENABLED가 켜졌을 때만 쓴다(예시·문단은 같다)
-PLOT_PROMPT_VERSION = "interp-change-v1.3"
+PLOT_PROMPT_VERSION = "interp-change-v1.5"
 PLOT_RULES = (
     (Path(__file__).parent / "prompts" / f"{PLOT_PROMPT_VERSION}.txt")
     .read_text(encoding="utf-8")
     .replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
 )
-PLOT_NOT_APPLIED_VERSION = "interp-change-v1.3.1"  # v1.3의 규칙·예시 + v1.0.1의 문단
+PLOT_NOT_APPLIED_VERSION = "interp-change-v1.5.1"  # v1.5의 규칙·예시 + v1.0.1의 문단
 # 직전이 줄거리 찾기 결과인 요청에만 쓰는 규칙. v1.3에 응답 칸 `after_find`(찾기 뒤의 말이 찾기를 이어 가는지 추천을
 # 받으려는지)의 설명 한 줄만 더했다(L-307). 직전이 찾기가 아닌 후속 요청에는 쓰지 않는다: 모든 후속 요청에 칸과
 # 설명을 더했더니 찾기와 관계없는 문항의 표시가 바뀌었다(12/14 회귀 740행에서 6문항). 그 요청들은 v1.3 그대로다
-AFTER_FIND_PROMPT_VERSION = "interp-change-v1.4"
+AFTER_FIND_PROMPT_VERSION = "interp-change-v1.6"
 AFTER_FIND_RULES = (
     (Path(__file__).parent / "prompts" / f"{AFTER_FIND_PROMPT_VERSION}.txt")
     .read_text(encoding="utf-8")
     .replace("{GENRES}", ", ".join(genres.COMMON_GENRES))
 )
-AFTER_FIND_NOT_APPLIED_VERSION = "interp-change-v1.4.1"  # v1.4의 규칙·예시 + v1.0.1의 문단
+AFTER_FIND_NOT_APPLIED_VERSION = "interp-change-v1.6.1"  # v1.6의 규칙·예시 + v1.0.1의 문단
 # 직전이 줄거리 찾기 결과인 요청에만 모델 입력에 더하는 줄. 이전 해석을 수정 해석으로 보여 주므로
 # (`plot_search.as_refine`) 이 줄이 없으면 모델은 직전이 찾기였다는 것을 모른다
 AFTER_FIND_NOTE = "<이전 요청>줄거리로 작품 찾기</이전 요청>"
