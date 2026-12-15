@@ -158,6 +158,21 @@ def test_follow_up_prompt_v1_4_only_adds_the_after_find_line():
     assert "<이전 요청>" in added[0] and followup.AFTER_FIND_NOTE.startswith("<이전 요청>")
 
 
+def test_follow_up_prompts_v1_5_and_v1_6_only_change_the_people_line():
+    """v1.3 → v1.5, v1.4 → v1.6은 `people` 칸 설명 한 줄만 고쳤다. 나머지 줄은 순서까지 그대로다.
+
+    후속 해석이 제작사 이름("마블")을 인물 조건에 적어 0건이 되던 문제(12/15 prod 제보)를 막는 문장이다.
+    """
+    for before, after in (("interp-change-v1.3", "interp-change-v1.5"), ("interp-change-v1.4", "interp-change-v1.6")):
+        old = (PROMPTS / f"{before}.txt").read_text().splitlines()
+        new = (PROMPTS / f"{after}.txt").read_text().splitlines()
+        changed = [(a, b) for a, b in zip(old, new, strict=True) if a != b]
+        assert len(changed) == 1
+        was, now = changed[0]
+        assert was.startswith("- people:") and now.startswith(was)  # 기존 문장 뒤에 덧붙이기만 했다
+        assert "사람의 이름만" in now and "semantic_query" in now
+
+
 def test_new_prompts_are_used_only_when_the_switch_is_on():
     plain = RagRequest.model_validate(body())
     flagged = RagRequest.model_validate(body(previousInterpretation=interpretation(), previousChangeNotApplied=True))
@@ -175,8 +190,8 @@ def test_new_prompts_are_used_only_when_the_switch_is_on():
         followup.response_schema(True)["properties"]
     ) == {"find_by"}
     assert followup.response_schema(False, True) == followup.RESPONSE_SCHEMA
-    assert followup.prompt_version(plain, True, True) == "interp-change-v1.3"
-    assert followup.prompt_version(flagged, True, True) == "interp-change-v1.3.1"
+    assert followup.prompt_version(plain, True, True) == "interp-change-v1.5"
+    assert followup.prompt_version(flagged, True, True) == "interp-change-v1.5.1"
     assert followup.prompt_version(plain, True) == "interp-change-v1.2"
     assert followup.system(with_exclusions=True, plot=True).startswith(followup.PLOT_RULES)
     assert followup.system(with_exclusions=True, plot=True).removeprefix(followup.PLOT_RULES) == followup.system(
@@ -352,7 +367,7 @@ def test_show_three_more_keeps_finding_and_excludes_what_was_shown(world):
     assert data["interpretation"]["intent"] == "title_search" and data["interpretation"]["semanticQuery"] == PLOT
     assert fake.db_calls[0]["excluded_content_ids"] == shown and fake.db_calls[0]["ott_provider_ids"] == []
     assert data["metadata"]["promptVersions"] == {
-        "interpret": "interp-change-v1.4",
+        "interpret": "interp-change-v1.6",
         "generate": "find-v1",
         "backfill": None,
     }
@@ -390,8 +405,8 @@ def test_the_after_find_prompt_and_answer_field_are_used_only_right_after_a_find
     assert set(after["properties"]) - set(usual["properties"]) == {"after_find"}
     assert after["properties"]["after_find"]["enum"] == ["find", "recommend", "none"]
     assert after["required"] == [*usual["required"], "after_find"]
-    assert followup.prompt_version(plain, True, True, True) == "interp-change-v1.4"
-    assert followup.prompt_version(flagged, True, True, True) == "interp-change-v1.4.1"
+    assert followup.prompt_version(plain, True, True, True) == "interp-change-v1.6"
+    assert followup.prompt_version(flagged, True, True, True) == "interp-change-v1.6.1"
     assert followup.system(with_exclusions=True, plot=True, after_find=True).startswith(followup.AFTER_FIND_RULES)
     assert followup.system(with_exclusions=True, plot=True).startswith(followup.PLOT_RULES)
     # 스위치가 꺼져 있거나 제외 칸 형식이 아니면 직전이 찾기여도 지금 것 그대로다
@@ -405,7 +420,7 @@ def test_a_follow_up_that_is_not_after_a_find_is_sent_exactly_as_before(world):
     fake, client = world([wire(find_by="none"), gen(*RECOMMEND3)], db_result=lambda spec: make_result(spec, 2, 1, 0.0))
     data = valid(post(client, body(query="다른 거", previousInterpretation=interpretation())))
     call = fake.gemini_calls[0]
-    assert data["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.3"
+    assert data["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.5"
     assert call["generationConfig"]["responseSchema"] == followup.PLOT_RESPONSE_SCHEMA
     assert system_of(fake).startswith(followup.PLOT_RULES) and "after_find" not in system_of(fake)
     assert "<이전 요청>" not in user_of(fake)
@@ -447,7 +462,7 @@ def test_a_recommendation_request_after_a_find_leaves_the_find(world):
     assert "media" not in state["filters"] and "countries" not in state["filters"]  # 찾기의 조건을 잇지 않는다
     assert state["filters"]["genresAny"]  # 이번 문장이 말한 장르만
     assert data["metadata"]["promptVersions"] == {
-        "interpret": "interp-change-v1.4",
+        "interpret": "interp-change-v1.6",
         "generate": "gen-v4.4.1",
         "backfill": None,
     }
@@ -669,7 +684,7 @@ def test_a_change_after_the_not_applied_notice_is_applied_and_continues_the_find
     data = valid(post(client, payload))
     assert data["responseType"] == "RECOMMEND" and data["interpretation"]["intent"] == "title_search"
     assert data["interpretation"]["filters"]["countries"] == ["KR"]
-    assert data["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.4.1"
+    assert data["metadata"]["promptVersions"]["interpret"] == "interp-change-v1.6.1"
 
 
 def test_search_function_v3_also_gets_an_empty_taste():
