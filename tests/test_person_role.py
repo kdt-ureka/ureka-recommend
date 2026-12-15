@@ -137,6 +137,28 @@ def test_people_is_omitted_when_only_directors_remain():
     assert "people" not in sent and sent["person_credits"] == [CREDIT]  # 함수는 빈 배열을 거절한다
 
 
+@pytest.mark.parametrize(
+    "director,written",
+    [
+        ("봉준호", "봉 준호"),
+        ("Russell Mulcahy", "russell mulcahy"),
+        ("Russell Mulcahy", "RussellMulcahy"),
+    ],
+)
+def test_the_same_name_written_differently_is_not_searched_by_name(director, written):
+    """검색 함수는 띄어쓰기와 대소문자를 무시하고 이름을 견준다. 표기만 다른 감독 이름이 남으면 이름으로도 찾는다."""
+    ref = {"personId": "21684", "name": director, "role": "DIRECTOR"}
+    sent = v3_body({"people": [director, written, "송강호"], "personRefs": [ref]})["filters"]
+    assert sent["people"] == ["송강호"] and sent["person_credits"] == [CREDIT]
+    only = v3_body({"people": [director, written], "personRefs": [ref]})["filters"]
+    assert "people" not in only
+
+
+def test_a_different_person_with_a_similar_name_is_still_searched_by_name():
+    sent = v3_body({"people": ["봉준호", "봉준수"], "personRefs": [DIRECTOR]})["filters"]
+    assert sent["people"] == ["봉준수"]
+
+
 def test_two_directors_keep_the_order_of_the_pairs():
     second = {"personId": "5", "name": "박찬욱", "role": "DIRECTOR"}
     sent = v3_body({"people": ["박찬욱", "봉준호"], "personRefs": [DIRECTOR, second]})["filters"]
@@ -350,6 +372,14 @@ class TestMarkedFollowup:
         assert state["filters"]["people"] == ["봉준호", "송강호"] and state["filters"]["personRefs"] == [DIRECTOR]
         sent = v3_body(state["filters"])["filters"]
         assert sent["people"] == ["송강호"] and sent["person_credits"] == [CREDIT]
+
+    def test_the_model_adding_the_same_name_with_a_space_does_not_reopen_the_name_search(self):
+        """해석 AI가 감독 이름을 띄어쓰기만 다르게 더해도, 검색 입력에는 이름 조건이 생기지 않는다."""
+        output = wire(detail_intent="change", set=[add("people", "봉 준호")])
+        state = marked(self.follow("봉 준호 출연작도 보여줘"), output)
+        assert state["filters"]["people"] == ["봉준호", "봉 준호"]  # 해석은 모델이 낸 대로 둔다
+        sent = v3_body(state["filters"])["filters"]
+        assert sent["person_credits"] == [CREDIT] and "people" not in sent
 
     @pytest.mark.parametrize(
         "output",

@@ -249,6 +249,11 @@ def build_filters(spec: SearchSpec) -> dict:
     return with_person_credits(filters, source.get("personRefs") or [])
 
 
+def name_key(name: str) -> str:
+    """검색 함수가 인물 이름을 견주는 모양: 띄어쓰기를 지우고 소문자로. 글자 정규화(NFC)는 하지 않는다."""
+    return WHITESPACE.sub("", name).lower()
+
+
 def directed(refs: list) -> list[dict]:
     """감독 역할이 있는 짝(공통 스키마 2절 "감독 역할 `role`")."""
     return [ref for ref in refs if isinstance(ref, dict) and ref.get("role") in CREDIT_ROLES]
@@ -259,12 +264,15 @@ def with_person_credits(filters: dict, refs: list) -> dict:
 
     이름도 함께 보내면 함수가 이름으로도 찾아, 그 인물이 출연만 한 작품과 이름이 같은 다른 사람의 작품이 통과한다.
     이름을 빼고 남는 이름이 없으면 `people`을 생략한다(함수는 빈 배열을 거절한다). 역할이 없는 짝은 손대지 않는다.
+    해석의 `people`은 그대로 둔다: 검색 입력에서만 뺀다.
     """
     credited = directed(refs)
     if not credited:
         return filters
-    names = {ref["name"] for ref in credited}
-    rest = [name for name in filters.get("people", []) if name not in names]
+    # 함수는 이름을 띄어쓰기와 대소문자를 무시하고 견준다(V31의 `lower(regexp_replace(name, '\s', '', 'g'))`).
+    # 같은 기준으로 빼야 표기만 다른 감독 이름("봉 준호")이 이름 조건으로 남아 함께 검색되지 않는다
+    names = {name_key(ref["name"]) for ref in credited}
+    rest = [name for name in filters.get("people", []) if name_key(name) not in names]
     out = {key: value for key, value in filters.items() if key != "people"}
     if rest:
         out["people"] = rest
