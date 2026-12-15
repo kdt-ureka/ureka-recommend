@@ -1140,7 +1140,7 @@ def with_person_refs(request: RagRequest, result: "Interpreted") -> "Interpreted
     before = previous.filters.model_dump(exclude_unset=True) if previous else {}
     fresh = request.person is not None
     if fresh:
-        refs = [request.person.model_dump()] if state["intent"] in ("recommend", "refine") else []
+        refs = [request.person.model_dump(exclude_unset=True)] if state["intent"] in ("recommend", "refine") else []
     else:
         refs = list(before.get("personRefs") or [])
     if not refs:

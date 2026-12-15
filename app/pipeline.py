@@ -137,6 +137,10 @@ async def run(app: FastAPI, settings: Settings, request: RagRequest, deadline: d
         return checked(
             await retrieval.search_and_recommend(app, settings, request, interpreted, labels, deadline), deadline
         )
+    if request.person is not None:
+        # 감독으로 지정된 인물인데 이 환경이 인물 ID 조건을 지원하지 않으면, 해석 AI를 부르기 전에 끝낸다
+        # (공통 스키마 2절 "감독 역할 `role`"). 후속 요청은 해석을 마친 뒤 검색 직전에 같은 확인을 한다
+        retrieval.require_credits(app, settings, [request.person.model_dump(exclude_unset=True)])
     labels = await catalog.labels(app, settings, deadline)
     # 이전 해석이 줄거리 찾기 해석이면 해석 단계에는 수정 해석으로 보인 요청을 넘긴다(안내 전달·복원·상한 규칙이
     # 같게 적용된다, 5.2절). 스위치가 꺼져 있으면 그대로 일반 해석으로 이어 처리한다

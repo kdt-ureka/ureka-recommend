@@ -219,9 +219,9 @@ def test_the_request_path_rechecks_with_the_live_probe(world_v3, monkeypatch):  
     probe(monkeypatch, BOTH)
     real_fetch = retrieval.SearchV2Source.fetch
 
-    async def fetch_after_probe_failed(self, spec, deadline, exclusions_now=None):
+    async def fetch_after_probe_failed(self, spec, deadline, exclusions_now=None, **rest):
         app.state.search_probe.fatal = True  # 임베딩 전에 고른 뒤 점검이 위반을 확인함
-        return await real_fetch(self, spec, deadline, exclusions_now=exclusions_now)
+        return await real_fetch(self, spec, deadline, exclusions_now=exclusions_now, **rest)
 
     monkeypatch.setattr(retrieval.SearchV2Source, "fetch", fetch_after_probe_failed)
     data = valid(post(client, body(query="더 보여 줘", previousInterpretation=previous_excluding())))
