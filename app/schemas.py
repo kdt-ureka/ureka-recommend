@@ -113,6 +113,9 @@ class PersonRef(StrictModel):
 
     personId: Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,17}$")]
     name: Annotated[str, StringConstraints(min_length=1, max_length=100)]
+    # 감독으로 제안된 인물에만 있다(공통 스키마 2절 "감독 역할 `role`", docs #191 2단계의 첫 적용). 있으면 그 인물이
+    # 연출한 영화만 찾는다. 없는 짝은 지금처럼 이름으로 찾는다. 명시 null은 받지 않는다
+    role: Literal["DIRECTOR"] = None  # type: ignore[assignment]
 
     @field_validator("name")
     @classmethod
@@ -120,6 +123,12 @@ class PersonRef(StrictModel):
         if value != value.strip():
             raise ValueError("Person name has surrounding whitespace")
         return value
+
+    @model_validator(mode="after")
+    def role_not_null(self) -> Self:
+        if "role" in self.model_fields_set and self.role is None:
+            raise ValueError("Null person role")
+        return self
 
 
 class Filters(StrictModel):

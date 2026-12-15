@@ -7,6 +7,7 @@
 남아 있으면 어댑터(search_v2.py)가 임베딩·DB 호출 전에 503으로 끝낸다.
 """
 
+import logging
 import unicodedata
 from datetime import datetime
 
@@ -20,7 +21,17 @@ from app.genres import MOVIE_IDS, TV_EXTRA_IDS
 from app.interpret import Interpreted
 from app.recommend import recommend
 from app.schemas import Interpretation, RagRequest
-from app.search_v2 import EXCLUSION_FIELDS, TITLE_CAPABILITIES, SearchV2Source, contract_for, titles_sendable
+from app.search_v2 import (
+    EXCLUSION_FIELDS,
+    PERSON_CREDITS,
+    TITLE_CAPABILITIES,
+    SearchV2Source,
+    contract_for,
+    directed,
+    titles_sendable,
+)
+
+logger = logging.getLogger(__name__)
 
 GENRE_MIN = 3  # 장르 추천은 유효한 장르를 최소 3개 고른다(정본 "사용자 선택 장르 최소3 규칙")
 SEMANTIC_MAX = 2000
@@ -188,6 +199,24 @@ def exclusions_sendable(app: FastAPI, settings: Settings) -> frozenset[str]:
     return frozenset(camel for camel, snake in EXCLUSION_FIELDS.items() if snake in supported)
 
 
+def credits_supported(app: FastAPI, settings: Settings) -> bool:
+    """이 환경의 검색 함수가 인물 ID 조건(`person_credits`, v3 정의서 3.5절)을 받는가.
+
+    검색 함수 v3를 부르고, 지금 유효한 준비 점검에서 함수가 그 조건 이름을 알려 왔을 때만 참이다."""
+    return contract_for(settings).version == 3 and PERSON_CREDITS in readiness.search_capabilities(app)
+
+
+def require_credits(app: FastAPI, settings: Settings, refs: list) -> None:
+    """감독으로 지정된 인물이 있는데 인물 ID 조건을 보낼 수 없는 환경이면 검색하지 않고 503으로 끝낸다.
+
+    감독 조건만 빼거나 이름 검색으로 바꾸지 않는다: 그 감독이 연출하지 않은 작품이 추천된다(공통 스키마 2절
+    "감독 역할 `role`"의 "지원하지 않는 환경"). 감독 제안은 이 조건을 지원하는 환경에서만 켠다.
+    """
+    if directed(refs) and not credits_supported(app, settings):
+        logger.error("person role received but person_credits is not supported here")
+        raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+
+
 def build_spec(
     request: RagRequest,
     interpreted: Interpreted,
@@ -244,6 +273,7 @@ async def search_and_recommend(
     """v2 검색으로 후보를 받아 기존 선택·이유·보충에 넘긴다(계약 검증·마감 확인은 pipeline.checked).
 
     send_titles는 이 요청이 기준 작품·제목 제외를 검색 함수에 넘기는지다(title_search_supported의 결과)."""
+    require_credits(app, settings, interpreted.interpretation["filters"].get("personRefs") or [])
     send_exclusions = exclusions_sendable(app, settings)
     spec = build_spec(
         request,
@@ -253,7 +283,10 @@ async def search_and_recommend(
         send_exclusions=send_exclusions,
     )
     candidates = await SearchV2Source(app, settings).fetch(
-        spec, deadline, exclusions_now=lambda: exclusions_sendable(app, settings)
+        spec,
+        deadline,
+        exclusions_now=lambda: exclusions_sendable(app, settings),
+        credits_now=lambda: credits_supported(app, settings),
     )
     return await recommend(app, settings, request, interpreted, candidates, deadline, labels)
 
@@ -270,6 +303,7 @@ async def search_and_find(
     """줄거리 찾기(공통 스키마 5.2절): 취향·OTT 없이 같은 검색 함수로 후보를 받아 관련도 1~3위에 문구를 붙인다.
 
     사용자가 말한 조건의 필터, 확정 제외, 같은 collection 제외는 일반 추천과 같다(`build_spec`)."""
+    require_credits(app, settings, interpreted.interpretation["filters"].get("personRefs") or [])
     send_exclusions = exclusions_sendable(app, settings)
     spec = build_spec(
         request,
@@ -279,6 +313,9 @@ async def search_and_find(
         send_exclusions=send_exclusions,
     ).model_copy(update=plot_search.search_spec_update())
     candidates = await SearchV2Source(app, settings).fetch(
-        spec, deadline, exclusions_now=lambda: exclusions_sendable(app, settings)
+        spec,
+        deadline,
+        exclusions_now=lambda: exclusions_sendable(app, settings),
+        credits_now=lambda: credits_supported(app, settings),
     )
     return await plot_search.find(app, settings, request, interpreted, candidates, deadline)

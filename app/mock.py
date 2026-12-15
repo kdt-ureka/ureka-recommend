@@ -171,7 +171,7 @@ def _person_applied(request: RagRequest, state: dict) -> dict:
     """
     if request.person is None:
         return state
-    ref = request.person.model_dump()
+    ref = request.person.model_dump(exclude_unset=True)
     return {
         **state,
         "filters": {"people": [ref["name"]], "personRefs": [ref]},

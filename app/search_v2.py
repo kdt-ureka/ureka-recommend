@@ -73,9 +73,15 @@ FILTER_FIELDS = {
 # 알린 칸만 retrieval이 넘기고(`exclusions_sendable`), 아니면 해석에만 남는다(공통 스키마 3절의 알려진 한계)
 EXCLUSION_FIELDS = {"countriesNone": "countries_none", "languagesNone": "languages_none"}
 EXCLUSION_FILTERS = tuple(EXCLUSION_FIELDS.values())
-# 해석에만 두고 검색 함수에는 보내지 않는 칸. `personRefs`는 `people` 가운데 ID를 아는 인물의 짝이다(공통 스키마 3절,
-# docs #191 1단계). 1단계의 검색은 `people`의 이름으로 하고, ID 검색은 검색 함수가 ID 조건을 받게 된 뒤다
+# 검색 조건 이름으로 그대로 옮기지 않는 칸. `personRefs`는 `people` 가운데 ID를 아는 인물의 짝이다(공통 스키마 3절,
+# docs #191). 역할이 없는 짝은 검색에 보내지 않고 `people`의 이름으로 찾는다(1단계). 감독 역할이 있는 짝만
+# `build_filters`가 `person_credits`로 바꿔 보낸다(v3 정의서 3.5절)
 CARRIED_ONLY_FIELDS = ("personRefs",)
+# 인물 ID 조건(v3 정의서 3.5절, docs #191). v3 함수만 알고, 그 환경의 함수가 이름을 알린 때만 쓴다
+# (retrieval.credits_supported). 제외 조건과 달리 못 보내는 환경에서는 빼고 검색하지 않고 503으로 끝낸다
+PERSON_CREDITS = "person_credits"
+CREDIT_ROLES = {"DIRECTOR": "director"}  # 해석의 역할 → 검색 함수의 역할
+PERSON_ID_FORMAT = re.compile(r"[1-9][0-9]{0,17}")
 # v2가 받지 않는 조건. 값이 남아 있으면 검색하지 않는다(조건을 임의로 빼지 않는다).
 # 정상 경로에서는 해석 단계가 먼저 거른다.
 UNSUPPORTED_FIELDS = ("referenceTitles", "excludeTitles", "scopeNote")
@@ -240,7 +246,30 @@ def build_filters(spec: SearchSpec) -> dict:
         if snake == "kids_safe" and value is False:
             continue  # false는 조건을 적용하지 않은 것이다(보내지 않는다)
         filters[snake] = value
-    return filters
+    return with_person_credits(filters, source.get("personRefs") or [])
+
+
+def directed(refs: list) -> list[dict]:
+    """감독 역할이 있는 짝(공통 스키마 2절 "감독 역할 `role`")."""
+    return [ref for ref in refs if isinstance(ref, dict) and ref.get("role") in CREDIT_ROLES]
+
+
+def with_person_credits(filters: dict, refs: list) -> dict:
+    """감독으로 지정된 인물을 이름 조건에서 빼고 인물 ID 조건으로 보낸다(v3 정의서 3.5절).
+
+    이름도 함께 보내면 함수가 이름으로도 찾아, 그 인물이 출연만 한 작품과 이름이 같은 다른 사람의 작품이 통과한다.
+    이름을 빼고 남는 이름이 없으면 `people`을 생략한다(함수는 빈 배열을 거절한다). 역할이 없는 짝은 손대지 않는다.
+    """
+    credited = directed(refs)
+    if not credited:
+        return filters
+    names = {ref["name"] for ref in credited}
+    rest = [name for name in filters.get("people", []) if name not in names]
+    out = {key: value for key, value in filters.items() if key != "people"}
+    if rest:
+        out["people"] = rest
+    out[PERSON_CREDITS] = [{"person_id": ref["personId"], "role": CREDIT_ROLES[ref["role"]]} for ref in credited]
+    return out
 
 
 def titles_sendable(filters: dict) -> bool:
@@ -259,6 +288,21 @@ def titles_sendable(filters: dict) -> bool:
 
 def valid_title(title: object) -> bool:
     return isinstance(title, str) and len(title) <= TITLE_MAX_LENGTH and bool(WHITESPACE.sub("", title))
+
+
+def valid_credits(value: object) -> bool:
+    """인물 ID 조건의 형식(v3 정의서 3.5절): 1~100개, `{person_id, role?}`, 같은 ID는 한 번만."""
+    if not isinstance(value, list) or not 1 <= len(value) <= 100:
+        return False
+    for item in value:
+        if not isinstance(item, dict) or not {"person_id"} <= set(item) <= {"person_id", "role"}:
+            return False
+        if not isinstance(item["person_id"], str) or not PERSON_ID_FORMAT.fullmatch(item["person_id"]):
+            return False
+        if "role" in item and item["role"] not in CREDIT_ROLES.values():
+            return False
+    ids = [item["person_id"] for item in value]
+    return len(set(ids)) == len(ids)
 
 
 def title_key(title: str) -> str:
@@ -398,7 +442,7 @@ def validate_body(body: dict, contract: Contract = V2) -> None:
     if not isinstance(version, str) or not version.strip() or len(version) > 100:
         raise violation("VERSION_LENGTH")
     f = body["filters"]
-    if not isinstance(f, dict) or set(f) - SNAKE_FILTERS:
+    if not isinstance(f, dict) or set(f) - SNAKE_FILTERS - {PERSON_CREDITS}:
         raise violation("FILTER_KEYS")
     if "media" in f and f["media"] not in MEDIA_VALUES:
         raise violation("MEDIA_VALUE")
@@ -423,6 +467,11 @@ def validate_body(body: dict, contract: Contract = V2) -> None:
         raise violation("PEOPLE_FILTER")
     if contract.version != 3 and any(key in f for key in EXCLUSION_FILTERS):
         raise violation("EXCLUSION_ON_V2")  # v2 함수는 제외 조건을 모른다. 넘길지는 retrieval이 정한다
+    if PERSON_CREDITS in f:
+        if contract.version != 3:
+            raise violation("PERSON_CREDITS_ON_V2")  # v2 함수는 인물 ID 조건을 모른다. 빼고 검색하지 않는다
+        if not valid_credits(f[PERSON_CREDITS]):
+            raise violation("PERSON_CREDITS_FILTER")
     for excluded, included, form in EXCLUSION_PAIRS:
         if excluded not in f:
             continue
@@ -787,8 +836,17 @@ def check_evidence(key: str, value: object, row: dict, body: dict) -> bool:
         return value == "ALL" and row["rating"] == "ALL"
     if key == "languages":
         return value == [row["original_language"]] and row["original_language"] in f[key]  # 작품의 원어와 같은 값만
-    if key in ("countries", "people"):
+    if key == "countries":
         return str_list(value) and bool(value) and set(value) <= set(f[key])
+    if key == "people":
+        # 인물 ID 조건과 함께 보낸 요청에서는 작품이 한쪽에만 맞을 수 있어 빈 배열도 온다(v3 정의서 3.5절).
+        # 둘 다 비었는지는 check_row가 본다
+        return str_list(value) and (bool(value) or PERSON_CREDITS in f) and set(value) <= set(f[key])
+    if key == PERSON_CREDITS:
+        # 요청한 항목 가운데 이 작품과 일치한 항목을 받은 모양 그대로, 요청 순서로 돌려준다
+        if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+            return False
+        return value == [item for item in f[key] if item in value] and (bool(value) or "people" in f)
     if key == "ott_provider_ids":
         return str_list(value) and bool(value) and set(value) <= set(body["ott_provider_ids"])
     if key == "excluded_content_ids":
@@ -858,6 +916,8 @@ def check_row(row: object, slot: str, body: dict, applied: set[str]) -> Candidat
         raise violation("EVIDENCE_KEYS")
     if not all(check_evidence(key, evidence[key], row, body) for key in applied):
         raise violation("EVIDENCE_VALUE")
+    if PERSON_CREDITS in applied and "people" in applied and not (evidence["people"] or evidence[PERSON_CREDITS]):
+        raise violation("EVIDENCE_PEOPLE_EMPTY")  # 통과한 작품은 이름과 인물 ID 가운데 하나 이상에 맞는다
     if (row["media_type"] == "tv") != (row["tv_kind"] is not None):
         raise violation("TV_KIND")
     fields = {key: row[key] for key in CANDIDATE_FIELDS}
@@ -1087,12 +1147,19 @@ class SearchV2Source:
         return getattr(self.app.state, "mapping_rules", None) or load_rules(self.settings)
 
     async def fetch(
-        self, spec: SearchSpec, deadline: datetime, exclusions_now: Callable[[], frozenset[str]] | None = None
+        self,
+        spec: SearchSpec,
+        deadline: datetime,
+        exclusions_now: Callable[[], frozenset[str]] | None = None,
+        credits_now: Callable[[], bool] | None = None,
     ) -> CandidateSet:
         """exclusions_now는 지금 넘겨도 되는 제외 칸(retrieval.exclusions_sendable)을 다시 묻는 함수다.
 
         넘길 칸은 임베딩 전에 정하지만, 그 사이 준비 점검이 실패하거나 오래되면 더는 넘기지 않는다. 함수를 부르기
         직전에 다시 물어 빠진 칸만 입력에서 뺀다(새로 더하지 않는다). 질의 문장은 같아 다시 임베딩하지 않는다.
+
+        credits_now는 지금 인물 ID 조건을 보내도 되는지(retrieval.credits_supported)를 다시 묻는 함수다. 안 되면
+        제외 칸처럼 빼지 않고 503으로 끝낸다: 빼면 감독이 연출하지 않은 작품이 나간다(v3 정의서 3.5절).
         """
         remaining(deadline)  # 이미 지났으면 504
         rules, contract = self.rules(), contract_for(self.settings)
@@ -1106,6 +1173,8 @@ class SearchV2Source:
             if stale:
                 kept = {key: value for key, value in spec.filters.items() if key not in stale}
                 body = build_search_spec(spec.model_copy(update={"filters": kept}), rules, contract)
+        if PERSON_CREDITS in body["filters"] and credits_now is not None and not credits_now():
+            raise violation("PERSON_CREDITS_UNSUPPORTED")
         started = time.monotonic()
         raw = await call_function(self.settings, vector, body, deadline)
         searched = stage(started, 1)
