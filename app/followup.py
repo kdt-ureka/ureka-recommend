@@ -1219,6 +1219,20 @@ def gone_expressions(
     return names, remaining, gone
 
 
+def with_dropped_titles(
+    gone: tuple[list[str], list[str], dict], revised: revise.Revised
+) -> tuple[list[str], list[str], dict]:
+    """이어 가지 않아 푼 기준 작품의 제목은 제목 제외에 남아 있어도 검색 문장에서 지운다(이슈 #125).
+
+    제목 제외는 그 작품이 다시 추천되지 않게 남긴 것이다(`without_subject`). 검색 문장에 제목이 남으면 풀린 기준 작품과
+    비슷한 작품을 계속 찾는다. 모델이 검색 문장을 새로 쓰지 않고 이전 문장이 이어지는 요청('같은 조건 다시')에서 생긴다.
+    """
+    names, remaining, runtime = gone
+    titles = list(revised.changes.get("released", {}).get("referenceTitles") or [])
+    kept = [name for name in remaining if name not in titles]
+    return list(dict.fromkeys([*names, *titles])), kept, runtime
+
+
 def _semantic(
     said: str,
     revised: revise.Revised,
@@ -1293,7 +1307,9 @@ def interpreted(
         dropped = len(checked.releases) != len(first.releases)  # 근거가 없거나 인용문 안이라 버린 해제가 있다
         checked = ignore_absent_exclusions(checked, previous_flat(previous), dropped=dropped)
     # 이전 조건의 인물·기준 작품을 이번 말이 이어 가지 않는다는 답이면 그 둘만 푼다(답이 없으면 아무것도 하지 않는다)
+    before_subject = checked
     checked = without_subject(checked, subject, previous_flat(previous))
+    subject_dropped = checked is not before_subject
     marks, revised = apply_marks(request, settle(checked), labels)
     if plot and marks.detail_intent == "title_search" and not revised.mark_errors:
         # 줄거리 찾기(5.2절): 다른 작품을 새로 찾는 말은 새 요청처럼 이번 문장의 조건만으로 시작한다. 조건 계산에만
@@ -1403,6 +1419,8 @@ def interpreted(
         # 문장 정리는 최종 병합 뒤에 한다. 병합 전에 정하면 최종 수정이 남긴 값의 표현까지 지운다
         nothing = ([], [], {"min": set(), "max": set(), "left": {}, "before": {"min": set(), "max": set()}})
         gone = nothing if restart else gone_expressions(request, marks, revised, effective, labels)
+        if subject_dropped:
+            gone = with_dropped_titles(gone, revised)
         semantic = _semantic(said, revised, previous, restart, intent, gone)
     state = {
         "schemaVersion": "interpretation-v1",

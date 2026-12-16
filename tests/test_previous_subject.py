@@ -297,3 +297,22 @@ def test_the_same_conditions_again_with_keep_changes_nothing(world):  # noqa: F8
     data = valid(post(client, body(query="다른 거 추천해줘", previousInterpretation=previous)))
     assert data["interpretation"]["filters"]["people"] == [ACTOR]
     assert fake.db_calls[0]["filters"]["people"] == [ACTOR]
+
+
+def test_a_dropped_reference_title_leaves_the_search_sentence_too(world, titles):  # noqa: F811
+    """이전 문장이 이어지는 요청에서도 풀린 기준 작품의 제목은 검색 문장에 남지 않는다(제목 제외는 남는다)."""
+    output = wire(intent="refine", detail_intent="same_again", set=[], semantic_query=f"{TITLE}과 비슷한 영화",
+                  find_by="none")  # fmt: skip
+    fake, client = world([output, {"answer": "drop"}], db_result=results, reference_title_search_enabled=True)
+    previous = state(semantic=f"{TITLE}과 비슷한 영화", referenceTitles=[TITLE], excludeTitles=[TITLE], media="movie")
+    data = valid(post(client, body(query="영화 추천해줄래요", previousInterpretation=previous)))
+    filters = data["interpretation"]["filters"]
+    assert "referenceTitles" not in filters and filters["excludeTitles"] == [TITLE]
+    assert TITLE not in data["interpretation"]["semanticQuery"] and TITLE not in fake.embed_texts[0]
+
+
+def test_only_the_dropped_reference_titles_are_added_to_the_names_to_strip():
+    gone = (["밤의 해안도로"], [TITLE, "곽이든"], {"min": set()})
+    revised = revise.Revised({}, {"released": {"referenceTitles": [TITLE], "people": [ACTOR]}}, "applied")
+    names, remaining, runtime = followup.with_dropped_titles(gone, revised)
+    assert names == ["밤의 해안도로", TITLE] and remaining == ["곽이든"] and runtime is gone[2]
