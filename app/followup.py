@@ -19,19 +19,18 @@
 """
 
 import asyncio
-import contextlib
 import copy
 import functools
 import itertools
 import json
 import re
 import unicodedata
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import FastAPI
 
-from app import condition_notice, conditions, exclusions, genres, prompt_examples, revise
+from app import condition_notice, conditions, exclusions, genres, llm_metrics, prompt_examples, revise
 from app import interpret as base
 from app.config import Settings
 from app.errors import SearchError
@@ -100,6 +99,8 @@ SUBJECT_CHECK_SCHEMA = {
 }
 # 해석 호출이 끝난 뒤 이 호출을 더 기다리는 시간. 넘으면 답이 없는 것으로 본다(이전 인물·작품을 유지)
 SUBJECT_CHECK_GRACE_SECONDS = 1.0
+# 거둔 호출이 취소를 받고 끝나기를 기다리는 시간. 통신 취소는 바로 끝나므로 평소에는 닿지 않는다
+SUBJECT_CHECK_CLEANUP_SECONDS = 1.0
 # 모델이 "이어 가지 않는다"고 답했을 때 코드가 푸는 조건. 함께 말했던 다른 조건(시간·나라·제외 제목 등)은 그대로 둔다
 SUBJECT_FIELDS = ("people", "reference_titles")
 # 그 답을 적용하는 세부 의도: 조건을 바꾸거나 풀거나 다시 추천해 달라는 말. 이전과 같은 종류·장르만 다시 말한
@@ -142,11 +143,12 @@ async def subject_check(
 ) -> tuple[str | None, dict | None]:
     """이번 말이 이전 인물·기준 작품을 이어 가는지 모델에 묻는다. (답, 실행 기록)을 돌려준다.
 
-    한 번만 보낸다(재시도 없음). 실패하거나 허용 밖 값이면 답은 None이고, 부른 쪽은 지금처럼 유지한다. 이 호출의
-    실패로 추천을 실패시키지 않는다.
+    한 번만 보낸다(재시도 없음). 실패하거나 허용 밖 값이면 답은 None이고, 부른 쪽은 지금처럼 유지한다. 이 호출에서
+    무슨 오류가 나도(모델 오류가 아닌 예외 포함) 추천을 실패시키지 않는다. 취소(`CancelledError`)는 잡지 않는다.
+    지표에서는 해석과 다른 단계(`subject_check`)로 세고, 답을 기다리지 않고 거둔 호출은 실패가 아닌 `discarded`로 센다.
     """
-    once = settings.model_copy(update={"max_attempts": 1})
     try:
+        once = settings.model_copy(update={"max_attempts": 1})
         raw, metrics = await generate_json(
             app,
             once,
@@ -154,30 +156,72 @@ async def subject_check(
             subject_input(request),
             SUBJECT_CHECK_SCHEMA,
             deadline,
-            label=("subject_check", SUBJECT_CHECK_VERSION),
+            label=(llm_metrics.SUBJECT_CHECK, SUBJECT_CHECK_VERSION),
             trace_output=True,
+            unanswered_outcome=llm_metrics.DISCARDED,
         )
     except SearchError as exc:
         return None, exc.metrics
+    except Exception:  # noqa: BLE001 보조 호출의 어떤 오류도 추천을 실패시키지 않는다(답 없음으로 본다)
+        return None, None
     return base.previous_subject(raw), metrics
 
 
-async def subject_answer(task: asyncio.Task | None) -> tuple[str | None, dict | None]:
-    """해석 호출이 끝난 뒤 이어 가는지 묻는 호출의 답을 받는다. 정한 시간 안에 오지 않으면 거두고 답 없음으로 본다."""
+def uses_subject_answer(raw: object) -> bool:
+    """해석 결과가 이어 가는지 묻는 호출의 답을 쓸 수 있는 꼴인가. 아니면 그 답을 기다리지 않는다.
+
+    답을 적용하는 세부 의도는 `SUBJECT_DETAILS`뿐이다(`without_subject`). 해석이 그 밖의 알려진 세부 의도로 답했으면
+    뒤에서 이름이 `SUBJECT_DETAILS` 안으로 바뀌는 길이 없다(`settle`·`ignore_absent_exclusions`는 그 셋 사이에서만
+    바꾼다). 값이 없거나 모르는 값이면 기다린다(적용 여부는 `without_subject`가 정한다).
+    """
+    detail = raw.get("detail_intent") if isinstance(raw, dict) else None
+    return not (isinstance(detail, str) and detail in revise.OUTER and detail not in SUBJECT_DETAILS)
+
+
+async def subject_answer(task: asyncio.Task | None, deadline: datetime | None = None) -> tuple[str | None, dict | None]:
+    """해석 호출이 끝난 뒤 이어 가는지 묻는 호출의 답을 받는다. 정한 시간 안에 오지 않으면 답 없음으로 본다.
+
+    늦은 호출은 여기서 거두지 않는다. 부른 쪽이 `finally`에서 `discard`로 거둔다(요청이 취소돼도 같은 길로 정리된다).
+    이 호출이 낸 예외는 답 없음으로 본다. 기다리는 동안 요청이 취소되면 그 취소는 그대로 올라간다.
+    기다리는 시간은 요청 마감(`deadline`)을 넘지 않는다.
+    """
     if task is None:
         return None, None
-    done, _ = await asyncio.wait({task}, timeout=SUBJECT_CHECK_GRACE_SECONDS)
-    if not done:
-        await cancelled(task)
+    grace = SUBJECT_CHECK_GRACE_SECONDS
+    if deadline is not None:
+        grace = max(0.0, min(grace, (deadline - datetime.now(UTC)).total_seconds()))
+    done, _ = await asyncio.wait({task}, timeout=grace)
+    if not done or task.cancelled():
         return None, None
-    return task.result()
+    try:
+        return task.result()
+    except Exception:  # noqa: BLE001
+        return None, None
 
 
-async def cancelled(task: asyncio.Task | None) -> None:
-    if task is not None and not task.done():
+def _retrieve(task: asyncio.Task) -> None:
+    """끝난 작업의 예외를 읽어 둔다(읽지 않으면 '회수되지 않은 예외' 경고가 남는다). 취소된 작업에는 예외가 없다."""
+    if not task.cancelled():
+        task.exception()
+
+
+async def discard(task: asyncio.Task | None) -> None:
+    """이어 가는지 묻는 호출을 정리한다. 끝나지 않았으면 거두고 끝나기를 기다리며, 예외는 회수한다.
+
+    - `asyncio.wait`로 기다린다. `await task`와 달리 거둔 작업의 취소·예외가 올라오지 않으므로, 여기서 올라오는
+      `CancelledError`는 이 요청 자체의 취소(클라이언트 끊김, 요청 마감 `asyncio.timeout`)뿐이다. 삼키지 않는다.
+    - 해석과 이 호출이 함께 실패하면 결과를 읽는 곳이 없다. 끝난 작업의 예외를 여기서 읽어 둔다.
+    - 거둔 작업이 취소를 받고도 정한 시간 안에 끝나지 않으면 더 기다리지 않는다(응답을 붙잡지 않는다). 예외는 그
+      작업이 끝날 때 회수된다.
+    """
+    if task is None:
+        return
+    task.add_done_callback(_retrieve)  # 기다리는 중에 요청이 취소돼 아래를 건너뛰어도 예외는 회수된다
+    if not task.done():
         task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        await asyncio.wait({task}, timeout=SUBJECT_CHECK_CLEANUP_SECONDS)
+    if task.done():
+        _retrieve(task)
 
 
 def with_check_tokens(metrics: dict, extra: dict | None) -> dict:
@@ -1510,10 +1554,12 @@ async def interpret(
             label=("interpret", prompt_version(request, with_exclusions, plot, after_find)),
             trace_output=True,
         )
-    except BaseException:
-        await cancelled(check)
-        raise
-    subject, check_metrics = await subject_answer(check)
+        # 해석이 답을 쓰지 않을 요청(새 요청·되묻기·서비스 밖 등)으로 읽었으면 기다리지 않는다
+        waited = check if uses_subject_answer(raw) else None
+        subject, check_metrics = await subject_answer(waited, deadline)
+    finally:
+        # 해석이 실패했거나, 답이 늦었거나, 기다리는 중에 요청이 취소됐거나: 어느 길로 나가도 보조 호출을 남기지 않는다
+        await discard(check)
     metrics = with_check_tokens(metrics, check_metrics)
     track = {"intent": None}  # 상한을 잰 시점의 최종 intent
     try:

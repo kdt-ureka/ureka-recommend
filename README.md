@@ -196,7 +196,8 @@ recommend가 직접 부른 AI 호출을 세어 `GET /internal/v1/metrics`로 내
 | `ohp_llm_attempts_total{stage,outcome}` | 실제로 보낸 횟수(재시도 포함) |
 | `ohp_llm_tokens_total{stage,outcome,type}` | 토큰 수. `type`은 `input`·`output` |
 
-- `stage`: `interpret`(문장 해석), `generate`(추천 이유, 줄거리 찾기 문구 포함), `backfill`(부족분 보충), `embed`(검색용 임베딩). 그 밖의 이름은 `other`로 묶습니다. `outcome`: `success`·`failure`.
+- `stage`: `interpret`(문장 해석), `generate`(추천 이유, 줄거리 찾기 문구 포함), `backfill`(부족분 보충), `embed`(검색용 임베딩), `subject_check`(인물이나 기준 작품으로 추천받은 직후, 이번 말이 그것을 이어 가는지 묻는 짧은 호출). 그 밖의 이름은 `other`로 묶습니다.
+- `outcome`: `success`·`failure`. `subject_check`에만 `discarded`가 하나 더 있습니다: 답을 받기 전에 끝난 호출입니다(해석이 끝난 뒤 1초 안에 답이 없음, 해석 결과가 그 답을 쓰지 않는 요청임, 요청이 취소됨, 요청 마감이 지남). 보냈으므로 세지만 이 호출의 실패로 세지 않습니다. 대개 응답 전이라 토큰이 없습니다. 이 단계의 `failure`는 모델이 오류나 잘못된 형식으로 답한 경우입니다.
 - 인증: `RECOMMEND_METRICS_TOKEN`을 `Authorization: Bearer <토큰>`으로 보냅니다. 추천 요청의 내부 토큰(`X-Internal-Token`)과 다른 값이며, 그 토큰으로는 들어올 수 없습니다. 설정하지 않으면 항상 401입니다.
 - 값은 프로세스 메모리에 둡니다. **파드마다 따로 세고 재시작하면 0부터** 다시 셉니다. 수집하는 쪽에서 파드별 값을 `sum`으로 더합니다(chat은 모든 파드가 같은 DB 합계를 내보내 `max`로 묶습니다). chat의 옛 기록에도 `interpret` 단계가 있으므로 서비스 구분(job)으로 나눠 봅니다.
 - 실제로 보낸 호출만 셉니다. 키가 없거나 마감이 이미 지나 한 번도 보내지 못한 호출은 세지 않습니다. 요청 마감으로 중간에 끊긴 호출은 실패로 셉니다.

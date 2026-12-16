@@ -30,12 +30,17 @@ async def generate_json(
     *,
     label: tuple[str, str] | None = None,
     trace_output: bool = False,
+    unanswered_outcome: str | None = None,
 ) -> tuple[dict, dict]:
     """JSON 객체 하나를 생성해 (결과, 실행 기록)을 돌려준다. 실행 기록은 metadata.execution 한 단계 형식이다.
 
     label은 (단계 이름, 프롬프트 버전)이다. 추적(app/observability.py)에만 쓰고 호출 내용에는 영향을 주지 않는다.
     trace_output이 참이면 추적에 모델 출력 원문(검증 전)을 넘긴다. 실제로 보내는지는 LANGFUSE_CAPTURE_TEXT가
     정한다(기본 안 보냄).
+    unanswered_outcome은 이 호출이 답을 받기 전에 끝났을 때(부른 쪽이 거둠, 요청 취소, 요청 마감의 시간 초과) 지표에
+    적을 결과 이름이다. 주지 않으면 지금처럼 실패로 센다. 답을 기다리지 않고 거둘 수 있는 보조 호출만 준다(실패율에
+    넣지 않으려고). 취소와 마감 시간 초과를 함께 묶는다. 요청 마감 때는 이 호출의 시간 제한과 부른 쪽의 취소가 거의
+    같은 때에 닿아, 어느 쪽이 먼저인지가 그때그때 다르기 때문이다.
     """
     if not settings.gemini_api_key.get_secret_value() or not settings.generation_model:
         raise SearchError(503, "AI_UNAVAILABLE")
@@ -55,6 +60,7 @@ async def generate_json(
     sleep = getattr(app.state, "genai_sleep", asyncio.sleep)
     stage, prompt_version = label or ("generate_json", None)
     ok = False
+    outcome = None
     try:
         with observability.model_call(app, stage, settings.generation_model, prompt_version) as record:
             try:
@@ -64,15 +70,21 @@ async def generate_json(
                 exc.metrics = metrics
                 record.metrics(metrics)
                 record.failed(exc.status, exc.code)
+                if exc.code == "AI_TIMEOUT":
+                    outcome = unanswered_outcome  # 시간 초과는 모두 요청 마감이다(시도마다 남은 마감을 쓴다)
                 raise
             record.metrics(metrics)
             if trace_output:
                 record.answer(result[0])
             ok = True
             return result
+    except asyncio.CancelledError:
+        outcome = unanswered_outcome
+        raise
     finally:
-        # 지표(이슈 #116). 요청 마감으로 호출이 중간에 끊겨도(취소) 보낸 시도는 실패로 센다
-        llm_metrics.record(app, stage, ok, metrics)
+        # 지표(이슈 #116). 요청 마감으로 호출이 중간에 끊겨도(취소) 보낸 시도는 실패로 센다. 답을 받기 전에 끝난
+        # 보조 호출은 부른 쪽이 정한 이름으로 센다(`unanswered_outcome`)
+        llm_metrics.record(app, stage, ok, metrics, outcome)
 
 
 async def _attempts(app, settings, body, deadline, metrics, started, last, sleep) -> tuple[dict, dict]:

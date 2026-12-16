@@ -7,11 +7,16 @@ Gemini·임베딩·content·DB 함수는 모두 가짜이고 합성 데이터만
 """
 
 import asyncio
+import gc
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from app import followup, interpret, revise
+from app import followup, interpret, llm_metrics, revise
+from app.config import Settings
+from app.errors import SearchError
 from app.main import app
 from app.schemas import RagRequest
 from tests.test_followup import add, drop, put, user_of, wire
@@ -125,9 +130,19 @@ def test_a_failed_check_keeps_the_person_and_the_recommendation_still_answers(wo
     assert len(fake.gemini_calls) == 2  # 해석 한 번, 묻는 호출 한 번(재시도 없음)
 
 
+def calls(stage):
+    rows = llm_metrics.of(app).rows
+    return {outcome: rows[(stage, outcome)]["calls"] for (name, outcome) in rows if name == stage}
+
+
 def test_a_slow_check_is_dropped_after_the_grace_time(world, monkeypatch):  # noqa: F811
+    done = []
+
     async def never(app, settings, request, deadline):  # noqa: ARG001
-        await asyncio.sleep(60)
+        try:
+            await asyncio.sleep(60)
+        finally:
+            done.append("끝")
 
     monkeypatch.setattr(followup, "subject_check", never)
     monkeypatch.setattr(followup, "SUBJECT_CHECK_GRACE_SECONDS", 0.01)
@@ -137,6 +152,369 @@ def test_a_slow_check_is_dropped_after_the_grace_time(world, monkeypatch):  # no
     previous = state(people=[ACTOR], media="movie")
     data = valid(post(client, body(query="볼만한 예능 좀 알려줘", previousInterpretation=previous)))
     assert data["interpretation"]["filters"]["people"] == [ACTOR] and data["interpretation"]["filters"]["media"]
+    assert done == ["끝"]  # 응답을 내보내기 전에 거뒀다(뒤에 남아 돌지 않는다)
+
+
+def test_any_error_in_the_check_is_no_answer_and_the_recommendation_still_answers(world, monkeypatch):  # noqa: F811
+    """모델 오류(SearchError)가 아닌 예외가 나도 추천은 나간다. 인물은 유지한다."""
+
+    async def broken(*args, **kwargs):  # noqa: ARG001
+        if kwargs.get("label", ("",))[0] == "subject_check":
+            raise RuntimeError("보조 호출 안의 예상하지 못한 오류")
+        return await real(*args, **kwargs)
+
+    real = followup.generate_json
+    monkeypatch.setattr(followup, "generate_json", broken)
+    output = wire(intent="refine", detail_intent="change", set=[put("media", "variety")],
+                  semantic_query="볼만한 예능", find_by="none")  # fmt: skip
+    fake, client = world([output], db_result=results)
+    previous = state(people=[ACTOR], media="movie")
+    data = valid(post(client, body(query="볼만한 예능 좀 알려줘", previousInterpretation=previous)))
+    assert data["interpretation"]["filters"]["people"] == [ACTOR]
+
+
+def test_the_check_itself_turns_any_error_into_no_answer(monkeypatch):
+    async def broken(*args, **kwargs):  # noqa: ARG001
+        raise RuntimeError("예상하지 못한 오류")
+
+    monkeypatch.setattr(followup, "generate_json", broken)
+    settings = Settings(_env_file=None, mock_mode=False, gemini_api_key="synthetic")
+    request = request_of(query="예능 추천해줘", previousInterpretation=state(people=[ACTOR], media="movie"))
+    deadline = datetime.now(UTC) + timedelta(seconds=10)
+    assert asyncio.run(followup.subject_check(app, settings, request, deadline)) == (None, None)
+
+
+def test_an_error_raised_by_the_task_itself_is_no_answer():
+    """`subject_check`를 거치지 않고 작업이 예외로 끝나도(바꿔 끼운 구현 등) 답 없음이다."""
+
+    async def run():
+        async def boom():
+            raise RuntimeError("작업 자체의 오류")
+
+        task = asyncio.create_task(boom())
+        assert await followup.subject_answer(task) == (None, None)
+        await followup.discard(task)
+
+    asyncio.run(run())
+
+
+# 취소와 정리 ------------------------------------------------------------------------------------
+
+
+class Flow:
+    """`followup.interpret`의 두 호출을 바꿔 끼워 순서와 취소를 본다(외부 호출 없음)."""
+
+    def __init__(self, monkeypatch, main, check):
+        self.events = []
+        self.check_task = None
+        self.started = asyncio.Event()  # 보조 호출이 시작됐다(시간이 아니라 순서로 맞춘다)
+        flow = self
+
+        async def generate(app, settings, system, user, schema, deadline, **kw):  # noqa: ARG001
+            return await main(flow)
+
+        async def subject(app, settings, request, deadline):  # noqa: ARG001
+            flow.check_task = asyncio.current_task()
+            flow.started.set()
+            try:
+                return await check(flow)
+            except asyncio.CancelledError:
+                flow.events.append("보조 취소됨")
+                raise
+
+        monkeypatch.setattr(followup, "generate_json", generate)
+        monkeypatch.setattr(followup, "subject_check", subject)
+        monkeypatch.setattr(followup, "mapping_rules", lambda *a, **k: None)
+        self.settings = SimpleNamespace(exclusion_filters_enabled=True, plot_search_enabled=True)
+        self.request = request_of(query="예능 추천해줘", previousInterpretation=state(people=[ACTOR], media="movie"))
+
+    def interpret(self):
+        deadline = datetime.now(UTC) + timedelta(seconds=10)
+        return followup.interpret(app, self.settings, self.request, {"genres": {}}, deadline)
+
+
+async def forever(flow):
+    await asyncio.sleep(60)
+
+
+def unretrieved(loop):
+    """회수되지 않은 작업 예외를 모으는 목록(이벤트 루프의 예외 처리기에 건다)."""
+    seen = []
+    loop.set_exception_handler(lambda _loop, context: seen.append(context.get("message")))
+    return seen
+
+
+async def answered(flow):
+    return wire(find_by="none"), {"attempts": 1, "inputTokens": 1, "outputTokens": 1}
+
+
+def test_cancelling_while_the_interpretation_runs_stops_the_check(monkeypatch):
+    async def run():
+        flow = Flow(monkeypatch, forever, forever)
+        task = asyncio.create_task(flow.interpret())
+        await flow.started.wait()  # 해석 호출을 기다리는 중이고 보조 호출도 돌고 있다
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled()  # 취소가 삼켜져 정상 결과로 끝나지 않았다
+        assert flow.check_task.cancelled() and flow.events == ["보조 취소됨"]  # 보조 작업이 남아 돌지 않는다
+
+    asyncio.run(run())
+
+
+def test_cancelling_while_waiting_for_the_answer_stops_the_check(monkeypatch):
+    """해석은 끝났고 보조 호출의 답을 기다리는 동안 요청이 취소되는 경우."""
+    monkeypatch.setattr(followup, "SUBJECT_CHECK_GRACE_SECONDS", 60)
+
+    async def run():
+        flow = Flow(monkeypatch, answered, forever)
+        task = asyncio.create_task(flow.interpret())
+        await flow.started.wait()  # 해석은 바로 답했다. 보조 호출이 시작됐으면 답을 기다리는 중이다
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled()
+        assert flow.check_task.cancelled() and flow.events == ["보조 취소됨"]
+
+    asyncio.run(run())
+
+
+def test_cancelling_while_a_late_check_is_being_stopped_is_not_swallowed(monkeypatch):
+    """답이 늦어 보조 호출을 거두는 중(정리가 끝나기 전)에 요청이 취소되는 경우. 취소가 정상 결과로 바뀌면 안 된다."""
+    monkeypatch.setattr(followup, "SUBJECT_CHECK_GRACE_SECONDS", 0)
+
+    async def run():
+        stopping, release = asyncio.Event(), asyncio.Event()
+
+        async def stubborn(flow):
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                stopping.set()
+                await release.wait()  # 거두는 데 시간이 걸리는 호출
+                raise
+
+        flow = Flow(monkeypatch, answered, stubborn)
+        task = asyncio.create_task(flow.interpret())
+        await stopping.wait()  # 늦은 호출을 거두기 시작했고 아직 끝나지 않았다
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled()  # 취소가 삼켜져 추천 결과로 끝나지 않았다
+        assert not flow.check_task.done()  # 요청이 취소되면 정리가 끝나기를 더 기다리지 않는다
+        release.set()
+        await asyncio.wait({flow.check_task})
+        assert flow.check_task.cancelled()  # 이미 취소를 받았으므로 남아 돌지 않는다
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("phase", ["해석 대기", "답 대기"])
+def test_the_request_deadline_ends_as_a_timeout_and_stops_the_check(monkeypatch, phase):
+    """서비스는 요청을 `asyncio.timeout`으로 감싼다(main.py). 마감이 오면 시간 초과로 끝나야 하고 보조 호출은 멈춘다."""
+    monkeypatch.setattr(followup, "SUBJECT_CHECK_GRACE_SECONDS", 60)
+
+    async def run():
+        flow = Flow(monkeypatch, forever if phase == "해석 대기" else answered, forever)
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.03):
+                await flow.interpret()
+        assert flow.check_task.cancelled() and flow.events == ["보조 취소됨"]
+
+    asyncio.run(run())
+
+
+def test_the_wait_for_the_answer_never_goes_past_the_request_deadline():
+    async def run():
+        task = asyncio.create_task(asyncio.sleep(60))
+        started = asyncio.get_running_loop().time()
+        near = datetime.now(UTC) + timedelta(seconds=0.02)
+        assert await followup.subject_answer(task, near) == (None, None)  # 기본 대기 1초가 아니라 마감까지만
+        passed = datetime.now(UTC) - timedelta(seconds=5)
+        assert await followup.subject_answer(task, passed) == (None, None)  # 마감이 지났으면 기다리지 않는다
+        assert asyncio.get_running_loop().time() - started < 0.5
+        await followup.discard(task)
+        assert task.cancelled()
+
+    asyncio.run(run())
+
+
+def test_a_check_that_ignores_cancellation_does_not_hold_the_response(monkeypatch):
+    """취소를 받고도 끝나지 않는 작업을 끝없이 기다리지 않는다. 예외는 그 작업이 끝날 때 회수된다."""
+    monkeypatch.setattr(followup, "SUBJECT_CHECK_CLEANUP_SECONDS", 0.01)
+
+    async def run():
+        release = asyncio.Event()
+
+        async def deaf():
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                await release.wait()
+                raise RuntimeError("취소 뒤에 난 오류") from None
+
+        seen = unretrieved(asyncio.get_running_loop())
+        task = asyncio.create_task(deaf())
+        await asyncio.sleep(0)
+        # 붙잡히면 5초 제한에 걸려 실패한다(작업은 풀어 주기 전까지 끝나지 않는다)
+        await asyncio.wait_for(followup.discard(task), timeout=5)
+        assert not task.done()
+        release.set()
+        await asyncio.wait({task})
+        del task
+        gc.collect()
+        await asyncio.sleep(0)
+        assert seen == []
+
+    asyncio.run(run())
+
+
+def test_when_both_calls_fail_the_interpretation_error_is_raised_and_nothing_is_left_unretrieved(monkeypatch):
+    async def main(flow):
+        await asyncio.sleep(0.02)  # 보조 호출이 먼저 실패해 끝난 뒤에 해석이 실패한다
+        raise SearchError(502, "AI_UPSTREAM_ERROR")
+
+    async def check(flow):
+        raise RuntimeError("보조 호출의 오류")
+
+    async def run():
+        seen = unretrieved(asyncio.get_running_loop())
+        flow = Flow(monkeypatch, main, check)
+        with pytest.raises(SearchError) as caught:
+            await flow.interpret()
+        assert caught.value.code == "AI_UPSTREAM_ERROR"
+        assert flow.check_task.done()
+        flow.check_task = None
+        del flow, caught  # 오류의 호출 기록이 작업을 붙들고 있으면 회수 여부가 드러나지 않는다
+        gc.collect()
+        await asyncio.sleep(0)
+        assert seen == []  # "Task exception was never retrieved"가 없다
+
+    asyncio.run(run())
+
+
+def test_when_the_interpretation_fails_a_running_check_is_stopped(monkeypatch):
+    async def main(flow):
+        await asyncio.sleep(0.01)  # 보조 호출이 시작된 뒤에 해석이 실패한다
+        raise SearchError(504, "AI_TIMEOUT")
+
+    async def run():
+        flow = Flow(monkeypatch, main, forever)
+        with pytest.raises(SearchError):
+            await flow.interpret()
+        assert flow.check_task.cancelled()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("detail", ["new", "restart", "agree_unclear", "clarify", "out_of_scope", "title_search"])
+def test_the_answer_is_not_waited_for_when_the_interpretation_cannot_use_it(detail):
+    assert not followup.uses_subject_answer({"detail_intent": detail})
+
+
+UNKNOWN_READINGS = [{}, None, {"detail_intent": "?"}, {"detail_intent": 3}]
+
+
+@pytest.mark.parametrize("raw", [{"detail_intent": d} for d in ("change", "release", "same_again")] + UNKNOWN_READINGS)
+def test_the_answer_is_waited_for_when_it_may_apply_or_the_reading_is_unknown(raw):
+    assert followup.uses_subject_answer(raw)
+
+
+def test_a_new_request_does_not_wait_for_a_slow_check(monkeypatch):
+    """해석이 새 요청으로 읽었으면 답을 쓰지 않는다. 늦은 보조 호출을 기다리지 않고 바로 거둔다."""
+    monkeypatch.setattr(followup, "SUBJECT_CHECK_GRACE_SECONDS", 60)  # 기다렸다면 아래 5초 제한에 걸린다
+
+    async def new_request(flow):
+        output = wire(intent="recommend", detail_intent="new", set=[put("media", "variety")],
+                      semantic_query="볼만한 예능", find_by="none")  # fmt: skip
+        return output, {"attempts": 1, "inputTokens": 1, "outputTokens": 1}
+
+    async def run():
+        flow = Flow(monkeypatch, new_request, forever)
+        flow.settings = Settings(_env_file=None, mock_mode=False, gemini_api_key="synthetic",
+                                 followup_marks_enabled=True, exclusion_filters_enabled=True,
+                                 plot_search_enabled=True)  # fmt: skip
+        result = await asyncio.wait_for(flow.interpret(), timeout=5)
+        assert result.previous_subject is None and "people" not in result.interpretation["filters"]
+        assert flow.check_task is None or flow.check_task.cancelled()
+
+    asyncio.run(run())
+
+
+# 지표 ------------------------------------------------------------------------------------------
+
+
+def test_the_check_is_counted_as_its_own_stage(world):  # noqa: F811
+    output = wire(intent="refine", detail_intent="change", set=[put("media", "variety")],
+                  semantic_query="볼만한 예능", find_by="none")  # fmt: skip
+    fake, client = world([output, {"answer": "drop"}], db_result=results)
+    app.state.llm_metrics = llm_metrics.LlmMetrics()
+    previous = state(people=[ACTOR], media="movie")
+    valid(post(client, body(query="볼만한 예능 좀 알려줘", previousInterpretation=previous)))
+    assert calls("subject_check") == {"success": 1, "failure": 0, "discarded": 0}
+    assert calls("interpret") == {"success": 1, "failure": 0}
+    assert ("other", "success") not in llm_metrics.of(app).rows
+    text = llm_metrics.of(app).render()
+    assert 'ohp_llm_calls_total{stage="subject_check",outcome="success"} 1\n' in text
+
+
+def test_a_check_that_answered_with_an_error_is_a_failure_of_its_own_stage(world):  # noqa: F811
+    output = wire(intent="refine", detail_intent="change", set=[put("media", "variety")],
+                  semantic_query="볼만한 예능", find_by="none")  # fmt: skip
+    fake, client = world([output, httpx.Response(500)], db_result=results)
+    app.state.llm_metrics = llm_metrics.LlmMetrics()
+    previous = state(people=[ACTOR], media="movie")
+    valid(post(client, body(query="볼만한 예능 좀 알려줘", previousInterpretation=previous)))
+    assert calls("subject_check") == {"success": 0, "failure": 1, "discarded": 0}
+    assert calls("interpret") == {"success": 1, "failure": 0}
+
+
+def test_a_check_cut_by_the_request_deadline_is_always_discarded_never_a_failure():
+    """요청 마감 때 보조 호출의 시간 제한과 부른 쪽의 취소가 거의 함께 닿는다. 어느 쪽이 먼저여도 같은 결과로 센다."""
+
+    async def slow(request):
+        await asyncio.sleep(60)
+
+    async def run():
+        application = SimpleNamespace(state=SimpleNamespace(genai_transport=httpx.MockTransport(slow)))
+        settings = Settings(_env_file=None, mock_mode=False, gemini_api_key="synthetic", max_attempts=3)
+        request = request_of(query="예능 추천해줘", previousInterpretation=state(people=[ACTOR], media="movie"))
+        for index in range(20):
+            deadline = datetime.now(UTC) + timedelta(seconds=0.02)
+            task = asyncio.create_task(followup.subject_check(application, settings, request, deadline))
+            if index % 2:  # 호출의 시간 제한이 먼저 닿는 경우: 답 없음, 시도 1회
+                answer, record = await task
+                assert answer is None and record["attempts"] == 1
+            else:  # 부른 쪽의 취소가 먼저(또는 거의 함께) 닿는 경우
+                await asyncio.sleep(0.02)
+                await followup.discard(task)
+        rows = llm_metrics.of(application).rows
+        assert rows[("subject_check", "discarded")]["calls"] == 20
+        assert rows[("subject_check", "failure")]["calls"] == 0
+
+    asyncio.run(run())
+
+
+def test_a_late_check_is_counted_as_discarded_not_as_a_failure(monkeypatch):
+    """1초를 넘겨 거둔 호출은 보냈으므로 세지만 실패가 아니다(추천은 정상으로 나갔다)."""
+
+    async def slow(request):
+        await asyncio.sleep(60)
+
+    async def run():
+        application = SimpleNamespace(state=SimpleNamespace(genai_transport=httpx.MockTransport(slow)))
+        settings = Settings(_env_file=None, mock_mode=False, gemini_api_key="synthetic", max_attempts=3)
+        request = request_of(query="예능 추천해줘", previousInterpretation=state(people=[ACTOR], media="movie"))
+        deadline = datetime.now(UTC) + timedelta(seconds=10)
+        task = asyncio.create_task(followup.subject_check(application, settings, request, deadline))
+        await asyncio.sleep(0.05)  # 보낸 뒤
+        await followup.discard(task)
+        assert task.cancelled()
+        rows = llm_metrics.of(application).rows
+        assert rows[("subject_check", "discarded")] == {"calls": 1, "attempts": 1, "input": 0, "output": 0}
+        assert rows[("subject_check", "failure")]["calls"] == 0 and rows[("interpret", "failure")]["calls"] == 0
+
+    asyncio.run(run())
 
 
 def test_the_check_tokens_are_added_to_the_interpretation_record():
