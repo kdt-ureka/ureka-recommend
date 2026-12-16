@@ -1322,6 +1322,8 @@ def test_the_module_reads_the_user_sentence_only_to_build_the_model_input():
     source = inspect.getsource(followup)
     uses = [line for line in source.splitlines() if "request.query" in line]
     assert uses == [
+        # 이전 인물·기준 작품을 이어 가는지 묻는 호출의 입력(이슈 #125). 이것도 모델 입력을 만드는 곳이다
+        '    return f"{subject}\\n<이번 말>{request.query}</이번 말>"',
         '    lines = [f"<사용자 요청>{request.query}</사용자 요청>"]',
         '        parsed = own_words(parsed, request.query or "")',
         "    checked = quoted(parsed, request.query)",

@@ -18,6 +18,8 @@
 표시가 서로 어긋나면 이번 변경 전체를 보류하고 이전 조건을 지킨다(`revise.apply`).
 """
 
+import asyncio
+import contextlib
 import copy
 import functools
 import itertools
@@ -84,9 +86,109 @@ AFTER_FIND_NOT_APPLIED_VERSION = "interp-change-v1.6.1"  # v1.6의 규칙·예�
 # 직전이 줄거리 찾기 결과인 요청에만 모델 입력에 더하는 줄. 이전 해석을 수정 해석으로 보여 주므로
 # (`plot_search.as_refine`) 이 줄이 없으면 모델은 직전이 찾기였다는 것을 모른다
 AFTER_FIND_NOTE = "<이전 요청>줄거리로 작품 찾기</이전 요청>"
+# 이전 조건에 인물·기준 작품이 있는 일반 후속 요청에서, 이번 말이 그것을 이어 가는지를 해석과 따로 묻는 짧은 호출
+# (이슈 #125, L-355). 해석 지시문 안의 칸으로 물었을 때는(`interp-change-v1.9`, 비채택) 모델이 문장의 글자가 아니라
+# 자기가 읽은 세부 의도를 따라 답했다. 같은 모델에 이 질문만 물으면 맞힌다(12/16 진단 711회)
+SUBJECT_CHECK_VERSION = "subject-v1"
+SUBJECT_CHECK_SYSTEM = (
+    (Path(__file__).parent / "prompts" / f"{SUBJECT_CHECK_VERSION}.txt").read_text(encoding="utf-8").rstrip("\n")
+)
+SUBJECT_CHECK_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {"answer": dict(base.PREVIOUS_SUBJECT_SCHEMA)},
+    "required": ["answer"],
+}
+# 해석 호출이 끝난 뒤 이 호출을 더 기다리는 시간. 넘으면 답이 없는 것으로 본다(이전 인물·작품을 유지)
+SUBJECT_CHECK_GRACE_SECONDS = 1.0
+# 모델이 "이어 가지 않는다"고 답했을 때 코드가 푸는 조건. 함께 말했던 다른 조건(시간·나라·제외 제목 등)은 그대로 둔다
+SUBJECT_FIELDS = ("people", "reference_titles")
+# 그 답을 적용하는 세부 의도: 조건을 바꾸거나 풀거나 다시 추천해 달라는 말. 이전과 같은 종류·장르만 다시 말한
+# 완결된 요청("영화 추천해줘")은 해석이 '같은 조건 다시'로 읽으므로 그것도 넣는다(L-353). 새 요청·새로 시작은 이전
+# 조건을 이미 버리고, 동의·되묻기·서비스 밖·작품 찾기는 추천을 다시 구하는 말이 아니다
+SUBJECT_DETAILS = ("change", "release", "same_again")
 # 찾기를 떠나 일반 추천으로 돌아갈 수 있는 세부 의도(조건을 바꾸거나 그대로 다시 달라는 말). 새 요청·새로 시작은
 # 원래 돌아가고, 되묻기·서비스 밖·작품 찾기는 이 판정의 대상이 아니다
 LEAVES_FIND = ("change", "release", "same_again")
+
+
+def asks_subject(
+    request: RagRequest, with_exclusions: bool = False, plot: bool = False, after_find: bool = False
+) -> bool:
+    """이 요청에 이전 인물·기준 작품을 이어 가는지 묻는 호출을 보내는가(이슈 #125). 요청의 칸만 보고 문장은 보지 않는다.
+
+    이전 조건에 인물이나 기준 작품이 있는 일반 후속 요청만이다. 직전이 줄거리 찾기 결과인 요청, 미지원 조건 안내
+    직후와 직전 변경이 적용되지 않은 요청에는 보내지 않는다(뒤의 둘은 5.1절이 말하지 않은 조건을 유지하라고 정한다).
+    """
+    previous = request.previousInterpretation
+    if not (with_exclusions and plot) or after_find or previous is None:
+        return False
+    if request.previousChangeNotApplied or request.previousConditionNoticeCode:
+        return False
+    return bool(previous.filters.people or previous.filters.referenceTitles)
+
+
+def subject_input(request: RagRequest) -> str:
+    """이어 가는지 묻는 호출의 입력: 이전 조건의 인물·기준 작품과 이번 말뿐이다."""
+    previous = request.previousInterpretation
+    assert previous is not None
+    people = ", ".join(previous.filters.people or []) or "없음"
+    titles = ", ".join(previous.filters.referenceTitles or []) or "없음"
+    subject = f"<이전 대상>인물: {people} | 기준 작품: {titles}</이전 대상>"
+    return f"{subject}\n<이번 말>{request.query}</이번 말>"
+
+
+async def subject_check(
+    app: FastAPI, settings: Settings, request: RagRequest, deadline: datetime
+) -> tuple[str | None, dict | None]:
+    """이번 말이 이전 인물·기준 작품을 이어 가는지 모델에 묻는다. (답, 실행 기록)을 돌려준다.
+
+    한 번만 보낸다(재시도 없음). 실패하거나 허용 밖 값이면 답은 None이고, 부른 쪽은 지금처럼 유지한다. 이 호출의
+    실패로 추천을 실패시키지 않는다.
+    """
+    once = settings.model_copy(update={"max_attempts": 1})
+    try:
+        raw, metrics = await generate_json(
+            app,
+            once,
+            SUBJECT_CHECK_SYSTEM,
+            subject_input(request),
+            SUBJECT_CHECK_SCHEMA,
+            deadline,
+            label=("subject_check", SUBJECT_CHECK_VERSION),
+            trace_output=True,
+        )
+    except SearchError as exc:
+        return None, exc.metrics
+    return base.previous_subject(raw), metrics
+
+
+async def subject_answer(task: asyncio.Task | None) -> tuple[str | None, dict | None]:
+    """해석 호출이 끝난 뒤 이어 가는지 묻는 호출의 답을 받는다. 정한 시간 안에 오지 않으면 거두고 답 없음으로 본다."""
+    if task is None:
+        return None, None
+    done, _ = await asyncio.wait({task}, timeout=SUBJECT_CHECK_GRACE_SECONDS)
+    if not done:
+        await cancelled(task)
+        return None, None
+    return task.result()
+
+
+async def cancelled(task: asyncio.Task | None) -> None:
+    if task is not None and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+def with_check_tokens(metrics: dict, extra: dict | None) -> dict:
+    """해석 단계의 실행 기록에 이어 가는지 묻는 호출의 토큰을 더한다(비용 추정용). 시도 횟수·지연은 해석 호출 것이다."""
+    if not extra:
+        return metrics
+    merged = dict(metrics)
+    for key in ("inputTokens", "outputTokens"):
+        if merged.get(key) is not None and extra.get(key) is not None:
+            merged[key] += extra[key]
+    return merged
 
 
 def response_schema(with_exclusions: bool = False, plot: bool = False, after_find: bool = False) -> dict:
@@ -675,6 +777,27 @@ def ignore_absent_exclusions(marks: revise.Marks, previous: dict, *, dropped: bo
     return out
 
 
+def without_subject(marks: revise.Marks, answer: str | None, flat: dict) -> revise.Marks:
+    """모델이 이전 인물·기준 작품을 이어 가지 않는다고 답했으면(`drop`) 그 둘의 해제 표시를 더한다(이슈 #125, L-351).
+
+    사용자 문장을 해석하지 않는다. 모델의 답(`subject_check`)과 표시, 이전 조건(`flat`)만 본다. 더한 해제는 모델이 쓴
+    해제와 같은 길로 적용된다(조건·출처·변경 기록·검색 문장 정리). 근거 구절이 없는 해제라 `quoted` 뒤에 더한다.
+    - 조건을 바꾸거나 풀거나 다시 추천해 달라는 말(`SUBJECT_DETAILS`)에만 적용한다. '같은 조건 다시'에 해제가 붙으면
+      `settle`이 세부 의도를 해제로 맞춘다.
+    - 이번 문장이 그 조건을 직접 정하거나 풀었으면(set·release) 그 표시를 따르고 더하지 않는다.
+    - 기준 작품이 걸어 둔 제목 제외(`exclude_titles`)는 풀지 않는다. 그 작품이 다시 추천되지 않게 남긴다.
+    """
+    if answer != "drop" or marks.detail_intent not in SUBJECT_DETAILS or marks.intent not in ("recommend", "refine"):
+        return marks
+    touched = {item.field for item in marks.sets} | {item.field for item in marks.releases}
+    extra = [revise.Release(name) for name in SUBJECT_FIELDS if flat.get(name) and name not in touched]
+    if not extra:
+        return marks
+    dropped = copy.copy(marks)
+    dropped.releases = [*marks.releases, *extra]
+    return dropped
+
+
 def settle(marks: revise.Marks) -> revise.Marks:
     """세부 의도 이름과 표시가 어긋났지만 표시의 뜻이 하나로 정해지는 경우, 이름을 표시에 맞춘다.
 
@@ -1147,7 +1270,9 @@ def interpreted(
     with_exclusions: bool = False,
     plot: bool = False,
     after_find: bool = False,
+    subject: str | None = None,
 ) -> base.Interpreted:
+    """`subject`는 이어 가는지 묻는 호출의 답이다(keep·drop). 묻지 않았거나 답을 받지 못했으면 None이다."""
     previous = request.previousInterpretation
     assert previous is not None
     if not with_exclusions and _names_exclusions(raw):
@@ -1167,6 +1292,8 @@ def interpreted(
     if request.previousChangeNotApplied:
         dropped = len(checked.releases) != len(first.releases)  # 근거가 없거나 인용문 안이라 버린 해제가 있다
         checked = ignore_absent_exclusions(checked, previous_flat(previous), dropped=dropped)
+    # 이전 조건의 인물·기준 작품을 이번 말이 이어 가지 않는다는 답이면 그 둘만 푼다(답이 없으면 아무것도 하지 않는다)
+    checked = without_subject(checked, subject, previous_flat(previous))
     marks, revised = apply_marks(request, settle(checked), labels)
     if plot and marks.detail_intent == "title_search" and not revised.mark_errors:
         # 줄거리 찾기(5.2절): 다른 작품을 새로 찾는 말은 새 요청처럼 이번 문장의 조건만으로 시작한다. 조건 계산에만
@@ -1218,6 +1345,7 @@ def interpreted(
         "prompt_version": prompt_version(request, with_exclusions, plot, after_find),
         "find_by": base.find_by(raw),
         "after_find": base.after_find(raw),
+        "previous_subject": subject,
     }
     # 직전 변경이 적용되지 않은 요청에서, 근거가 없어 버린 해제가 있으면 남은 표시만 적용하지 않는다. 일반 후속
     # 요청은 그 해제만 버리고 나머지를 적용하지만, 여기서는 요청의 일부만 적용되면 무엇이 적용됐는지 알 수 없다.
@@ -1345,16 +1473,30 @@ async def interpret(
     with_exclusions = settings.exclusion_filters_enabled
     plot = settings.plot_search_enabled
     after_find = after_find and with_exclusions and plot  # 입력의 한 줄은 `after_find` 칸이 있는 형식에서만 쓴다
-    raw, metrics = await generate_json(
-        app,
-        settings,
-        system(situations(request, labels), bool(request.previousChangeNotApplied), with_exclusions, plot, after_find),
-        user_input(request, labels, with_exclusions, after_find),
-        response_schema(with_exclusions, plot, after_find),
-        deadline,
-        label=("interpret", prompt_version(request, with_exclusions, plot, after_find)),
-        trace_output=True,
+    # 이어 가는지 묻는 호출은 해석 호출과 함께 보낸다(응답 시간을 늘리지 않는다). 해석이 실패하면 거둔다
+    check = (
+        asyncio.create_task(subject_check(app, settings, request, deadline))
+        if asks_subject(request, with_exclusions, plot, after_find)
+        else None
     )
+    try:
+        raw, metrics = await generate_json(
+            app,
+            settings,
+            system(
+                situations(request, labels), bool(request.previousChangeNotApplied), with_exclusions, plot, after_find
+            ),
+            user_input(request, labels, with_exclusions, after_find),
+            response_schema(with_exclusions, plot, after_find),
+            deadline,
+            label=("interpret", prompt_version(request, with_exclusions, plot, after_find)),
+            trace_output=True,
+        )
+    except BaseException:
+        await cancelled(check)
+        raise
+    subject, check_metrics = await subject_answer(check)
+    metrics = with_check_tokens(metrics, check_metrics)
     track = {"intent": None}  # 상한을 잰 시점의 최종 intent
     try:
         return interpreted(
@@ -1367,6 +1509,7 @@ async def interpret(
             with_exclusions,
             plot,
             after_find,
+            subject,
         )
     except base.LimitExceeded:
         if base._limit_notice_allowed(settings, request, track["intent"]):
