@@ -913,7 +913,7 @@ def test_readiness_probe_searches_do_not_overwrite_the_candidates():
         return {"relevance": [{"content_key": f"movie:{100 + n}"} for n in range(1, count + 1)], "famous": []}
 
     watch = e2e.SearchWatch()
-    watch.original = search
+    watch.originals["search_v2"] = search
     body = {"relevance_limit": e2e.search_module.RELEVANCE_LIMIT, "famous_limit": 5}
     for spec in (body, {"relevance_limit": 1, "famous_limit": 0}):
         asyncio.run(watch(None, [], spec, None))
@@ -1253,3 +1253,49 @@ def test_plot_search_option_turns_on_the_plot_switch_with_the_two_interpretation
     assert [getattr(off, name) for name in names] == [False, False, False]
     assert [getattr(on, name) for name in names] == [True, True, True]
     assert on.reference_title_search_enabled is False and on.search_enabled is True
+
+
+def test_server_options_pick_the_search_function_mapping_and_notices():
+    """지금 서버와 같게 돌릴 때 주는 옵션. 주지 않으면 지난 기준선과 같은 값(v2·매핑 v1·안내 꺼짐)이다."""
+    base = e2e.fixed_settings("", "")
+    assert (base.search_function, base.condition_notice_enabled, base.condition_limit_notice_enabled) == (
+        "v2",
+        False,
+        False,
+    )
+    assert base.mapping_file.endswith("genre-map-v1.json")
+    server = e2e.fixed_settings("", "", True, True, search_function="v3", mapping="v2", notices=True)
+    assert server.search_function == "v3" and server.search_policy_v3 == "rag-rerank-v3"
+    assert server.condition_notice_enabled and server.condition_limit_notice_enabled
+    assert server.mapping_file.endswith("genre-map-v2.json") and Path(server.mapping_file).is_file()
+    assert server.reference_title_search_enabled and server.plot_search_enabled
+    with pytest.raises(ValueError):
+        e2e.fixed_settings("", "", search_function="v4")
+    with pytest.raises(ValueError):
+        e2e.fixed_settings("", "", mapping="v3")
+
+
+def test_summary_names_the_contract_of_the_chosen_search_function():
+    """요약의 검색 계약과 정책은 실제로 고른 검색 함수의 값이다."""
+    v2 = e2e.fixed_settings("", "")
+    v3 = e2e.fixed_settings("", "", search_function="v3", mapping="v2")
+    rules = {"mappingVersion": "m"}
+    assert e2e.describe(v2, rules)["search"] == {"contract": "rag-search-v2", "policy": "rag-rerank-v2", "mapping": "m"}
+    assert e2e.describe(v3, rules)["search"] == {"contract": "rag-search-v3", "policy": "rag-rerank-v3", "mapping": "m"}
+    assert e2e.describe(v3, rules)["settings"]["search_function"] == "v3"
+
+
+def test_search_watch_also_records_the_candidates_of_v3_searches(monkeypatch):
+    """v3 검색도 감싸 후보를 남긴다. 감시가 끝나면 원래 함수로 돌려 둔다."""
+
+    async def search(settings, vector, spec, deadline):
+        return {"relevance": [{"content_key": "movie:7"}], "famous": [{"content_key": "tv:8"}]}
+
+    monkeypatch.setattr(e2e.search_module, "search_v3", search)
+    watch = e2e.SearchWatch()
+    body = {"relevance_limit": e2e.search_module.RELEVANCE_LIMIT, "famous_limit": 5}
+    with watch:
+        assert e2e.search_module.search_v3 is not search
+        asyncio.run(e2e.search_module.search_v3(None, [], body, None))
+    assert watch.seen == {"relevance": ["movie:7"], "famous": ["tv:8"]}
+    assert e2e.search_module.search_v3 is search

@@ -39,10 +39,9 @@ from app.interpret import PROMPT_VERSION
 from app.mapping import load_rules
 from app.schemas import RagRequest
 from app.search_v2 import (
-    CONTRACT_VERSION,
-    POLICY_VERSION,
     TITLE_CAPABILITIES,
     build_search_spec,
+    contract_for,
     parse_result,
     titles_sendable,
     validate_body,
@@ -83,7 +82,11 @@ ROOT = Path(__file__).resolve().parents[1]
 # 서버와 같게 고정하는 스위치(결정 L-065). 서버의 값은 기록 기준이며, 바뀌면 여기를 고친다.
 # reference_title_search_enabled만 실행 옵션(--reference-title)으로 켤 수 있다. 줄거리 찾기(--plot-search)는
 # plot_search_enabled와 그 스위치에 필요한 두 해석 스위치(exclusion_filters_enabled·followup_marks_enabled)를 함께 켠다.
+# 지금 서버(gitops prod)와 같게 돌릴 때 쓰는 옵션: 검색 함수(--search-function v3), 매핑(--mapping v2),
+# 두 안내(--notices: condition_notice_enabled·condition_limit_notice_enabled). 주지 않으면 지난 기준선과 같은 값이다.
 # 다른 값은 옵션으로 바꾸지 않는다
+NOTICE_SWITCHES = {"condition_notice_enabled": True, "condition_limit_notice_enabled": True}
+MAPPINGS = {"v1": "genre-map-v1.json", "v2": "genre-map-v2.json"}
 PLOT_SWITCHES = {"plot_search_enabled": True, "exclusion_filters_enabled": True, "followup_marks_enabled": True}
 SWITCHES = {
     "mock_mode": False,
@@ -107,7 +110,7 @@ DEFAULTS = (
     "candidate_limit",
     "backfill_min_remaining_seconds",
     "reference_weight",
-    # 검색 함수는 v2 그대로다. 평가 도구에서 v3·정책 고르기는 #154 시험 준비 때 옵션으로 더한다(이슈 #96 범위 밖)
+    # 검색 함수의 기본은 v2다. v3는 --search-function v3로 고른다(정책은 코드 기본값 그대로)
     "search_function",
     "search_policy_v3",
 )
@@ -282,20 +285,34 @@ class FixedSettings(Settings):
         return (init_settings,)
 
 
-def fixed_settings(key: str, dsn: str, reference_title: bool = False, plot_search: bool = False) -> Settings:
+def fixed_settings(
+    key: str,
+    dsn: str,
+    reference_title: bool = False,
+    plot_search: bool = False,
+    *,
+    search_function: str = "v2",
+    mapping: str = "v1",
+    notices: bool = False,
+) -> Settings:
     """서비스 설정. 환경 변수와 .env를 따르지 않고 여기 고정한 값만 쓴다.
 
     reference_title은 실행 옵션으로 받은 유사 작품 검색 스위치다. 주지 않으면 고정값(꺼짐) 그대로다.
-    plot_search는 줄거리 찾기 스위치다(이슈 #110). 켜면 그 스위치가 요구하는 두 해석 스위치도 켠다."""
-    defaults = {name: Settings.model_fields[name].default for name in DEFAULTS}
+    plot_search는 줄거리 찾기 스위치다(이슈 #110). 켜면 그 스위치가 요구하는 두 해석 스위치도 켠다.
+    search_function·mapping·notices는 지금 서버와 같게 돌릴 때 주는 값이다. 기본값은 지난 기준선과 같다."""
+    if search_function not in ("v2", "v3") or mapping not in MAPPINGS:
+        raise ValueError("search_function은 v2·v3, mapping은 v1·v2 중 하나다")
+    defaults = {name: Settings.model_fields[name].default for name in DEFAULTS} | {"search_function": search_function}
+    switches = SWITCHES | {"reference_title_search_enabled": reference_title}
+    switches |= (PLOT_SWITCHES if plot_search else {}) | (NOTICE_SWITCHES if notices else {})
     return FixedSettings(
-        **(SWITCHES | {"reference_title_search_enabled": reference_title} | (PLOT_SWITCHES if plot_search else {})),
+        **switches,
         **defaults,
         gemini_api_key=key,
         pg_dsn=dsn,
         internal_service_token="eval",  # 내부 토큰은 HTTP 진입점에서만 쓴다. 이 도구는 그 뒤의 흐름을 직접 부른다
         content_base_url="http://content.invalid",  # 화면 선택지 이름은 아래에서 DB로 채워 두므로 부르지 않는다
-        mapping_file=str(ROOT / "app" / "mappings" / "genre-map-v1.json"),
+        mapping_file=str(ROOT / "app" / "mappings" / MAPPINGS[mapping]),
         langfuse_public_key="",
         langfuse_secret_key="",
     )
@@ -328,13 +345,23 @@ class SearchWatch:
         self.failures = 0
         self.titled = 0  # 기준 작품·제목 제외가 실린 검색 요청 수
         self.seen: dict | None = None  # 마지막 추천 검색이 돌려준 후보의 작품 키(#93)
-        self.original = search_module.search_v2
+        # 서비스는 요청의 계약에 따라 v2나 v3 함수를 부른다(search_v2.call_function). 둘 다 감싼다
+        self.originals = {"search_v2": search_module.search_v2, "search_v3": search_module.search_v3}
+
+    def wrapped(self, name: str) -> Callable:
+        async def call(settings, vector, spec, deadline):
+            return await self.observe(self.originals[name], settings, vector, spec, deadline)
+
+        return call
 
     async def __call__(self, settings, vector, spec, deadline):
+        return await self.observe(self.originals["search_v2"], settings, vector, spec, deadline)
+
+    async def observe(self, original, settings, vector, spec, deadline):
         if "reference_titles" in spec or "exclude_titles" in spec:
             self.titled += 1
         try:
-            result = await self.original(settings, vector, spec, deadline)
+            result = await original(settings, vector, spec, deadline)
         except SearchError as exc:
             if exc.status == 503:
                 self.failures += 1
@@ -350,10 +377,12 @@ class SearchWatch:
 
     def __enter__(self) -> "SearchWatch":
         search_module.search_v2 = self
+        search_module.search_v3 = self.wrapped("search_v3")
         return self
 
     def __exit__(self, *exc) -> None:
-        search_module.search_v2 = self.original
+        search_module.search_v2 = self.originals["search_v2"]
+        search_module.search_v3 = self.originals["search_v3"]
 
 
 def candidate_keys(result: object, slot: str) -> list | None:
@@ -374,11 +403,12 @@ def reading(stage: str, read: Callable[[], object]) -> object:
 
 async def probe(settings: Settings, rules: dict) -> None:
     """모델에 보내기 전에 서비스와 같은 경로로 검색 함수를 한 번 불러 본다(무료). 실패하면 예외가 난다."""
-    body = build_search_spec(SearchSpec(query="probe", filters={}, conditions={}, excluded_ids=[]), rules)
+    contract = contract_for(settings)  # 설정이 고른 검색 함수(v2·v3)를 서비스와 같은 경로로 부른다
+    body = build_search_spec(SearchSpec(query="probe", filters={}, conditions={}, excluded_ids=[]), rules, contract)
     body["relevance_limit"], body["famous_limit"] = 1, 0
-    validate_body(body)
+    validate_body(body, contract)
     deadline = datetime.now(UTC) + timedelta(seconds=PROBE_SECONDS)
-    parse_result(await search_module.search_v2(settings, [1.0] + [0.0] * 1023, body, deadline), body)
+    parse_result(await search_module.call_function(settings, [1.0] + [0.0] * 1023, body, deadline), body)
 
 
 def titles_ready(app: FastAPI) -> bool:
@@ -601,7 +631,11 @@ def describe(settings: Settings, rules: dict) -> dict:
         "serverSeconds": SERVER_SECONDS,
         "promptVersions": {"interpret": PROMPT_VERSION, "generate": GEN_VERSION, "backfill": BACKFILL_VERSION},
         "promptFiles": {path.name: digest(path) for path in prompts},
-        "search": {"contract": CONTRACT_VERSION, "policy": POLICY_VERSION, "mapping": rules["mappingVersion"]},
+        "search": {
+            "contract": contract_for(settings).contract_version,
+            "policy": contract_for(settings).policy_version,
+            "mapping": rules["mappingVersion"],
+        },
         "mappingFile": digest(Path(settings.mapping_file)),
         "commit": commit(),
         "script": digest(Path(__file__)),
@@ -703,6 +737,23 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
         action="store_true",
         help="줄거리 찾기(이슈 #110)를 켠다. 제외 칸·변경 표시 해석 스위치도 함께 켠다",
     )
+    parser.add_argument(
+        "--search-function",
+        choices=("v2", "v3"),
+        default="v2",
+        help="부를 검색 함수. v3는 그 DB에 v3 함수·정책·기준 비율이 있어야 한다(기본 v2)",
+    )
+    parser.add_argument(
+        "--mapping",
+        choices=tuple(MAPPINGS),
+        default="v1",
+        help="장르 매핑 파일(기본 v1). v2는 DB에 v2 스냅샷이 필요하다",
+    )
+    parser.add_argument(
+        "--notices",
+        action="store_true",
+        help="미지원 조건 안내와 상한 초과 안내를 켠다(서버와 같게 돌릴 때)",
+    )
     a = parser.parse_args(argv)
 
     if not RUN_NAME.fullmatch(a.run):
@@ -762,6 +813,9 @@ def main(argv: list[str] | None = None, *, database: Database | None = None, tra
         os.environ.get(DSN_ENV, ""),
         a.reference_title,
         a.plot_search,
+        search_function=a.search_function,
+        mapping=a.mapping,
+        notices=a.notices,
     )
     guard = Guard(cap) if transport is None else Guard(cap, lambda: transport)
     try:
