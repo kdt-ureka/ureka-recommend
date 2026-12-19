@@ -29,6 +29,7 @@ from fastapi import FastAPI
 from app.candidates import SearchSpec
 from app.config import Settings
 from app.database import search_v2, search_v3
+from app.db_observation import readiness_observation
 from app.errors import SearchError
 from app.mapping import load_rules
 from app.search_v2 import FILTER_FIELDS, build_search_spec, contract_for, parse_result, validate_body
@@ -106,7 +107,8 @@ async def probe(settings: Settings, rules: dict | None = None) -> str:
         validate_body(body, contract)
         deadline = datetime.now(UTC) + timedelta(seconds=PROBE_TIMEOUT_SECONDS)
         function = search_v2 if contract.version == 2 else search_v3
-        raw = await function(settings, [1.0] + [0.0] * 1023, body, deadline)
+        with readiness_observation():
+            raw = await function(settings, [1.0] + [0.0] * 1023, body, deadline)
         parse_result(raw, body)  # 버전·정책·프로필·매핑 버전과 결과 형식. 필터 없는 정상 0건도 유효하다
         if not REQUIRED_CAPABILITIES <= set(raw["metadata"]["capabilities"]["filters"]):
             logger.warning("Search readiness probe failed: CAPABILITIES_MISSING")

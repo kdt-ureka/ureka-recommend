@@ -2,12 +2,14 @@ import asyncio
 import json
 import logging
 import math
+import time
 from datetime import datetime
 
 import psycopg
 from psycopg import sql
 
 from app.config import Settings
+from app.db_observation import SearchObservation
 from app.embedding import remaining
 from app.errors import SearchError
 
@@ -68,28 +70,61 @@ def database_error(exc: psycopg.Error, version: int = 1) -> SearchError:
 async def _call(
     settings: Settings, function: str, vector: list[float], spec: dict, deadline: datetime, version: int
 ) -> dict:
-    if not settings.pg_dsn.get_secret_value():
-        raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+    observation = SearchObservation(version)
+    failure = None
     try:
-        async with asyncio.timeout(remaining(deadline)):
-            async with await psycopg.AsyncConnection.connect(
-                settings.pg_dsn.get_secret_value(), connect_timeout=max(1, math.ceil(remaining(deadline)))
-            ) as conn:
-                await conn.execute(
-                    "SELECT set_config('statement_timeout',%s,true)", (str(max(1, int(remaining(deadline) * 1000))),)
-                )
-                query = sql.SQL("SELECT rag.{}(%s::{},%s::jsonb)").format(
-                    sql.Identifier(function), sql.Identifier(settings.vector_schema, "vector")
-                )
-                cursor = await conn.execute(query, (json.dumps(vector), json.dumps(spec)))
-                row = await cursor.fetchone()
-                if not row or not isinstance(row[0], dict):
-                    raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
-                return row[0]
-    except (TimeoutError, psycopg.errors.QueryCanceled):
-        raise SearchError(504, "AI_TIMEOUT", transient=True) from None
-    except psycopg.Error as exc:
-        raise database_error(exc, version) from None
+        if not settings.pg_dsn.get_secret_value():
+            raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+        try:
+            observation.current_stage = "deadline"
+            async with asyncio.timeout(remaining(deadline)):
+                with observation.phase("connect"):
+                    connection = await psycopg.AsyncConnection.connect(
+                        settings.pg_dsn.get_secret_value(), connect_timeout=max(1, math.ceil(remaining(deadline)))
+                    )
+                body_error = None
+                try:
+                    async with connection as conn:
+                        try:
+                            with observation.phase("statement_timeout"):
+                                await conn.execute(
+                                    "SELECT set_config('statement_timeout',%s,true)",
+                                    (str(max(1, int(remaining(deadline) * 1000))),),
+                                )
+                            with observation.phase("execute_fetch"):
+                                query = sql.SQL("SELECT rag.{}(%s::{},%s::jsonb)").format(
+                                    sql.Identifier(function), sql.Identifier(settings.vector_schema, "vector")
+                                )
+                                cursor = await conn.execute(query, (json.dumps(vector), json.dumps(spec)))
+                                row = await cursor.fetchone()
+                                if not row or not isinstance(row[0], dict):
+                                    raise SearchError(503, "COMMON_SERVICE_UNAVAILABLE")
+                            return row[0]
+                        except BaseException as exc:
+                            body_error = exc
+                            raise
+                        finally:
+                            observation.close_started = time.perf_counter()
+                except BaseException as exc:
+                    # 본문 실패는 phase가 이미 기록한다. 연결 진입·종료 실패만 여기서 추가한다.
+                    if exc is not body_error:
+                        observation.failed("close" if observation.close_started is not None else "connect", exc)
+                    raise
+                finally:
+                    observation.finish_close()
+        except (TimeoutError, psycopg.errors.QueryCanceled) as exc:
+            if isinstance(exc, TimeoutError):
+                for failure in observation.failures:
+                    if failure["kind"] == "cancelled":
+                        failure["kind"] = "deadline_timeout"
+            raise SearchError(504, "AI_TIMEOUT", transient=True) from None
+        except psycopg.Error as exc:
+            raise database_error(exc, version) from None
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        observation.finish(failure)
 
 
 async def search(settings: Settings, vector: list[float], spec: dict, deadline: datetime) -> dict:
