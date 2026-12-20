@@ -137,6 +137,18 @@ def after_find(raw: object) -> str | None:
     return value if value in AFTER_FIND else None
 
 
+# 이전 조건에 인물·기준 작품이 있는 후속 요청에서, 이번 말이 그 인물·작품을 이어 가는지(keep) 아닌지(drop)를 모델이
+# 직접 고른다(이슈 #125, L-355). 해석과 따로 보내는 짧은 호출의 답이다(`followup.subject_check`)
+PREVIOUS_SUBJECT = ("keep", "drop")
+PREVIOUS_SUBJECT_SCHEMA = {"type": "STRING", "enum": list(PREVIOUS_SUBJECT)}
+
+
+def previous_subject(raw: object) -> str | None:
+    """이어 가는지 묻는 호출의 답(`answer`). 칸이 없거나 허용 밖 값이면 None이다(이전 인물·작품을 풀지 않는다)."""
+    value = raw.get("answer") if isinstance(raw, dict) else None
+    return value if value in PREVIOUS_SUBJECT else None
+
+
 def find_by(raw: object) -> str | None:
     """모델 응답의 `find_by`. 칸이 없거나(스위치 꺼짐) 허용 밖 값이면 None이다(찾기로 보지 않는다)."""
     value = raw.get("find_by") if isinstance(raw, dict) else None
@@ -183,6 +195,7 @@ class Interpreted:
     outer_intent: str | None = None  # 이번 문장의 최종 intent(이전 해석을 그대로 돌려준 응답에서도 정확하다)
     find_by: str | None = None  # 줄거리 찾기 스위치를 켠 응답의 `find_by`(title·plot·none). 칸이 없으면 None
     after_find: str | None = None  # 같은 스위치의 후속 응답 `after_find`(find·recommend·none). 칸이 없으면 None
+    previous_subject: str | None = None  # 이전 인물·기준 작품을 이어 가는지(keep·drop). 답이 없으면 None(#125)
 
 
 def screen_text(selected: dict, labels: dict[str, dict[str, str]]) -> str:

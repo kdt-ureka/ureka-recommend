@@ -64,11 +64,26 @@ def ok(request):
 
 def test_every_stage_starts_at_zero_so_the_first_call_is_counted_by_the_collector():
     text = llm_metrics.LlmMetrics().render()
-    for stage in ("interpret", "generate", "backfill", "embed"):
+    for stage in ("interpret", "generate", "backfill", "embed", "subject_check"):
         for outcome in ("success", "failure"):
             assert f'ohp_llm_calls_total{{stage="{stage}",outcome="{outcome}"}} 0\n' in text
             assert f'ohp_llm_tokens_total{{stage="{stage}",outcome="{outcome}",type="input"}} 0\n' in text
     assert 'stage="other"' not in text and 'type="total"' not in text
+    # 거둔 보조 호출(discarded)은 보조 호출 단계에만 있다
+    assert 'ohp_llm_calls_total{stage="subject_check",outcome="discarded"} 0\n' in text
+    assert text.count('outcome="discarded"') == 4  # 호출 1, 시도 1, 토큰 2줄
+
+
+def test_a_discarded_call_is_counted_apart_from_failures_only_for_the_subject_check():
+    metrics = llm_metrics.LlmMetrics()
+    sent = {"attempts": 1, "inputTokens": None, "outputTokens": None}
+    metrics.record("subject_check", False, sent, llm_metrics.DISCARDED)
+    assert metrics.rows[("subject_check", "discarded")]["calls"] == 1
+    assert metrics.rows[("subject_check", "failure")]["calls"] == 0
+    metrics.record("interpret", False, sent, llm_metrics.DISCARDED)  # 다른 단계는 이 결과 이름을 받지 않는다
+    assert metrics.rows[("interpret", "failure")]["calls"] == 1 and ("interpret", "discarded") not in metrics.rows
+    metrics.record("subject_check", True, sent, "late")  # 모르는 결과 이름은 ok로 센다
+    assert metrics.rows[("subject_check", "success")]["calls"] == 1 and ("subject_check", "late") not in metrics.rows
 
 
 def test_successful_generation_counts_one_call_and_its_tokens():
