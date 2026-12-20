@@ -257,3 +257,14 @@ main 병합 시 CI가 이미지를 ECR에 게시합니다(태그 `sha-<커밋>`,
 ## 평가
 
 - 검색 평가(모델 호출 없음), 관련도 판정·끝까지 실행·추천 이유 판정(이 셋은 Gemini 호출이 유료이고 승인한 횟수 안에서만 전송), 채점(모델 호출 없음)은 [eval/README.md](eval/README.md)를 봅니다. 평가 데이터와 결과는 저장소에 넣지 않습니다.
+
+## 검색 DB 단계 관측
+
+실제 검색(v1/v2/v3)은 호출당 `search_db_call` JSON 로그를 한 줄 남깁니다. Uvicorn 기본 stderr 로그에 정상은 INFO, 실패는 WARNING으로 나옵니다(`uvicorn.error.search_db`). `source`는 실제 요청 `request`와 내부 점검 `readiness_probe`를 구분하며, `version`은 검색 함수 버전입니다. `total_ms`와 `stage_ms`는 단조 시계로 잰 밀리초입니다.
+
+- `connect`: 신규 드라이버 연결. `statement_timeout`: 남은 시간으로 SQL 제한을 설정하는 호출. `execute_fetch`: 입력 직렬화·검색 실행·fetch·최소 반환 형식 검사. `close`: 연결 컨텍스트 종료(트랜잭션 마감·연결 정리). 실행하지 않은 단계는 생략합니다. 연결 컨텍스트 진입 등 나머지 오버헤드는 전체 시간에만 포함됩니다.
+- `outcome`은 DB 호출 결과이며, 추천 전체의 성공이나 readiness 판정을 뜻하지 않습니다. `failures`에는 실패한 단계와 고정 분류만 담습니다. 본문과 종료가 모두 실패하면 둘 다 기록합니다. 연결 전 설정 누락은 `configuration`, 이미 지난 deadline은 `deadline` 단계입니다.
+- 실패 분류: `connection_timeout`(드라이버 연결 제한), `deadline_timeout`(asyncio 전체 제한 또는 내장 TimeoutError·이미 지난 deadline), `query_canceled`(DB QueryCanceled; 취소 원인을 timeout으로 단정하지 않음), `database_error`, `search_error`, `unexpected_error`, `cancelled`(외부 태스크 취소). 공개 오류 코드·상태·일시 장애 분류는 기존과 같습니다.
+- 사용자 문장·검색 명세·벡터·응답·DSN·예외 원문·SQL 진단은 기록하지 않습니다. 요청 ID도 넣지 않으며 호출 간 연결은 제공하지 않습니다. 로그는 추가 DB/LLM 호출 없이 동기적으로 한 번 출력하므로 수집량과 출력 비용은 DEV에서 확인해야 합니다.
+
+readiness의 3초 제한·30초 기본 주기·일시 실패 2회 유예·마지막 성공 90초 유효기간, capabilities 및 실제 검색 동작은 유지합니다. 경량 probe·유예 확장·timeout 연장은 포함하지 않습니다. 단계 관측만으로 SQL 실행 계획·잠금·DNS·CPU throttling 원인까지 확정할 수는 없습니다.
